@@ -23,7 +23,7 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional, TypeVar
 from uuid import uuid4
 
 from kovaak_tracker.csv_parser import parse_stats_csv
@@ -120,6 +120,7 @@ MAX_CAPTURE_WINDOW_MS = 300_000
 _RUNS_DIR = "runs"
 _COUNTER_PATH = "runs/_counter.json"
 _RUN_ID_LOCK = threading.Lock()
+_INGEST_LOCK = asyncio.Lock()
 _EVIDENCE_TOMBSTONES = "runs/_evidence_tombstones.json"
 _INCOMPLETE_TOMBSTONES = "runs/_incomplete_tombstones.json"
 _DELETED_SOURCE_KEYS = "runs/_deleted_source_keys.json"
@@ -652,7 +653,39 @@ def _public_run(
     return public_kovaak_run(run, shallow=shallow)
 
 
-async def list_kovaak_run_summaries(user_id: str, limit: int = 100) -> list[dict]:
+PRODUCT_RUN_LIMIT = 100
+
+
+def first_run_proves_pending(user_id: str, *, has_sessions: bool) -> bool:
+    """With fewer sessions than the list limit, one incomplete run proves pending.
+
+    If it falls outside the list, the list itself contains more runs than there
+    are sessions, so at least one listed run necessarily lacks an analysis.
+    """
+    root = file_store.data_root() / _RUNS_DIR
+    try:
+        with os.scandir(root) as entries:
+            first = next((e for e in entries if e.name.isdecimal() and e.is_dir()), None)
+    except FileNotFoundError:
+        return False
+    if first is None:
+        return False
+    run = file_store.read_json(_run_meta_path(int(first.name)))
+    if not run or run.get("user_id") != user_id:
+        return False
+    return not has_sessions or not _run_evidence_view(run, shallow=True)["ready"]
+
+
+def product_run_flags(user_id: str, analyzed_run_ids: set[int]) -> tuple[bool, bool]:
+    """Return the startup flags without projecting evidence for every listed run."""
+    runs = _all_runs(user_id)[:PRODUCT_RUN_LIMIT]
+    if any(run["id"] not in analyzed_run_ids for run in runs):
+        return True, True
+    pending = any(not _run_evidence_view(run, shallow=True)["ready"] for run in runs)
+    return bool(runs), pending
+
+
+async def list_kovaak_run_summaries(user_id: str, limit: int = PRODUCT_RUN_LIMIT) -> list[dict]:
     def _build() -> list[dict]:
         runs = _all_runs(user_id)[:max(1, min(limit, 500))]
         counts = _analysis_counts_by_run(user_id)
@@ -1113,13 +1146,29 @@ async def upsert_kovaak_run(
     performance_summary: object | None = None,
     mouse_trace_path: Optional[str] = None,
 ) -> dict:
+    existing = next((run for run in _all_runs(user_id) if run.get("source_key") == source_key), None)
+    return _store_kovaak_run(
+        existing, user_id=user_id, source_key=source_key, scenario=scenario,
+        stats_path=stats_path, performance_path=performance_path,
+        stats_summary=stats_summary, performance_summary=performance_summary,
+        mouse_trace_path=mouse_trace_path,
+    )
+
+
+def _store_kovaak_run(
+    existing: dict | None,
+    *,
+    user_id: str,
+    source_key: str,
+    scenario: Optional[str] = None,
+    stats_path: Optional[str] = None,
+    performance_path: Optional[str] = None,
+    stats_summary: object | None = None,
+    performance_summary: object | None = None,
+    mouse_trace_path: Optional[str] = None,
+) -> dict:
     if mouse_trace_path is not None:
         read_mouse_snapshot(mouse_trace_path)
-    existing = None
-    for run in _all_runs(user_id):
-        if run.get("source_key") == source_key:
-            existing = run
-            break
     now = _utc_now()
     if existing is not None:
         existing["scenario"] = scenario or existing.get("scenario")
@@ -1444,6 +1493,22 @@ def _raw_snapshot_receipt_quality(
     return None, values["coveredThroughEpochMs"]
 
 
+_ParsedSource = TypeVar("_ParsedSource")
+
+
+def _parse_discovery_source(
+    path: Path, parser: Callable[[Path], _ParsedSource], version: str, label: str,
+) -> tuple[_ParsedSource, dict[str, object]]:
+    revision = _stat_revision(path)
+    parsed = parser(path)
+    source = _source_metadata(path, version)
+    if revision != (source["size"], source["mtime_ns"]):
+        raise RetryableIngestionError(
+            f"source_unstable: {label} changed while parsing", code="source_unstable",
+        )
+    return parsed, source
+
+
 async def ingest_discovery(
     discovery: KovaaKFileDiscovery,
     *,
@@ -1465,13 +1530,9 @@ async def ingest_discovery(
     stats_scenario: Optional[str] = None
     performance_scenario: Optional[str] = None
     if discovery.stats_path is not None:
-        stats_revision = _stat_revision(discovery.stats_path)
-        stats = parse_stats_csv(discovery.stats_path)
-        stats_source = _source_metadata(discovery.stats_path, STATS_PARSER_VERSION)
-        if stats_revision != (stats_source["size"], stats_source["mtime_ns"]):
-            raise RetryableIngestionError(
-                "source_unstable: Stats changed while parsing", code="source_unstable",
-            )
+        stats, stats_source = await asyncio.to_thread(
+            _parse_discovery_source, discovery.stats_path, parse_stats_csv, STATS_PARSER_VERSION, "Stats",
+        )
         stats_scenario = stats.scenario
         stats_summary = {
             "file_name": stats.file_name,
@@ -1490,17 +1551,9 @@ async def ingest_discovery(
         }
         stats_pause_count = stats.summary.get("Pause Count")
     if discovery.performance_path is not None:
-        performance_revision = _stat_revision(discovery.performance_path)
-        performance = parse_performance_file(discovery.performance_path)
-        performance_source = _source_metadata(
-            discovery.performance_path, PERFORMANCE_PARSER_VERSION,
+        performance, performance_source = await asyncio.to_thread(
+            _parse_discovery_source, discovery.performance_path, parse_performance_file, PERFORMANCE_PARSER_VERSION, "Performance",
         )
-        if performance_revision != (
-            performance_source["size"], performance_source["mtime_ns"],
-        ):
-            raise RetryableIngestionError(
-                "source_unstable: Performance changed while parsing", code="source_unstable",
-            )
         performance_scenario = performance.header.scenario_name or None
         performance_summary = {
             "header": asdict(performance.header),
@@ -1536,62 +1589,64 @@ async def ingest_discovery(
             if value == value and float(value) >= 0
         ]
     source_key = discovery.stem or normalize_kovaak_stem(discovery.paths[0])
-    existing = None
-    for run in _all_runs(user_id):
-        if run.get("source_key") == source_key:
-            existing = run
-            break
-    _assert_same_scenario_identity(
-        existing.get("scenario") if existing else None,
-        stats_scenario,
-        performance_scenario,
-    )
-    _assert_source_identity(
-        existing.get("stats_summary") if existing else None,
-        stats_source,
-        "Stats",
-    )
-    _assert_source_identity(
-        existing.get("performance_summary") if existing else None,
-        performance_source,
-        "Performance",
-    )
-    if (
-        existing
-        and existing.get("finalization_state") == "finalized"
-        and existing.get("finalization_error") == "video_coverage_gap"
-    ):
-        return existing
-    if existing and len(discovery.paths) == 1:
+    async with _INGEST_LOCK:
+        existing = await get_kovaak_run_by_source_key(user_id, source_key)
+        if is_kovaak_run_source_deleted(user_id, source_key):
+            raise NonRetryableIngestionError("source deleted by user", code="source_deleted_by_user")
+        if existing:
+            existing = _load_run(existing["id"])
+        _assert_same_scenario_identity(
+            existing.get("scenario") if existing else None,
+            stats_scenario,
+            performance_scenario,
+        )
+        _assert_source_identity(
+            existing.get("stats_summary") if existing else None,
+            stats_source,
+            "Stats",
+        )
+        _assert_source_identity(
+            existing.get("performance_summary") if existing else None,
+            performance_source,
+            "Performance",
+        )
         if (
-            stats_source is not None
-            and not existing.get("performance_path")
-            and existing.get("trace_state") == "none"
-            and _summary_source(existing.get("stats_summary")) == stats_source
+            existing
+            and existing.get("finalization_state") == "finalized"
+            and existing.get("finalization_error") == "video_coverage_gap"
         ):
             return existing
-        if (
-            performance_source is not None
-            and not existing.get("stats_path")
-            and existing.get("trace_state") == "none"
-            and _summary_source(existing.get("performance_summary")) == performance_source
-        ):
-            return existing
-    performance_revision_unchanged = bool(
-        existing
-        and isinstance(existing.get("performance_summary"), dict)
-        and existing["performance_summary"].get("source") == performance_source
-    )
-    scenario = stats_scenario or performance_scenario
-    run = await upsert_kovaak_run(
-        user_id=user_id,
-        source_key=source_key,
-        scenario=scenario,
-        stats_path=str(discovery.stats_path) if discovery.stats_path else None,
-        performance_path=str(discovery.performance_path) if discovery.performance_path else None,
-        stats_summary=stats_summary,
-        performance_summary=performance_summary,
-    )
+        if existing and len(discovery.paths) == 1:
+            if (
+                stats_source is not None
+                and not existing.get("performance_path")
+                and existing.get("trace_state") == "none"
+                and _summary_source(existing.get("stats_summary")) == stats_source
+            ):
+                return existing
+            if (
+                performance_source is not None
+                and not existing.get("stats_path")
+                and existing.get("trace_state") == "none"
+                and _summary_source(existing.get("performance_summary")) == performance_source
+            ):
+                return existing
+        performance_revision_unchanged = bool(
+            existing
+            and isinstance(existing.get("performance_summary"), dict)
+            and existing["performance_summary"].get("source") == performance_source
+        )
+        scenario = stats_scenario or performance_scenario
+        run = _store_kovaak_run(
+            existing,
+            user_id=user_id,
+            source_key=source_key,
+            scenario=scenario,
+            stats_path=str(discovery.stats_path) if discovery.stats_path else None,
+            performance_path=str(discovery.performance_path) if discovery.performance_path else None,
+            stats_summary=stats_summary,
+            performance_summary=performance_summary,
+        )
     if trace_path is not None:
         try:
             run = await attach_mouse_trace(run["id"], user_id, trace_path) or run
@@ -1641,7 +1696,7 @@ async def ingest_discovery(
                 and candidate.get("version") == "stats_local_to_utc.v1"
             ):
                 persisted_mapping = candidate
-        timer = _csv_only_scenario_timer(stats_scenario)
+        timer = await asyncio.to_thread(_csv_only_scenario_timer, stats_scenario)
         try:
             alignment_window = resolve_time_window_stats_only(
                 stats_challenge_start=(
@@ -1862,7 +1917,7 @@ async def expire_stale_pending_runs(
     """
     current = now or datetime.now(timezone.utc)
     expired: list[int] = []
-    for run in _all_runs(user_id):
+    for run in await asyncio.to_thread(_all_runs, user_id):
         if run.get("finalization_state") != "pending":
             continue
         if run.get("finalization_error") != "waiting_for_sources":
@@ -1872,7 +1927,9 @@ async def expire_stale_pending_runs(
             continue
         run_id = run.get("id")
         stored = _load_run(run_id) if isinstance(run_id, int) else None
-        if stored is None or stored.get("user_id") != user_id:
+        if (stored is None or stored.get("user_id") != user_id
+                or stored.get("finalization_state") != "pending"
+                or stored.get("finalization_error") != "waiting_for_sources"):
             continue
         stored["finalization_state"] = "source_unavailable"
         stored["updated_at"] = _utc_now()
@@ -1891,7 +1948,7 @@ async def get_kovaak_run_by_source_key(
     user_id: str,
     source_key: str,
 ) -> Optional[dict]:
-    for run in _all_runs(user_id):
+    for run in await asyncio.to_thread(_all_runs, user_id):
         if run.get("source_key") == source_key:
             return run
     return None
@@ -3011,7 +3068,7 @@ async def reconcile_run_videos(data_root: str | Path) -> dict[str, int]:
     quarantine_root = runs_root / "orphans"
     outcome = {"attached": 0, "retryable": 0, "unavailable": 0, "quarantined": 0}
 
-    for run in _all_runs():
+    for run in await asyncio.to_thread(_all_runs):
         if run.get("video_state") != "attached":
             continue
         video_path = run.get("video_path")
@@ -3020,7 +3077,7 @@ async def reconcile_run_videos(data_root: str | Path) -> dict[str, int]:
         await mark_run_video_evidence_missing(run["id"], run["user_id"])
         outcome["unavailable"] += 1
 
-    for run in _all_runs():
+    for run in await asyncio.to_thread(_all_runs):
         if run.get("video_state") != "pending":
             continue
         pending_path = run.get("pending_video_path")
@@ -3074,8 +3131,11 @@ async def reconcile_run_videos(data_root: str | Path) -> dict[str, int]:
 
     if not runs_root.is_dir():
         return outcome
+    candidates = await asyncio.to_thread(
+        lambda: [path for path in runs_root.rglob("*") if _is_app_video_artifact(path) and path.is_file()]
+    )
     referenced: set[Path] = set()
-    for run in _all_runs():
+    for run in await asyncio.to_thread(_all_runs):
         for value in (run.get("video_path"), run.get("pending_video_path")):
             if not value:
                 continue
@@ -3093,9 +3153,7 @@ async def reconcile_run_videos(data_root: str | Path) -> dict[str, int]:
         except ValueError:
             continue
         referenced.update({video, _video_receipt_path(video)})
-    for candidate in runs_root.rglob("*"):
-        if not candidate.is_file() or not _is_app_video_artifact(candidate):
-            continue
+    for candidate in candidates:
         try:
             candidate.relative_to(quarantine_root)
             continue
@@ -3381,7 +3439,7 @@ async def reconcile_mouse_traces(data_root: str | Path) -> dict[str, int]:
     runs_root = Path(data_root) / "runs"
     outcome = {"attached": 0, "unavailable": 0, "quarantined": 0}
 
-    for run in _all_runs():
+    for run in await asyncio.to_thread(_all_runs):
         if run.get("trace_state") != "pending":
             continue
         trace_path = run.get("pending_trace_path")
@@ -3418,7 +3476,7 @@ async def reconcile_mouse_traces(data_root: str | Path) -> dict[str, int]:
             outcome["attached"] += 1
 
     orphan_spans = _load_orphan_spans(runs_root / "orphans")
-    for run in _all_runs():
+    for run in await asyncio.to_thread(_all_runs):
         if run.get("trace_state") != "attached":
             continue
         trace_path = run.get("mouse_trace_path")
@@ -3465,8 +3523,9 @@ async def reconcile_mouse_traces(data_root: str | Path) -> dict[str, int]:
     if not runs_root.is_dir():
         return outcome
 
+    candidates = await asyncio.to_thread(lambda: list(runs_root.rglob("*.bin")))
     referenced: set[Path] = set()
-    for run in _all_runs():
+    for run in await asyncio.to_thread(_all_runs):
         for value in (run.get("mouse_trace_path"), run.get("pending_trace_path")):
             if value:
                 referenced.add(_normalized_path(value))
@@ -3482,7 +3541,7 @@ async def reconcile_mouse_traces(data_root: str | Path) -> dict[str, int]:
             continue
         referenced.add(_normalized_path(trace))
     quarantine_root = runs_root / "orphans"
-    for candidate in runs_root.rglob("*.bin"):
+    for candidate in candidates:
         try:
             candidate.relative_to(quarantine_root)
             continue

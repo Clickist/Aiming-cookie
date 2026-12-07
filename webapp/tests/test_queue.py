@@ -1322,6 +1322,25 @@ async def test_stale_worker_cannot_overwrite_after_reclaim():
 
 
 @pytest.mark.asyncio
+async def test_product_state_shortcut_and_list_limit(monkeypatch, tmp_path):
+    from webapp.backend import kovaak_run_store as store
+
+    monkeypatch.setattr(config, "DATA_ROOT", tmp_path)
+    monkeypatch.setattr(store, "PRODUCT_RUN_LIMIT", 2)
+    monkeypatch.setattr(store, "_run_evidence_view", lambda run, **_: {"ready": run["id"] != 1})
+    for run_id in (1, 2, 3):
+        file_store.write_json(f"runs/{run_id}/meta.json", {"id": run_id, "user_id": "u"})
+    file_store.write_json("sessions/2.json", {"id": 2, "kovaak_run_id": 2, "user_id": "u", "status": "done"})
+    state = await queue.get_product_state("u")
+    assert state["has_runs"] and state["has_pending_runs"] and state["has_analyses"]
+    file_store.write_json("sessions/3.json", {"id": 3, "kovaak_run_id": 3, "user_id": "u", "status": "done"})
+    state = await queue.get_product_state("u")
+    assert state["has_runs"] and state["has_analyses"] and not state["has_pending_runs"]
+    other = await queue.get_product_state("someone-else")
+    assert not any(other[key] for key in ("has_runs", "has_pending_runs", "has_analyses"))
+
+
+@pytest.mark.asyncio
 async def test_product_state_run_summary_failure_leaves_a_log_trail(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -1330,11 +1349,11 @@ async def test_product_state_run_summary_failure_leaves_a_log_trail(
 
     from webapp.backend import kovaak_run_store
 
-    async def fail_summaries(_user_id: str):
+    def fail_summaries(_user_id: str, _analyzed_ids: set[int]):
         raise RuntimeError("store corrupted")
 
     monkeypatch.setattr(
-        kovaak_run_store, "list_kovaak_run_summaries", fail_summaries,
+        kovaak_run_store, "product_run_flags", fail_summaries,
     )
     with caplog.at_level(logging.ERROR, logger="webapp.backend.queue"):
         state = await queue.get_product_state("u1")

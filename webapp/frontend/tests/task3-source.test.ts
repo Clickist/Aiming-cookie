@@ -87,7 +87,8 @@ test("frameless startup keeps window controls mounted while product state resolv
   const shell = await source("components/task3/AppShell.tsx");
   assert.match(shell, /const startupPending = coachWorkspaceRoute && !startupRouteResolved/);
   assert.doesNotMatch(shell, /if \(coachWorkspaceRoute && !startupRouteResolved\) return null/);
-  assert.match(shell, /<TauriWindowControls \/>[\s\S]*\{startupPending \? null : \(/);
+  assert.match(shell, /<TauriWindowControls \/>[\s\S]*\{startupPending \? \([\s\S]*?task3-home-drag-band" onMouseDown=\{startWindowDraggingOnBackground\}[\s\S]*?role="status"/);
+  assert.match(shell, /!startupPending && releaseNotice && !desktopUpdate \? \(\s*<ReleaseNoticeCard/);
   assert.match(shell, /const keepSessionRailMounted = !shellHidden && !startupPending/);
 });
 

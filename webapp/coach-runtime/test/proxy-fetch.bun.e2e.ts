@@ -28,7 +28,7 @@ await new Promise<void>((resolve) => local.listen(0, "127.0.0.1", resolve));
 const localPort = (local.address() as net.AddressInfo).port;
 
 const { createWindowsProxyReader } = await import("../src/windows-proxy.ts");
-const systemProxy = createWindowsProxyReader(() => `ProxyEnable    REG_DWORD    0x1\nProxyServer    REG_SZ    127.0.0.1:${proxyPort}`);
+const systemProxy = createWindowsProxyReader(() => ({ ProxyEnable: 1, ProxyServer: `127.0.0.1:${proxyPort}` }));
 installProxyFetch({ env: {}, systemProxy });
 
 let outboundFailed = false;

@@ -404,6 +404,7 @@ async def test_runtime_reconciles_traces_before_starting_ingestion(monkeypatch):
     class FakeIngestionService:
         def start(self):
             events.append("ingestion-start")
+            stop.set()
 
         def stop(self):
             events.append("ingestion-stop")
@@ -417,7 +418,6 @@ async def test_runtime_reconciles_traces_before_starting_ingestion(monkeypatch):
 
     def fake_print(*_args, **_kwargs):
         events.append("ready")
-        stop.set()
 
     monkeypatch.setattr(desktop_runtime, "create_server", lambda _port: FakeServer())
     monkeypatch.setattr(desktop_runtime, "run_worker", fake_worker)
@@ -434,4 +434,4 @@ async def test_runtime_reconciles_traces_before_starting_ingestion(monkeypatch):
 
     await asyncio.wait_for(desktop_runtime.run_runtime(stop_event=stop), timeout=1)
 
-    assert events[:3] == ["reconcile", "ingestion-start", "ready"]
+    assert events[:3] == ["ready", "reconcile", "ingestion-start"]

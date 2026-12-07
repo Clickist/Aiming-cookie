@@ -273,6 +273,15 @@ html.ac-window-rounded:not(.ac-window-maximized) .task3-window-control--close::b
   user-select: none;
 }
 
+.task3-workspace-loading {
+  flex: 1;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 22px;
+  padding-bottom: 7vh;
+}
+
 .task3-coach-status-dot {
   flex: none;
   width: 8px;

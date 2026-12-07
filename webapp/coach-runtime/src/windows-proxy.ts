@@ -6,10 +6,40 @@ export interface WindowsProxy {
   bypass: string;
 }
 
-function queryInternetSettings(): string {
-  return execFileSync(join(process.env.SystemRoot!, "System32", "reg.exe"), [
-    "query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
-  ], { encoding: "utf8", windowsHide: true, timeout: 1500, stdio: ["ignore", "pipe", "ignore"] });
+interface InternetSettings {
+  ProxyEnable?: number;
+  ProxyServer?: string;
+  ProxyOverride?: string;
+  AutoConfigURL?: string;
+}
+
+export function queryInternetSettings(): InternetSettings {
+  const executable = join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
+    "$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings')",
+    "if ($null -eq $key) { '{}' ; exit }",
+    "$values = @{}",
+    "foreach ($name in 'ProxyEnable','ProxyServer','ProxyOverride','AutoConfigURL') { $values[$name] = $key.GetValue($name) }",
+    "$key.Close()",
+    "$values | ConvertTo-Json -Compress",
+  ].join("; ");
+  return JSON.parse(execFileSync(executable, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], {
+    encoding: "utf8", windowsHide: true, timeout: 3000, stdio: ["ignore", "pipe", "pipe"],
+  }));
+}
+
+export function manualWindowsProxy(values: InternetSettings): WindowsProxy | null {
+  return values.ProxyEnable === 1 && values.ProxyServer
+    ? { server: values.ProxyServer, bypass: values.ProxyOverride ?? "" }
+    : null;
+}
+
+export function windowsProxyErrorCode(error: unknown): string {
+  if (error instanceof Error && "code" in error) return String(error.code);
+  if (error instanceof Error && "status" in error) return `exit_${error.status}`;
+  return "query_failed";
 }
 
 export function createWindowsProxyReader(
@@ -24,20 +54,13 @@ export function createWindowsProxyReader(
     if (now() < expires) return settings;
     expires = now() + 30_000;
     try {
-      const values = new Map<string, string>();
-      for (const line of query().split(/\r?\n/)) {
-        const match = /^\s*(ProxyEnable|ProxyServer|ProxyOverride|AutoConfigURL)\s+REG_\w+\s+(.+?)\s*$/i.exec(line);
-        if (match) values.set(match[1]!.toLowerCase(), match[2]!);
-      }
-      const pac = values.has("autoconfigurl");
+      const values = query();
+      const pac = Boolean(values.AutoConfigURL);
       if (pac && !pacDetected) warn("[proxy-fetch] Windows PAC detected; automatic proxy scripts are unsupported");
       pacDetected = pac;
-      const server = values.get("proxyserver");
-      settings = Number(values.get("proxyenable")) === 1 && server
-        ? { server, bypass: values.get("proxyoverride") ?? "" }
-        : null;
-    } catch {
-      warn("[proxy-fetch] Windows proxy settings could not be read; using last known settings");
+      settings = manualWindowsProxy(values);
+    } catch (error) {
+      warn(`[proxy-fetch] Windows proxy settings could not be read (${windowsProxyErrorCode(error)}); using last known settings`);
     }
     return settings;
   };

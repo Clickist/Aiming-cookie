@@ -9,11 +9,7 @@ const PROXY = "http://proxy.internal:7897";
 const resolveProxyForUrl = (url: string, env: Record<string, string>) => resolve(url, env, () => null);
 
 function registry(server: string, bypass = "", enabled = 1) {
-  return [
-    `    ProxyEnable    REG_DWORD    0x${enabled}`,
-    `    ProxyServer    REG_SZ    ${server}`,
-    `    ProxyOverride    REG_SZ    ${bypass}`,
-  ].join("\r\n");
+  return { ProxyEnable: enabled, ProxyServer: server, ProxyOverride: bypass, AutoConfigURL: "" };
 }
 
 test("Windows single and per-scheme proxy addresses are used when that scheme has no environment proxy", () => {
@@ -53,12 +49,26 @@ test("registry changes take effect after 30 seconds, and a PAC-only configuratio
   assert.equal(route(), "http://first:81");
   clock++;
   assert.equal(route(), "http://second:82");
-  content = "    AutoConfigURL    REG_SZ    https://private.test/pac";
+  content = { ...registry("", "", 0), AutoConfigURL: "https://private.test/pac" };
   clock += 30_000;
   assert.equal(route(), null);
   assert.equal(warnings.length, 1);
   assert.match(warnings[0]!, /PAC/);
   assert.ok(!warnings[0]!.includes("private.test"));
+});
+
+test("a failed lookup keeps the last settings and reports only its exit code", () => {
+  let clock = 0;
+  const warnings: string[] = [];
+  const read = createWindowsProxyReader(() => {
+    if (clock) throw Object.assign(new Error("private proxy details"), { status: 1 });
+    return registry("proxy:81");
+  }, () => clock, (warning) => warnings.push(warning));
+  const original = read();
+  clock = 30_000;
+  assert.deepEqual(read(), original);
+  assert.match(warnings[0]!, /exit_1/);
+  assert.doesNotMatch(warnings[0]!, /private proxy details/);
 });
 
 test("a failed system proxy never triggers direct IPv4 rescue, even with a previous sticky rescue", async () => {

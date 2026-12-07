@@ -1780,6 +1780,74 @@ async def test_stale_rebuild_reenqueue_keeps_attached_trace(
 
 
 @pytest.mark.asyncio
+async def test_restart_preserves_expired_perf_only_run_until_stats_arrive(tmp_path, monkeypatch):
+    from datetime import timedelta, timezone
+
+    _configure_parsers(monkeypatch, time_limit=1.0)
+    perf = tmp_path / "Scenario.perf"
+    perf.write_bytes(b"performance")
+    stats = tmp_path / "Scenario Stats.csv"
+    stats.write_bytes(b"stats")
+    finalizer = _finalizer(tmp_path, FakeNativeCaptureClient(tmp_path / "data"))
+    discovery = KovaaKFileDiscovery(stem="scenario", performance_path=perf)
+    with pytest.raises(NonRetryableIngestionError, match="waiting_for_sources"):
+        await finalizer.finalize(discovery)
+    with monkeypatch.context() as patch:
+        patch.setattr(kovaak_run_store, "ingest_discovery", lambda *a, **kw: pytest.fail("duplicate import"))
+        with pytest.raises(NonRetryableIngestionError, match="waiting_for_sources"):
+            await finalizer.finalize(discovery)
+        expired = await kovaak_run_store.expire_stale_pending_runs(
+            "u1", now=datetime.now(timezone.utc) + timedelta(days=2),
+        )
+        restored = await finalizer.finalize(discovery)
+        assert expired == [restored["id"]]
+        assert restored["finalization_state"] == "source_unavailable"
+    paired = await finalizer.finalize(KovaaKFileDiscovery(stem="scenario", stats_path=stats))
+    assert paired["id"] == restored["id"]
+    assert paired["finalization_state"] == "finalized"
+
+
+@pytest.mark.asyncio
+async def test_product_state_served_while_discovery_parser_is_blocked(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+    import httpx
+    from webapp.backend import config
+    from webapp.backend.app import app
+
+    _configure_parsers(monkeypatch)
+    parser = kovaak_run_store.parse_stats_csv
+    started, release = threading.Event(), threading.Event()
+    def slow_parser(path):
+        started.set()
+        assert release.wait(3), "HTTP request could not run during parsing"
+        return parser(path)
+
+    monkeypatch.setattr(kovaak_run_store, "parse_stats_csv", slow_parser)
+    monkeypatch.setattr(config, "DESKTOP_LAUNCH_TOKEN", "test-ingest")
+    stats = tmp_path / "Scenario Stats.csv"
+    stats.write_bytes(b"stats")
+    task = asyncio.create_task(kovaak_run_store.ingest_discovery(
+        KovaaKFileDiscovery(stem="scenario", stats_path=stats),
+    ))
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+            headers={"X-Aiming-Cookie-Desktop-Token": "test-ingest", "X-User-Id": "desktop-local"},
+        ) as client:
+            for path in ["/healthz", "/api/product-state", "/api/sessions"]:
+                before = time.perf_counter()
+                response = await client.get(path)
+                print(f"{path} {(time.perf_counter() - before) * 1000:.1f} ms")
+                assert response.status_code == 200
+                assert not task.done()
+    finally:
+        release.set()
+        await task
+
+
+@pytest.mark.asyncio
 async def test_settled_run_skips_reingest_on_restart(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

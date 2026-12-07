@@ -17,6 +17,42 @@ import {
 
 const CUSTOM_PROVIDER_OPTION = "自定义 Provider 填写 URL 和 API key 后自动识别接口";
 
+test("startup keeps its drag band and defers the release notice until product state resolves", async ({ page }) => {
+  const bridge = await readFile(path.resolve("fixtures/task7-desktop-bridge.js"), "utf8");
+  await page.addInitScript({
+    content: bridge.replace("__TASK7_ORIGIN__", "window.location.origin")
+      .replace('return "0.0.0-fixture"', '{ localStorage.removeItem("releaseNotice.lastSeenVersion"); return "1.4.22"; }')
+      .replace('if (command === "desktop_runtime_connection")', `
+        if (command === "plugin:window|start_dragging") {
+          document.documentElement.dataset.dragStarted = "true";
+          return;
+        }
+        if (command === "desktop_runtime_connection")`),
+  });
+  await installApiFixtures(page, apiScenario());
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/api/product-state", async (route) => {
+    await pending;
+    await route.fulfill({ json: PRODUCT_STATE });
+  });
+  try {
+    await page.goto("/s", { waitUntil: "domcontentloaded" });
+    const band = page.locator(".task3-home-drag-band");
+    await expect(page.locator("main [role=status]")).toBeVisible();
+    await expect(page.locator(".task3-release-notice")).toHaveCount(0);
+    await test.info().attach("startup", { body: await page.screenshot(), contentType: "image/png" });
+    await band.click({ button: "right" });
+    await expect(page.locator("html")).not.toHaveAttribute("data-drag-started", "true");
+    await band.click();
+    await expect(page.locator("html")).toHaveAttribute("data-drag-started", "true");
+  } finally {
+    release();
+  }
+  await expect(page.locator(".task3-workspace-loading")).toHaveCount(0);
+  await expect(page.locator(".task3-release-notice")).toBeVisible();
+});
+
 test("English landing keeps the account signed in on sign-out errors and supports retry", async ({ page }) => {
   const html = await readFile(path.resolve(process.cwd(), "../../design/opendesign-landing/en/index.html"), "utf8");
   let signoutMode: "success" | "http" | "network" = "http";

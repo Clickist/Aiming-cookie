@@ -67,9 +67,9 @@ def _source_revision(summary: object) -> dict[str, object] | None:
 
 
 def _sources_unchanged(run: dict, discovery: KovaaKFileDiscovery) -> bool:
-    for path, summary_key in (
-        (discovery.stats_path, "stats_summary"),
-        (discovery.performance_path, "performance_summary"),
+    for path, summary_key, parser_version in (
+        (discovery.stats_path, "stats_summary", kovaak_run_store.STATS_PARSER_VERSION),
+        (discovery.performance_path, "performance_summary", kovaak_run_store.PERFORMANCE_PARSER_VERSION),
     ):
         if path is None:
             continue
@@ -81,27 +81,13 @@ def _sources_unchanged(run: dict, discovery: KovaaKFileDiscovery) -> bool:
         except OSError:
             return False
         if (
-            revision["size"] != stat.st_size
+            run[summary_key]["source"].get("path") != str(Path(path).resolve())
+            or revision["parser_version"] != parser_version
+            or revision["size"] != stat.st_size
             or revision["mtime_ns"] != stat.st_mtime_ns
         ):
             return False
     return True
-
-
-def _run_is_already_settled(run: dict, discovery: KovaaKFileDiscovery) -> bool:
-    """已终态且源文件未变：重启补跑可以安全跳过。
-
-    只认"证据全部终态"的局（video attached/unavailable + trace attached）。
-    trace 未 attached 的局不进早退——补跑预判里的 heal-from-disk 还要靠
-    它自愈历史版本清掉的切片。
-    """
-    if run.get("finalization_state") != "finalized":
-        return False
-    if run.get("video_state") not in {"attached", "unavailable"}:
-        return False
-    if run.get("trace_state") != "attached":
-        return False
-    return _sources_unchanged(run, discovery)
 
 
 def _window_is_stale(run: dict, now_ms: int) -> bool:
@@ -303,15 +289,25 @@ class KovaaKCaptureFinalizer:
         existing = await kovaak_run_store.get_kovaak_run_by_source_key(
             self._user_id, source_key,
         )
-        if existing is not None and _run_is_already_settled(existing, discovery):
-            return existing
-        if (
-            existing is not None
-            and _sources_unchanged(existing, discovery)
-            and _window_is_stale(existing, int(time.time() * 1000))
-        ):
-            return await self._settle_stale_replay(existing)
-        merged = await self._merge_discovery(discovery)
+        if existing and await asyncio.to_thread(_sources_unchanged, existing, discovery):
+            state = existing.get("finalization_state")
+            if (state in {"source_unavailable", "pending"}
+                    and existing.get("finalization_error") == "waiting_for_sources"
+                    and discovery.stats_path is None and not existing.get("stats_path")):
+                if state == "source_unavailable":
+                    return existing
+                raise NonRetryableIngestionError("waiting_for_sources", code="waiting_for_sources")
+            if state == "finalized" and existing.get("video_state") in {"attached", "unavailable"}:
+                if existing.get("trace_state") == "attached":
+                    return existing
+                if (existing.get("finalization_error") == "video_replay_expired"
+                        and not _raw_snapshot_within_retention(existing, int(time.time() * 1000))):
+                    return await kovaak_run_store.reattach_mouse_trace_from_disk(
+                        existing["id"], self._user_id,
+                    ) or existing
+            if _window_is_stale(existing, int(time.time() * 1000)):
+                return await self._settle_stale_replay(existing)
+        merged = self._merge_discovery(discovery, existing)
         trace_pending: RetryableIngestionError | None = None
         try:
             run = await kovaak_run_store.ingest_discovery(
@@ -585,16 +581,10 @@ class KovaaKCaptureFinalizer:
         timings["attach"] = (time.monotonic() - attach_started) * 1000.0
         return await self._finish_or_retry_trace(run, trace_pending, None)
 
-    async def _merge_discovery(
-        self,
-        discovery: KovaaKFileDiscovery,
-    ) -> KovaaKFileDiscovery:
-        source_key = _source_key(discovery)
-        existing = await kovaak_run_store.get_kovaak_run_by_source_key(
-            self._user_id, source_key,
-        )
+    @staticmethod
+    def _merge_discovery(discovery: KovaaKFileDiscovery, existing: dict | None) -> KovaaKFileDiscovery:
         return KovaaKFileDiscovery(
-            stem=source_key,
+            stem=_source_key(discovery),
             stats_path=(
                 discovery.stats_path
                 or (Path(existing["stats_path"]) if existing and existing.get("stats_path") else None)

@@ -458,6 +458,8 @@ def create_kovaak_ingestion_service(
                     (time.monotonic() - enqueued_monotonic) * 1000.0,
                     pending_finalizations - 1,
                 )
+                if pending_finalizations > 1:
+                    await asyncio.sleep(0.01)
                 return await finalizer.finalize(discovery)
         finally:
             pending_finalizations -= 1
@@ -531,7 +533,7 @@ async def monitor_kovaak_ingestion_diagnostics(
     stop_event: asyncio.Event,
 ) -> None:
     # 僵尸兜底清扫按小时节流即可；启动时的一次性清扫在桌面启动序列里做。
-    next_expire_monotonic = 0.0
+    next_expire_monotonic = time.monotonic() + 3600.0
     # [fix 2026-10-04] 阶段僵尸清扫按 60s 节流：挂死的分析协程会被心跳续租，
     # recover_stale_jobs 的 lease 判据永不命中；回收放在 runtime 侧而不是
     # worker idle 循环——worker 被僵尸占死时 idle 分支同样不可达。
@@ -628,8 +630,7 @@ async def run_runtime(*, stop_event: asyncio.Event | None = None) -> None:
     finalizer_futures = FinalizerFutureTracker()
     capture_exit_releases = CaptureExitReleaseTracker()
     capture_exit_task: asyncio.Task[None] | None = None
-    # capture_service.start() 的后台任务句柄：ready 之后才等它（见下）。
-    capture_start_task: asyncio.Task[None] | None = None
+    startup_task: asyncio.Task[None] | None = None
     ingestion_diagnostics_task: asyncio.Task[None] | None = None
     # 采集工具随产品分发（2026-09-06 拍板）：先保证 watch 根自动指向托管
     # cleaned 根（已配置则不动），再创建采集服务——run 收尾的按局增量切窗
@@ -653,13 +654,16 @@ async def run_runtime(*, stop_event: asyncio.Event | None = None) -> None:
     external_service = create_external_telemetry_service()
     app.state.external_telemetry_service = external_service
 
-    try:
-        port = await _wait_for_server_start(server, server_task)
-        worker_task = asyncio.create_task(run_worker(worker_stop))
-        await asyncio.sleep(0)
-        if worker_task.done():
-            await worker_task
-            raise RuntimeStartupError("worker exited before ready")
+    async def finish_startup_io(operation, *args) -> None:
+        # A running thread cannot be cancelled. Join before stopping its service.
+        task = asyncio.create_task(asyncio.to_thread(operation, *args))
+        try:
+            await asyncio.shield(task)
+        finally:
+            await task
+
+    async def start_background_services() -> None:
+        nonlocal ingestion_diagnostics_task
         reconciliation = await kovaak_run_store.reconcile_mouse_traces(config.DATA_ROOT)
         if any(reconciliation.values()):
             log.info("KovaaK trace reconciliation completed: %s", reconciliation)
@@ -674,9 +678,9 @@ async def run_runtime(*, stop_event: asyncio.Event | None = None) -> None:
         # 启动即保底开启 KovaaK 统计导出（SaveStatistics + Challenge Completion），
         # 保证每局落盘 stats CSV + .perf（History 数据源）。幂等且 fail-soft：
         # 结果与失败原因由包装层写入 backend.log，任何失败都不阻塞桌面启动。
-        await asyncio.to_thread(
+        await finish_startup_io(
             kovaak_stats_export_setup.ensure_kovaak_stats_export,
-            config.resolve_kovaak_install_dir(),
+            await asyncio.to_thread(config.resolve_kovaak_install_dir),
         )
         # 启动清扫一次超龄僵尸条目（升级自愈：老版本留下的 pending 永久等待
         # 在这里就地终态）；此后由诊断监控循环按小时节流补扫。fail-soft。
@@ -693,30 +697,32 @@ async def run_runtime(*, stop_event: asyncio.Event | None = None) -> None:
             external_service.start()
             persist_external_telemetry_diagnostics(external_service)
         if capture_service is not None:
-            # start() 可能带旧会话收尾（cleaner/merge 子进程）：收尾放后台，
-            # ready 先行——收尾卡住/缓慢不能把整次启动拖到 Tauri 侧 45s 就绪
-            # 超时（2026-10-06 启动未响应→闪退案的结构性修复之一）。API 在
-            # start 完成前就可能收到采集请求，与改动前「start 在线程里跑、
-            # 事件循环已放行」的并发窗口同构，服务自身按未启动态 fail-soft。
-            capture_start_task = asyncio.create_task(
-                asyncio.to_thread(capture_service.start)
-            )
+            await finish_startup_io(capture_service.start)
 
+    try:
+        port = await _wait_for_server_start(server, server_task)
+        worker_task = asyncio.create_task(run_worker(worker_stop))
+        await asyncio.sleep(0)
+        if worker_task.done():
+            await worker_task
+            raise RuntimeStartupError("worker exited before ready")
         # This is intentionally the runtime's only stdout protocol write.
         print(
             json.dumps({"type": "ready", "port": port}, separators=(",", ":")),
             flush=True,
         )
+        startup_task = asyncio.create_task(start_background_services())
         capture_exit_task = asyncio.create_task(
             capture_exit_releases.monitor(
                 finalizer, finalizer_futures, shutdown_requested,
             )
         )
 
-        done, _ = await asyncio.wait(
-            {server_task, worker_task, stop_task},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
+        runtime_tasks = {server_task, worker_task, stop_task}
+        done, _ = await asyncio.wait(runtime_tasks | {startup_task}, return_when=asyncio.FIRST_COMPLETED)
+        if startup_task in done:
+            await startup_task
+            done, _ = await asyncio.wait(runtime_tasks, return_when=asyncio.FIRST_COMPLETED)
         if stop_task not in done:
             if server_task in done:
                 await server_task
@@ -726,6 +732,7 @@ async def run_runtime(*, stop_event: asyncio.Event | None = None) -> None:
     finally:
         active_error = sys.exc_info()[0] is not None
         app.state.desktop_shutdown_requested = True
+        shutdown_requested.set()
         stop_parent_watch()
         remove_handlers()
         stop_task.cancel()
@@ -735,6 +742,10 @@ async def run_runtime(*, stop_event: asyncio.Event | None = None) -> None:
             capture_exit_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await capture_exit_task
+        if startup_task is not None:
+            startup_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await startup_task
         if ingestion_diagnostics_task is not None:
             ingestion_diagnostics_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -749,11 +760,6 @@ async def run_runtime(*, stop_event: asyncio.Event | None = None) -> None:
         with contextlib.suppress(Exception):
             persist_kovaak_ingestion_diagnostics(ingestion_service)
         app.state.kovaak_ingestion_service = None
-        if capture_start_task is not None:
-            # 启动尚未完成就收到关闭（如秒开秒关）：先等 start 落地再 stop，
-            # 避免对同一服务并发 start/stop。
-            with contextlib.suppress(Exception):
-                await capture_start_task
         if capture_service is not None:
             # 终止采集伴生进程；有未收尾的原始件则留给下次启动扫尾。
             with contextlib.suppress(Exception):

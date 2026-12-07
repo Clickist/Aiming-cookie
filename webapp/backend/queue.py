@@ -221,7 +221,7 @@ def _all_sessions(user_id: str | None = None) -> list[dict]:
         entry = cached[1]
         if user_id is None or entry.get("user_id") == user_id:
             sessions.append(dict(entry))
-    for stale_id in [sid for sid in _SESSION_CACHE if sid not in seen_ids]:
+    for stale_id in set(_SESSION_CACHE).difference(seen_ids):
         _SESSION_CACHE.pop(stale_id, None)
     sessions.sort(key=lambda s: (s.get("created_at", ""), s.get("id", 0)), reverse=True)
     return sessions
@@ -1170,27 +1170,40 @@ async def set_failure_domain(session_id: int, failure_domain: str) -> bool:
     return True
 
 
-async def get_product_state(user_id: str) -> dict:
-    onboarding = file_store.read_json(_ONBOARDING_PATH) or {}
+def _product_history_flags(user_id: str) -> tuple[bool, bool, bool]:
+    from . import kovaak_run_store
+
+    paths = [p for p in file_store.list_dir(_SESSIONS_DIR) if p.stem.isdecimal()]
+    if len(paths) < kovaak_run_store.PRODUCT_RUN_LIMIT:
+        try:
+            first = file_store.read_json(f"{_SESSIONS_DIR}/{paths[0].name}") if paths else None
+            has_analysis = bool(first and first.get("user_id") == user_id and first.get("status") != "uploading")
+            if (not paths or has_analysis) and kovaak_run_store.first_run_proves_pending(
+                user_id, has_sessions=bool(paths),
+            ):
+                return True, True, has_analysis
+        except Exception:
+            log.debug("startup history probe failed; using full scan", exc_info=True)
+
     sessions = _all_sessions(user_id)
-    run_summaries: list[dict] = []
+    analyzed_run_ids = {s["kovaak_run_id"] for s in sessions if isinstance(s.get("kovaak_run_id"), int)}
     try:
-        from . import kovaak_run_store
-        run_summaries = await kovaak_run_store.list_kovaak_run_summaries(user_id)
+        has_runs, pending_runs = kovaak_run_store.product_run_flags(user_id, analyzed_run_ids)
     except Exception:
         log.exception("run summaries read failed user=%s", user_id)
-    run_count = len(run_summaries)
-    analysis_count = sum(1 for s in sessions if s.get("status") != "uploading")
-    pending_runs = any(
-        run.get("readiness_state") in {"pending_analysis", "incomplete_evidence"}
-        for run in run_summaries
-    )
+        has_runs, pending_runs = False, False
+    return has_runs, pending_runs, any(s.get("status") != "uploading" for s in sessions)
+
+
+async def get_product_state(user_id: str) -> dict:
+    onboarding = file_store.read_json(_ONBOARDING_PATH) or {}
+    has_runs, pending_runs, has_analyses = await asyncio.to_thread(_product_history_flags, user_id)
     return {
         "onboarding_completed": bool(onboarding.get("onboarding_completed")),
         "onboarding_completion_kind": onboarding.get("onboarding_completion_kind"),
         "has_pending_runs": pending_runs,
-        "has_runs": run_count > 0,
-        "has_analyses": analysis_count > 0,
+        "has_runs": has_runs,
+        "has_analyses": has_analyses,
     }
 
 

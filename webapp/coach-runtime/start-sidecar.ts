@@ -1,7 +1,20 @@
 #!/usr/bin/env node
+import { createHash } from "node:crypto";
+import { manualWindowsProxy, queryInternetSettings, windowsProxyErrorCode } from "./src/windows-proxy.ts";
 import { installProxyFetch } from "./src/proxy-fetch.ts";
 
 import { registerBunOAuthFlows } from "../../third_party/pi/packages/ai/src/bun-oauth.ts";
+
+if (process.platform === "win32" && process.argv.slice(2).includes("--check-windows-proxy")) {
+  try {
+    const settings = manualWindowsProxy(queryInternetSettings());
+    console.log(createHash("sha256").update(JSON.stringify(settings)).digest("hex"));
+  } catch (error) {
+    process.stderr.write(`Windows proxy check failed (${windowsProxyErrorCode(error)})\n`);
+    process.exit(1);
+  }
+  process.exit(0);
+}
 
 installProxyFetch();
 if ((globalThis as { Bun?: unknown }).Bun !== undefined) {

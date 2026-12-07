@@ -755,7 +755,18 @@ export function AppShell({ children }: { children: ReactNode }) {
           id={settingsRoute ? undefined : "main-content"}
           tabIndex={-1}
         >
-          {startupPending ? null : (
+          {startupPending ? (
+            <>
+              <div aria-hidden="true" className="task3-home-drag-band" onMouseDown={startWindowDraggingOnBackground} />
+              <div className="task3-workspace-loading" role="status">
+                <img className="task3-runtime-gate__mark" src="/logo-mark.png" alt="" />
+                <div className="task3-runtime-gate__track" aria-hidden="true">
+                  <div className="task3-runtime-gate__thumb" />
+                </div>
+                <span className="task3-runtime-gate__status">{t("history.refresh.loading")}</span>
+              </div>
+            </>
+          ) : (
             <>
               <div
                 aria-hidden={!coachWorkspaceRoute || undefined}
@@ -845,10 +856,10 @@ export function AppShell({ children }: { children: ReactNode }) {
           </main>
         ) : null}
       </div>
-      {desktopUpdate ? (
+      {!startupPending && desktopUpdate ? (
         <UpdatePrompt blocked={coachRunActive} onDismiss={() => setDesktopUpdate(null)} update={desktopUpdate} />
       ) : null}
-      {releaseNotice && !desktopUpdate ? (
+      {!startupPending && releaseNotice && !desktopUpdate ? (
         <ReleaseNoticeCard entry={releaseNotice.entry} onDismiss={dismissReleaseNotice} />
       ) : null}
       {sessionFeedback ? (

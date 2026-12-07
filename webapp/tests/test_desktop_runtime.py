@@ -258,6 +258,8 @@ async def test_runtime_starts_api_and_worker_before_ready_then_shuts_both_down(
 ) -> None:
     events: list[str] = []
     api_started = asyncio.Event()
+    release_reconcile = asyncio.Event()
+    ingestion_started = asyncio.Event()
     stop = asyncio.Event()
 
     class FakeServer:
@@ -281,6 +283,7 @@ async def test_runtime_starts_api_and_worker_before_ready_then_shuts_both_down(
 
     async def reconcile_traces(_data_root) -> dict:
         events.append("trace-reconcile")
+        await release_reconcile.wait()
         return {"attached": 0, "unavailable": 0, "quarantined": 0}
 
     async def reconcile_videos(_data_root) -> dict:
@@ -295,6 +298,7 @@ async def test_runtime_starts_api_and_worker_before_ready_then_shuts_both_down(
     class FakeIngestionService:
         def start(self) -> None:
             events.append("ingestion-start")
+            ingestion_started.set()
 
         def stop(self) -> None:
             events.append("ingestion-stop")
@@ -354,8 +358,12 @@ async def test_runtime_starts_api_and_worker_before_ready_then_shuts_both_down(
 
     task = asyncio.create_task(desktop_runtime.run_runtime(stop_event=stop))
     await asyncio.wait_for(api_started.wait(), timeout=1)
-    while "ready" not in events:
-        await asyncio.sleep(0)
+    async with asyncio.timeout(1):
+        while "trace-reconcile" not in events:
+            await asyncio.sleep(0)
+    assert "ready" in events
+    release_reconcile.set()
+    await asyncio.wait_for(ingestion_started.wait(), 2)
     stop.set()
     await asyncio.wait_for(task, timeout=1)
 
@@ -369,10 +377,10 @@ async def test_runtime_starts_api_and_worker_before_ready_then_shuts_both_down(
     ] == [
         "api-start",
         "worker-start",
+        "ready",
         "trace-reconcile",
         "video-reconcile",
         "ingestion-start",
-        "ready",
         "ingestion-stop",
         "api-stop",
         "worker-stop",
