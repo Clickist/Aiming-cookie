@@ -143,6 +143,7 @@ def resolve_time_window_stats_only(
     stats_event_times_seconds: Iterable[float] = (),
     time_limit_seconds: float | None = None,
     time_remaining_seconds: float | None = None,
+    timescale: float = 1.0,
     pause_count: int | float | str | None = None,
     pause_duration_seconds: float = 0.0,
     local_timezone: tzinfo | None = None,
@@ -155,10 +156,9 @@ def resolve_time_window_stats_only(
     183/183 runs (max 1.0s, 81 overnight-boundary runs included); the full-timer
     anchor ``time_limit - Time_Remaining`` matched on 119/119 non-pause timed
     runs. Pause runs diverge irrecoverably (3.5s..1505s), so the existing v1
-    pause fail-closed semantics are reused unchanged. Terminal semantics mirror
-    the production resolver exactly: stats event end first, full-timer anchor
-    (``time_limit - Time_Remaining``) only as the zero-kill fallback — so a run
-    resolves to the same window whether or not the .perf file exists.
+    pause fail-closed semantics are reused unchanged. The caller supplies end
+    events for event-terminated or unknown scenes. Fixed timers use the elapsed
+    game time divided by the scenario timescale, including the quiet tail.
 
     The naive start anchor timezone resolves with the same
     ``stats_local_to_utc.v1`` mapping contract as the production path:
@@ -187,7 +187,6 @@ def resolve_time_window_stats_only(
             raise TimeAlignmentError(
                 "anchor_timezone_unmapped: CSV-only start needs the filename date"
             )
-        # 跨午夜规则（81 局实证）：Challenge Start 晚于词干时刻 ⇒ 挑战始于前一天。
         day = filename_dt.date()
         if parsed.time() > filename_dt.time():
             day = day - timedelta(days=1)
@@ -202,13 +201,9 @@ def resolve_time_window_stats_only(
 
     events = _valid_event_seconds(stats_event_times_seconds)
     if events:
-        # production 同语义：stats 事件终点优先（含 pasu 杀敌加时超 nominal
-        # time_limit 的局——窗口必须跟随游戏时钟，不得被 nominal 满窗截断）。
         duration_ms = _round_ms(max(events) * 1000)
         end_source = "stats_event"
     else:
-        # 0 杀（tracking 类）局：满窗锚 tl−TR 兜底，对应 production 的
-        # timer_profile 位。tl 来源不可用时 fail-closed（duration_missing）。
         remaining = (
             float(time_remaining_seconds)
             if time_remaining_seconds is not None
@@ -216,7 +211,9 @@ def resolve_time_window_stats_only(
         )
         if time_limit_seconds is None or float(time_limit_seconds) <= 0:
             raise TimeAlignmentError("duration_missing: no CSV-only duration evidence")
-        duration_seconds = float(time_limit_seconds) - remaining
+        if not math.isfinite(timescale) or timescale <= 0:
+            raise TimeAlignmentError("duration_missing: invalid CSV-only timescale")
+        duration_seconds = (float(time_limit_seconds) - remaining) / timescale
         if duration_seconds <= 0:
             raise TimeAlignmentError("duration_missing: CSV-only full-timer not positive")
         duration_ms = _round_ms(duration_seconds * 1000)
@@ -329,9 +326,6 @@ def _resolve_start(
     if precise_ms <= 0:
         raise TimeAlignmentError("anchor_conflict: invalid Stats Challenge Start")
     if precise_ms // 1000 != perf_start_ms // 1000:
-        # 主源制（2026-08-25）：秒桶不一致不再整局判死。偏差 ≤2000ms 时
-        # 放行，Stats 毫秒锚为准，偏差以毫秒写入 warnings 供诊断包定位；
-        # >2000ms 仍视为两个锚点指向不同局，fail-closed。
         mismatch_ms = precise_ms - perf_start_ms
         if abs(mismatch_ms) > 2_000:
             raise TimeAlignmentError(
@@ -408,7 +402,11 @@ def _stats_value_to_epoch_ms(
             mapped_day = datetime.fromtimestamp(
                 perf_start_ms / 1_000, mapped_timezone
             ).date()
-            parsed = datetime.combine(mapped_day, parsed.time())
+            candidates = (
+                datetime.combine(mapped_day + timedelta(days=offset), parsed.time(), mapped_timezone)
+                for offset in (-1, 0, 1)
+            )
+            parsed = min(candidates, key=lambda day: abs(day.timestamp() * 1000 - perf_start_ms))
         parsed = parsed.replace(tzinfo=mapped_timezone)
     precise_ms = _round_ms(parsed.timestamp() * 1000)
     return precise_ms, "mapped_local_time" if is_time_only else "explicit_datetime", time_of_day_ms, mapping, None

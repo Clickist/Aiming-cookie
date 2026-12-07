@@ -105,16 +105,13 @@ export function Status({ tone = "neutral", className, children, ...props }: Badg
 }
 
 export interface NoticeProps extends Omit<HTMLAttributes<HTMLDivElement>, "title"> {
-  // success 已接入（1010 审计 P0-2）：Onboarding「连接成功」原先单通道一律
-  // error 渲染，红=成功语义反转；tone 样式按 design-system「成功=event-kill
-  // 文字（透明底+hairline 边）」承接。
   tone?: Exclude<Tone, "neutral">;
   title?: ReactNode;
 }
 
 export function Notice({ tone = "info", title, className, children, ...props }: NoticeProps) {
   return (
-    <div {...props} className={["ac-notice", className].filter(Boolean).join(" ")} data-tone={tone} role="note">
+    <div {...props} className={["ac-notice", className].filter(Boolean).join(" ")} data-tone={tone} role={props.role ?? "note"}>
       {title ? <div className="ac-notice__title">{title}</div> : null}
       <div className="ac-notice__body">{children}</div>
     </div>
@@ -336,7 +333,6 @@ export interface ToastProps extends Omit<HTMLAttributes<HTMLDivElement>, "onClos
 }
 
 export function Toast({ tone = "neutral", live = "polite", closeLabel, onClose, className, children, ...props }: ToastProps) {
-  // 关闭钮 aria 默认值走字典（i18n 批 5）；显式传入 closeLabel 的调用方不受影响。
   const t = useT();
   const resolvedCloseLabel = closeLabel ?? t("ui.toast.closeLabel");
   const onCloseRef = useRef(onClose);
@@ -413,10 +409,6 @@ export function Dialog({ open, onClose, title, children, footer }: DialogProps) 
   const presence = useAnimatedPresence(open, 180);
   useModalInteraction(open && presence.present, onClose, id);
   if (!presence.present) return null;
-  // portal 到 body：fixed 弹层不得留在组件树里——任何祖先带 transform（设置页
-  // 开关动画终态、区块入场动画的 fill-mode 都会留下恒等 transform）都会劫持
-  // fixed 包含块，把弹层“居中”进那个小容器（1.4.17 真机：添加 Provider 向导
-  // 在设置页顶部被裁切）。
   return createPortal(
     <>
       <div className="ac-dialog-backdrop" data-state={presence.state} onMouseDown={open ? onClose : undefined} />
@@ -432,8 +424,6 @@ export function Dialog({ open, onClose, title, children, footer }: DialogProps) 
       >
         <header className="ac-dialog__header">
           <h2 id={titleId}>{title}</h2>
-          {/* 与 Drawer 同源：关闭钮复用 IconButton 原语（hover/命中区/focus 合同集中一处），
-              不再重造裸 button。 */}
           <IconButton label="Close" onClick={onClose} size="compact"><IconClose /></IconButton>
         </header>
         <div className="ac-dialog__body">{children}</div>

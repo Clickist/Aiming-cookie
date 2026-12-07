@@ -44,6 +44,7 @@ vi.mock("@google/genai", () => {
 			MALFORMED_FUNCTION_CALL: "MALFORMED_FUNCTION_CALL",
 			UNEXPECTED_TOOL_CALL: "UNEXPECTED_TOOL_CALL",
 			NO_IMAGE: "NO_IMAGE",
+			TOO_MANY_TOOL_CALLS: "TOO_MANY_TOOL_CALLS",
 		},
 		FunctionCallingConfigMode: {
 			AUTO: "AUTO",
@@ -75,6 +76,20 @@ const context: Context = {
 };
 
 describe("Google raw stop reasons", () => {
+	it("maps the SDK TOO_MANY_TOOL_CALLS finish reason to an error", async () => {
+		googleGenAiMock.finishReason = "TOO_MANY_TOOL_CALLS";
+
+		const stream = streamGoogleGenerativeAi(getModel("google", "gemini-2.5-flash"), context, {
+			apiKey: "test-api-key",
+		});
+
+		const message = await stream.result();
+
+		expect(message.stopReason).toBe("error");
+		expect(message.rawStopReason).toBe("TOO_MANY_TOOL_CALLS");
+		expect(message.errorMessage).toBe("Provider stopped with: TOO_MANY_TOOL_CALLS");
+	});
+
 	it("preserves raw Gemini finish reasons for Google Generative AI errors", async () => {
 		googleGenAiMock.finishReason = "MALFORMED_FUNCTION_CALL";
 

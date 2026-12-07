@@ -36,5 +36,12 @@
     "rva_slot_target": null,
     "rva_slot_scene": null,
     "rva_blocks_expect": "0x53C3350"
+  },
+  "ef1bd86e9293e9d00a20b392f97dec8e2e74dc6510c9045d7f49a58cc173c4ff": {
+    "label": "KovaaK's 3.9.15 (88,409,400 B)",
+    "rva_guobjectarray": "0x51736E8",
+    "rva_slot_target": null,
+    "rva_slot_scene": null,
+    "rva_blocks_expect": "0x50FB450"
   }
 }

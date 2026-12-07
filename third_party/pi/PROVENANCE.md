@@ -25,11 +25,18 @@ implemented in the core package).
 
 ## Local modifications
 
-None. The two Windows path-compat patches previously carried on
+The vendored `packages/ai` has a narrow Coach compatibility patch: it pins
+`@google/genai` to `2.23.0` and forwards the per-request fetch to the Google
+and Vertex adapters through `HttpOptions.fetch`. Upstream 0.83.0 rejects
+custom fetch implementations, which prevented Coach's resilient fetch from
+reaching those transports. `packages/ai/test/fetch-option.test.ts` covers the
+custom-fetch path.
+
+The two Windows path-compat patches previously carried on
 `packages/agent/src/harness/env/nodejs.ts` and
 `packages/agent/src/harness/skills.ts` were dropped at this upgrade:
 upstream is now natively path-separator aware (backslash normalization and
-separator-aware basename/split), so the vendor tree matches upstream exactly.
+separator-aware basename/split), so those local patches are no longer needed.
 
 ## Package versions (at frozen commit)
 

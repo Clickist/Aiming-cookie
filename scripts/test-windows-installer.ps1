@@ -1,6 +1,9 @@
 ﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$InstallerPath,
+    [string]$ExpectedAppDataDirectory,
+    [string]$ProtectedAppDataDirectory,
+    [string]$PreservationMarkerPath,
     [switch]$RequireValidSignature,
     [switch]$InstallSmoke,
     [switch]$WebViewSmoke
@@ -18,21 +21,55 @@ if ($RequireValidSignature -and $signature.Status -ne "Valid") {
 }
 
 if ($InstallSmoke) {
+    if (-not $ExpectedAppDataDirectory -or -not $ProtectedAppDataDirectory -or -not $PreservationMarkerPath) {
+        throw "Install smoke requires an isolated Windows profile, its expected app-data directory, the protected existing app-data directory, and a preservation marker path."
+    }
+    $tauriConfigPath = Join-Path (Split-Path -Parent $PSScriptRoot) "webapp\frontend\src-tauri\tauri.conf.json"
+    $appIdentifier = (Get-Content -LiteralPath $tauriConfigPath -Raw | ConvertFrom-Json).identifier
+    if (-not $appIdentifier) { throw "Tauri app identifier is missing: $tauriConfigPath" }
+    $knownAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData)
+    $resolvedAppDataDirectory = [IO.Path]::GetFullPath((Join-Path $knownAppData $appIdentifier)).TrimEnd([IO.Path]::DirectorySeparatorChar)
+    $expectedAppData = [IO.Path]::GetFullPath($ExpectedAppDataDirectory).TrimEnd([IO.Path]::DirectorySeparatorChar)
+    $protectedAppData = [IO.Path]::GetFullPath($ProtectedAppDataDirectory).TrimEnd([IO.Path]::DirectorySeparatorChar)
+    $markerPath = [IO.Path]::GetFullPath($PreservationMarkerPath)
+    if (-not [string]::Equals($resolvedAppDataDirectory, $expectedAppData, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Current Windows Known Folder resolves Tauri app data to '$resolvedAppDataDirectory', not the isolated target '$expectedAppData'."
+    }
+    if ([string]::Equals($expectedAppData, $protectedAppData, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Install smoke refuses to launch against the protected existing app-data directory '$protectedAppData'."
+    }
+    $markerPrefix = $protectedAppData + [IO.Path]::DirectorySeparatorChar
+    if (-not $markerPath.StartsWith($markerPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Preservation marker must be inside the protected app-data directory '$protectedAppData'."
+    }
+    if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) {
+        throw "Preservation marker is missing: $markerPath"
+    }
+    $preservationMarkerHash = (Get-FileHash -LiteralPath $markerPath -Algorithm SHA256).Hash
+    $markerRelativePath = $markerPath.Substring($markerPrefix.Length)
+    $isolatedMarkerPath = Join-Path $expectedAppData $markerRelativePath
+    if (Test-Path -LiteralPath $isolatedMarkerPath) {
+        throw "Isolated app-data directory already contains the protected marker: $isolatedMarkerPath"
+    }
+    $existingAppDataEntry = Get-ChildItem -LiteralPath $expectedAppData -Force -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($existingAppDataEntry) {
+        throw "Install smoke requires an empty first-launch app-data directory: $expectedAppData"
+    }
+
     $installRoot = Join-Path ([IO.Path]::GetTempPath()) ("aiming-cookie-install-smoke-" + [guid]::NewGuid().ToString("N"))
     $smokeAppData = Join-Path ([IO.Path]::GetTempPath()) ("aiming-cookie-appdata-smoke-" + [guid]::NewGuid().ToString("N"))
     $previousAppData = $env:APPDATA
     $previousBrowserArgs = $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
     $previousCdpUrl = $env:AIMING_COOKIE_TAURI_CDP_URL
+    $previousExpectedAppData = $env:AIMING_COOKIE_EXPECTED_APP_DATA
     $previousScreenshot = $env:AIMING_COOKIE_TAURI_SMOKE_SCREENSHOT
-    # NSIS 会把本次安装目录写进 HKCU\Software\Aimingcookie（下次安装/更新的
-    # 默认目录）。不恢复的话，冒烟之后真机静默安装/更新会被导回已删除的
-    # 冒烟临时目录（2026-10-02 1.3.5 真机覆盖装踩坑）。
     $smokeRegKey = "HKCU:\Software\Aimingcookie\Aiming Cookie"
-    # 自检：路径含不可见控制字符时 Get-Item 必失败，这里显式报错防再静默失效。
-    if (-not (Get-Item -LiteralPath $smokeRegKey -ErrorAction SilentlyContinue)) {
-        Write-Error "Smoke registry key not found (self-check): $smokeRegKey"
+    $previousInstallKeyExisted = Test-Path -LiteralPath $smokeRegKey
+    $previousInstallDir = if ($previousInstallKeyExisted) {
+        (Get-ItemProperty -LiteralPath $smokeRegKey -ErrorAction SilentlyContinue).'(default)'
+    } else {
+        $null
     }
-    $previousInstallDir = (Get-ItemProperty -LiteralPath $smokeRegKey -ErrorAction SilentlyContinue).'(default)'
     New-Item -ItemType Directory -Path $installRoot | Out-Null
     try {
         Start-Process -FilePath $InstallerPath -ArgumentList @("/S", "/D=$installRoot") -Wait -NoNewWindow
@@ -40,9 +77,6 @@ if ($InstallSmoke) {
         if (-not $app) { throw "Installer did not place an executable in $installRoot" }
         Write-Host "Install smoke placed: $($app.FullName)"
         New-Item -ItemType Directory -Path $smokeAppData | Out-Null
-        # 注意：APPDATA 覆盖只隔离 WebView2 用户目录，不影响 Tauri app_data_dir
-        # （Windows 走 Known Folder）。打包冒烟因此跑在真实 profile 上，断言仅
-        # 产品表面渲染；真全新环境需 identifier 覆盖构建（见 docs/testing-tiers.md L3）。
         $env:APPDATA = $smokeAppData
         if ($WebViewSmoke) {
             $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
@@ -50,6 +84,7 @@ if ($InstallSmoke) {
             try { $cdpPort = $listener.LocalEndpoint.Port } finally { $listener.Stop() }
             $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$cdpPort"
             $env:AIMING_COOKIE_TAURI_CDP_URL = "http://127.0.0.1:$cdpPort"
+            $env:AIMING_COOKIE_EXPECTED_APP_DATA = $expectedAppData
             $env:AIMING_COOKIE_TAURI_SMOKE_SCREENSHOT = Join-Path (
                 Split-Path -Parent $InstallerPath
             ) "$([IO.Path]::GetFileNameWithoutExtension($InstallerPath))-launch-smoke.png"
@@ -82,6 +117,12 @@ if ($InstallSmoke) {
                 } finally {
                     Pop-Location
                 }
+            }
+            if (-not (Test-Path -LiteralPath $expectedAppData)) {
+                throw "Installed application did not create its isolated app-data directory: $expectedAppData"
+            }
+            if (Test-Path -LiteralPath $isolatedMarkerPath) {
+                throw "Protected existing configuration marker appeared in the isolated app-data directory: $isolatedMarkerPath"
             }
 
             $second = Start-Process -FilePath $app.FullName -PassThru
@@ -124,15 +165,27 @@ if ($InstallSmoke) {
         $env:APPDATA = $previousAppData
         $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $previousBrowserArgs
         $env:AIMING_COOKIE_TAURI_CDP_URL = $previousCdpUrl
+        $env:AIMING_COOKIE_EXPECTED_APP_DATA = $previousExpectedAppData
         $env:AIMING_COOKIE_TAURI_SMOKE_SCREENSHOT = $previousScreenshot
-        # The smoke directory only contains generated installer output.
         if (Test-Path -LiteralPath $installRoot) { Remove-Item -LiteralPath $installRoot -Recurse -Force -ErrorAction SilentlyContinue }
         if (Test-Path -LiteralPath $smokeAppData) { Remove-Item -LiteralPath $smokeAppData -Recurse -Force -ErrorAction SilentlyContinue }
-        if ($null -ne $previousInstallDir) {
-            New-Item -ItemType Directory -Path (Split-Path -Parent $smokeRegKey) -Force | Out-Null
-            Set-ItemProperty -LiteralPath $smokeRegKey -Name '(default)' -Value $previousInstallDir
+        if ($previousInstallKeyExisted) {
+            New-Item -Path $smokeRegKey -Force | Out-Null
+            if ($null -ne $previousInstallDir) {
+                Set-ItemProperty -LiteralPath $smokeRegKey -Name '(default)' -Value $previousInstallDir
+            } else {
+                Remove-ItemProperty -LiteralPath $smokeRegKey -Name '(default)' -ErrorAction SilentlyContinue
+            }
         } elseif (Test-Path -LiteralPath $smokeRegKey) {
             Remove-Item -LiteralPath $smokeRegKey -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        $preservedMarkerHash = if (Test-Path -LiteralPath $markerPath -PathType Leaf) {
+            (Get-FileHash -LiteralPath $markerPath -Algorithm SHA256).Hash
+        } else {
+            $null
+        }
+        if ($preservedMarkerHash -ne $preservationMarkerHash) {
+            throw "Protected configuration marker changed during install smoke: $markerPath"
         }
     }
 }

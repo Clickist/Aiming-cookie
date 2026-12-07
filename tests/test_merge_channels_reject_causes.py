@@ -22,7 +22,6 @@ def _aim(n, median, share):
 
 
 def test_reject_causes_click_geom_starved():
-    # n 不足 + 中位爆表 + 语义低 → 三码齐挂；xcorr 偏差进 detail（诊断留档）
     causes, detail = mc._reject_causes(
         _check(3, 12.0), _aim(0, None, None), False,
         {"click_to_death_latency_ms": {"n": 2}}, 1.125,
@@ -35,8 +34,24 @@ def test_reject_causes_click_geom_starved():
     assert detail["xcorr_dev_s"] == 1.125 and detail["game_fingerprint"] == "fp1"
 
 
+def test_reject_causes_no_click_samples_does_not_claim_bad_median():
+    causes, detail = mc._reject_causes(
+        _check(0, None), None, True, {}, 0.0,
+        round_verdicts=None, verdict_reuse={}, game_fp=None)
+    assert causes == ["click_geom_n_below_min"]
+    assert detail["check_n"] == 0
+    assert "check_median_deg" not in detail
+
+
+def test_reject_causes_missing_median_with_enough_samples():
+    causes, detail = mc._reject_causes(
+        _check(mc.CLICK_CHECK_MIN_N, None), None, True, {}, 0.0,
+        round_verdicts=None, verdict_reuse={}, game_fp=None)
+    assert causes == ["click_geom_median_missing"]
+    assert detail["check_median_deg"] is None
+
+
 def test_reject_causes_aim_band_only():
-    # click 几何健康、aim 中位落在降级带上界之外（>7°）→ 仅 aim 侧码
     causes, _ = mc._reject_causes(
         _check(9, 0.4), _aim(12, mc.AIM_MEDIAN_DEGRADED_MAX_DEG + 0.5, 0.8),
         True, {}, 0.05, round_verdicts=None, verdict_reuse=None, game_fp=None)
@@ -60,14 +75,12 @@ def test_reject_causes_per_round_all_failed():
 
 
 def test_reject_causes_none_check_kept_out():
-    # camera 零帧等无回执路径不产生几何码（该路径直接挂 camera_zero_frames）
     causes, _ = mc._reject_causes(
         None, None, False, None, 0.0, round_verdicts=None,
         verdict_reuse=None, game_fp=None)
     assert causes == ["click_semantics_low", "no_prior_verdict_reuse"]
 
 
-# ---------------- §3.3 局末存活过滤（kill_click_check） ----------------
 
 class _TmpChdir:
     def __init__(self, path):
@@ -126,17 +139,33 @@ def _run_kill_click(tmp_path, lives):
 
 
 def test_kill_click_skips_survival_tail_life(tmp_path):
-    # 局末存活 life（death_event=False，t_end=5.0=窗尾）：不得与窗尾点击假配对
     lives = [{"t_start": 0.0, "t_end": 2.0, "death_event": True},
              {"t_start": 2.02, "t_end": 5.0, "death_event": False}]
     result = _run_kill_click(_round_fixture(tmp_path, lives), lives)
-    assert result["n"] == 1          # 只有 @2.0 的真死亡参与配对
+    assert result["n"] == 1
     assert result["median_deg"] is not None
 
 
 def test_kill_click_legacy_schema_keeps_all_lives(tmp_path):
-    # 旧 index（lives 无 death_event 键）：行为不变，全部计入
     lives = [{"t_start": 0.0, "t_end": 2.0},
              {"t_start": 2.02, "t_end": 5.0}]
     result = _run_kill_click(_round_fixture(tmp_path, lives), lives)
     assert result["n"] >= 2
+
+
+def test_geometry_checks_share_each_round_read(tmp_path, monkeypatch):
+    lives = [{"t_start": 0, "t_end": 2.0}, {"t_start": 2.02, "t_end": 5.0}]
+    _round_fixture(tmp_path, lives)
+    r = {"round": 1, "targets": [{"addr": 0x7FF600000001, "lives": lives}]}
+    cam, inp = _cam_inp()
+    times = [frame[0] for frame in cam["frames"]]
+    clicks = inp["clicks_perf"]
+    expected = (mc.kill_click_check(tmp_path, [r], cam, times, 0, clicks),
+                mc.death_aim_check(tmp_path, [r], cam, times))
+    opens = []
+    def counted(path, **kwargs):
+        opens.append(path)
+        return open(path, **kwargs)
+    monkeypatch.setattr(mc, "open", counted, raising=False)
+    assert mc._geometry_checks(tmp_path, [r], cam, times, clicks_src=clicks, win_ms=200) == expected
+    assert len(opens) == 1

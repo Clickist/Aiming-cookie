@@ -16,10 +16,8 @@ tauri-build = { version = "2", features = [] }
 rand = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri = { version = "2", features = ["protocol-asset"] }
+tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
 tauri-plugin-dialog = "2"
-# deep-link feature：二次启动时把 argv 里的 deep-link URL 转交已运行实例的
-# deep-link 插件（Windows 协议唤起走 argv，插件自身不监听）。
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"

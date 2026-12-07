@@ -27,21 +27,13 @@ from .native_capture_client import (
 _TERMINAL_VIDEO_ERRORS = {
     "capture_coverage_gap": "video_coverage_gap",
     "capture_session_mismatch": "video_capture_session_mismatch",
-    # [fix 2026-10-07 W8] native 的 capture_window_invalid = 窗口整体不在
-    # replay 覆盖内（重启后全量补跑旧局的必然形态），与 control_window_invalid
-    # （Python 侧窗口合法性，如 >300s）语义不同，拆码让补跑旧局在历史页/诊断
-    # 里可辨认；前端合同=未知码原样显示，无需前端改动。
     "capture_window_invalid": "video_replay_window_out_of_range",
     "control_window_invalid": "video_window_invalid",
     "capture_video_invalid": "video_hardware_invalid",
-    # control_auth_failed 是鉴权层终态失败；control_message_invalid 自
-    # 0930 提案 D 起归入客户端可重试码（传输层腐蚀症状），不再映射终态。
     "control_auth_failed": "video_capture_protocol_invalid",
     "managed_path_invalid": "video_capture_protocol_invalid",
 }
 
-# [fix 2026-10-07 W7] 补跑预判的 30 天活动窗：只把「最近 30 天内打的局」
-# 当补跑预判对象，远古窗口（含测试假窗口）不截胡。
 _REPLAY_REBUILD_ACTIVITY_WINDOW_MS = 30 * 24 * 60 * 60 * 1000
 log = logging.getLogger(__name__)
 
@@ -128,6 +120,25 @@ def _window_is_stale(run: dict, now_ms: int) -> bool:
     )
 
 
+def _raw_snapshot_within_retention(run: dict, now_ms: int) -> bool:
+    start_ms = run.get("window_start_epoch_ms")
+    return (
+        not isinstance(start_ms, bool)
+        and isinstance(start_ms, int)
+        and now_ms <= start_ms + kovaak_run_store.MAX_SNAPSHOT_SPAN_MS
+    )
+
+
+def _has_fine_trace_verdict(run: dict) -> bool:
+    return (
+        run.get("trace_state") == "unavailable"
+        and run.get("trace_error") not in {
+            None,
+            "trace_snapshot_out_of_coverage",
+        }
+    )
+
+
 def _request_identity(run: dict) -> tuple[str, str]:
     identity = {
         "run_id": run["id"],
@@ -164,8 +175,6 @@ class KovaaKCaptureFinalizer:
         self._data_root = Path(data_root).resolve()
         self._raw_input_snapshot_path = Path(raw_input_snapshot_path).resolve()
         self._user_id = user_id
-        # 按局增量遥测切窗（见 telemetry_capture_service.request_run_cut）：
-        # fire-and-forget，签名 (run_id, window_start_ms, window_end_ms)。
         self._telemetry_cut_hook = telemetry_cut_hook
 
     async def shutdown(self) -> None:
@@ -283,7 +292,6 @@ class KovaaKCaptureFinalizer:
     ) -> dict:
         source_key = _source_key(discovery)
         if kovaak_run_store.is_kovaak_run_source_deleted(self._user_id, source_key):
-            # 用户已删除该 run：源 CSV 仍在游戏目录，不再重新导入。
             log.info(
                 "KovaaK ingestion skipped stem=%s phase=finalize code=source_deleted_by_user",
                 source_key,
@@ -292,18 +300,11 @@ class KovaaKCaptureFinalizer:
                 "source deleted by user", code="source_deleted_by_user",
             )
         ingest_started = time.monotonic()
-        # [fix 2026-10-27] 启动补跑早退：watcher 的已发射集合只在内存，重启后
-        # 会把最近 50 个/目录（共 100 个）重新送进来；已终态且源 revision 未变
-        # 的局再走一遍解析+哈希，会在启动期串行占满事件循环（实测 100 局
-        # ~130s，期间 API 完全不响应）。这里只跳过"证据已终态"的局——trace
-        # 未 attached 的仍需下沉到 heal-from-disk。
         existing = await kovaak_run_store.get_kovaak_run_by_source_key(
             self._user_id, source_key,
         )
         if existing is not None and _run_is_already_settled(existing, discovery):
             return existing
-        # 解析前截胡过期局：这些局注定走补跑预判终态，整轮 CSV 解析 + 哈希
-        # 全是白费。启动补跑 145s 里最大的一块就在这里（30 个旧局 × ~4.8s）。
         if (
             existing is not None
             and _sources_unchanged(existing, discovery)
@@ -332,9 +333,6 @@ class KovaaKCaptureFinalizer:
         timings["ingest"] = (time.monotonic() - ingest_started) * 1000.0
 
         if not run.get("stats_path"):
-            # stats 缺失=真的没有源，继续等；performance 缺失不再阻塞：
-            # 2026-10-08 起 finalize 走 CSV-only 对齐（kovaak_run_store），
-            # KovaaK 不产 .perf 的机器由此放行（waiting_for_sources 永久卡死病灶）。
             if (
                 run.get("finalization_state") != "pending"
                 or run.get("finalization_error") != "waiting_for_sources"
@@ -384,33 +382,15 @@ class KovaaKCaptureFinalizer:
                 run, None, require_coverage=False,
             )
             if trace_pending is not None:
-                # The video window is terminally invalid; a trace that
-                # cannot attach now must not hot-loop the finalized run.
                 trace_pending = None
             return await self._finish_or_retry_trace(
                 run, trace_pending, "video_window_invalid",
             )
 
-        # [fix 2026-10-07 W7] 补跑预判跳过：重启/首启的全量补跑会把远早于
-        # 采集覆盖（video replay buffer=300s=MAX_CAPTURE_WINDOW_MS 同源设计值；
-        # raw ring 保留=10min=MAX_SNAPSHOT_SPAN_MS）的旧局整队送进 export +
-        # trace 重试，每一局都是注定失败的 IO 与日志放大（10-07 报障实锤：
-        # queue_depth 84 全量补跑，40+ 局 video_window_invalid/trace_stale）。
-        # 预判只在「30 天活动窗内且窗口终点早于 video 覆盖下界（两界中更严
-        # 的 300s）」时截胡：更老的局量少且老路径终态语义本就正确；刚打完的
-        # 局（窗口终点距现在秒级）不受影响。时间源 wall clock，预判不抛错。
         now_ms = int(time.time() * 1000)
         if _window_is_stale(run, now_ms):
-            # [fix 2026-10-09] 补跑预判只补终态，不清既有证据，可自愈：
-            # mark_run_video_unavailable 对 attached 视频自保护，而 trace 侧
-            # 此前被无条件翻转——v1.4.5~v1.4.9 每次重启补跑都会把近期局已
-            # attach 的 Raw 轨迹清成 unavailable（10-09 报障实锤：更新重启后
-            # 前一晚的局全部 Raw 不可用）。现在 attached 不翻转；已被历史
-            # 版本清掉的局，磁盘上仍留有窗口切片文件时回挂自愈。
             return await self._settle_stale_replay(run)
 
-        # 挑战窗有效即触发按局增量遥测切窗（与 mp4/raw-input 同一收尾时机；
-        # 服务侧幂等去重 + fire-and-forget，失败不影响本函数）。
         if self._telemetry_cut_hook is not None:
             try:
                 self._telemetry_cut_hook(run["id"], start_epoch_ms, end_epoch_ms)
@@ -458,10 +438,6 @@ class KovaaKCaptureFinalizer:
         capture_session_id = status.get("captureSessionId")
         persisted_capture_session_id = run.get("capture_session_id")
         trace_needs_snapshot = run.get("trace_state") in {"none", "pending"}
-        # A capture session the native side no longer holds (e.g. after a
-        # desktop restart) can never be re-exported: its replay buffer is
-        # gone, so the mismatch is terminal for the video instead of a
-        # retryable loop. Already attached video keeps its evidence.
         video_session_mismatch = (
             isinstance(persisted_capture_session_id, str)
             and capture_session_id != persisted_capture_session_id
@@ -480,10 +456,6 @@ class KovaaKCaptureFinalizer:
         if trace_needs_snapshot:
             trace_started = time.monotonic()
             snapshot: dict[str, object] | None = None
-            # 收尾局也要取覆盖回执：游戏退出后 phase 进入 finalizing（raw 后端在
-            # release 前仍保留），若只认 capturing/degraded，收尾局的 trace 会一直
-            # 等到 10 分钟保留期结束才被判 stale。这里仅放宽「何时可取回执」，覆盖
-            # 门本身不变（receipt 仍由 attach_mouse_trace_snapshot_window 校验）。
             if (
                 status.get("phase") in {"capturing", "degraded", "finalizing"}
                 and status.get("raw", {}).get("state") in {"capturing", "finalizing"}
@@ -663,15 +635,23 @@ class KovaaKCaptureFinalizer:
 
         解析前后两个调用点共用：解析前调用可以整轮跳过 CSV 解析/哈希。
         """
+        trace_pending: RetryableIngestionError | None = None
         if run.get("trace_state") != "attached":
             healed = await kovaak_run_store.reattach_mouse_trace_from_disk(
                 run["id"], self._user_id,
             )
             if healed is not None:
                 run = healed
+            elif (
+                _raw_snapshot_within_retention(run, int(time.time() * 1000))
+                and self._raw_input_snapshot_path.is_file()
+                and not _has_fine_trace_verdict(run)
+            ):
+                # Raw Input persists for ten minutes, longer than video replay.
+                run, trace_pending = await self._attach_trace_snapshot(
+                    run, None, require_coverage=False,
+                )
             else:
-                # 已有细分终态判词的局不被粗判词覆盖（heal-from-disk
-                # 优先级不变）；pending/none 照旧翻转。
                 run = await kovaak_run_store.mark_mouse_trace_unavailable(
                     run["id"], self._user_id, "trace_snapshot_out_of_coverage",
                     preserve_fine_verdict=True,
@@ -679,7 +659,9 @@ class KovaaKCaptureFinalizer:
         run = await kovaak_run_store.mark_run_video_unavailable(
             run["id"], self._user_id, "video_replay_expired",
         ) or run
-        return await self._finish_or_retry_trace(run, None, "video_replay_expired")
+        return await self._finish_or_retry_trace(
+            run, trace_pending, "video_replay_expired",
+        )
 
     async def _finish_or_retry_trace(
         self,

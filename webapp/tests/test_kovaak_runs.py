@@ -83,13 +83,10 @@ def test_training_at_parsed_from_kovaak_source_key_stem():
     expected = datetime(2026, 9, 8, 2, 58, 11).astimezone(timezone.utc).strftime(
         "%Y-%m-%dT%H:%M:%SZ",
     )
-    # 真实词干形态："<场景> - challenge - <date>-<time>"（时间在词干中部）。
     assert _training_at_from_source_key(
         "beanclick - challenge - 2026.09.08-02.58.11",
     ) == expected
-    # 兼容时间在词干开头的形态。
     assert _training_at_from_source_key("2026.09.08 02.58.11 beanclick") == expected
-    # 无时间词干 / 缺字段 / 非法日期：回退 None（调用方再回退 created_at）。
     assert _training_at_from_source_key("beanclick") is None
     assert _training_at_from_source_key("2026.09.08") is None
     assert _training_at_from_source_key("2026.13.08-02.58.11") is None
@@ -100,16 +97,13 @@ def test_run_score_projected_from_stats_summary_and_missing_tolerated():
     """单局分数来自 Stats summary 块的 Score 键；缺失/不可解析为 None，不硬造。"""
     from webapp.backend.kovaak_run_projection import _run_score, public_kovaak_run
 
-    # 真实 fixture 形态（浮点字符串）与整数形态。
     assert _run_score({"stats_summary": {"summary": {"Score": "1074.049561"}}}) == 1074.049561
     assert _run_score({"stats_summary": {"summary": {"Score": "41250"}}}) == 41250
-    # 缺 Score 键 / 缺 summary / 缺 stats_summary / 非 scalar / 非数值：None。
     assert _run_score({"stats_summary": {"summary": {}}}) is None
     assert _run_score({"stats_summary": {}}) is None
     assert _run_score({}) is None
     assert _run_score({"stats_summary": {"summary": {"Score": None}}}) is None
     assert _run_score({"stats_summary": {"summary": {"Score": "abc"}}}) is None
-    # 投影输出带 score 标量，浅列表投影同样携带（summary 本身不外泄）。
     row = {
         "id": 7,
         "scenario": "s",
@@ -255,8 +249,6 @@ async def test_list_and_get_are_owner_scoped():
 
 @pytest.mark.asyncio
 async def test_corrupt_session_file_is_skipped_by_run_lists():
-    # 回归：sessions/ 里截断 JSON（崩溃写一半）曾让 /api/kovaak-runs 列表与
-    # 详情 500——_analysis_counts_by_run 现按 _all_runs 口径跳过坏文件计 0。
     from webapp.backend import config
 
     await kovaak_run_store.upsert_kovaak_run(
@@ -934,10 +926,8 @@ async def test_run_analysis_endpoint_freezes_owned_snapshot_once_for_same_idempo
     assert response.status_code == 200
     assert replay.status_code == 200
     assert replay.json() == response.json()
-    assert calls == 2  # second call is deduplicated by run, not skipped by a journal
+    assert calls == 2
     session = await queue.get_session(response.json()["session_id"])
-    # CV 退役（2026-10-24）：multimodal 档不再被选择，冻结快照自选落
-    # input_native；managed video 指纹仍照常冻结进快照。
     assert session["input_mode"] == "input_native"
     assert session["kovaak_run_id"] == run["id"]
     assert session["input_snapshot"]["scenario_identity_version"] == "kovaak_scenario.v1"
@@ -1086,8 +1076,8 @@ async def test_multimodal_rejects_stats_mtime_changed_before_snapshot(
 
 
 @pytest.mark.asyncio
-async def test_multimodal_rejects_video_replaced_after_freeze_before_copy(
-    monkeypatch, tmp_path: Path,
+async def test_telemetry_discards_video_replaced_after_freeze_before_copy(
+    monkeypatch, tmp_path: Path, caplog,
 ):
     from webapp.backend import analysis_service, config, queue
 
@@ -1097,8 +1087,6 @@ async def test_multimodal_rejects_video_replaced_after_freeze_before_copy(
         user_id="owner-video-copy-race",
         source_key="video-copy-race-run",
     )
-    # CV 退役（2026-10-24）：multimodal 档不再被选择；managed video 别名冻结
-    # 只属于 telemetry_multimodal 档 → 配对外部遥测让快照选到遥测档。
     from webapp.tests.test_external_telemetry_analysis_input import (
         _write_paired_external_run,
     )
@@ -1119,22 +1107,20 @@ async def test_multimodal_rejects_video_replaced_after_freeze_before_copy(
 
     monkeypatch.setattr(analysis_service, "copy_path_to_path", replace_video_then_copy)
 
-    with pytest.raises(analysis_service.ProductCommandError) as exc_info:
-        await analysis_service.create_analysis_from_run(
-            "owner-video-copy-race",
-            run["id"],
-            input_mode="multimodal",
-            managed_video_source=video,
-        )
-
-    assert exc_info.value.code == "source_unavailable"
-    assert str(video) not in exc_info.value.message
-    assert await queue.get_active_session("owner-video-copy-race") is None
+    created = await analysis_service.create_analysis_from_run(
+        "owner-video-copy-race", run["id"], managed_video_source=video,
+    )
+    assert created["input_mode"] == "telemetry_multimodal"
+    assert "video_missing" in created["limitations"]
+    session = await queue.get_session(created["session_id"])
+    assert session["status"] == "queued" and not session["video_path"]
+    assert "code=video_unavailable cause=source_unavailable" in caplog.text
+    assert str(video) not in caplog.text
 
 
 @pytest.mark.asyncio
-async def test_multimodal_rejects_video_mtime_changed_after_freeze_before_copy(
-    monkeypatch, tmp_path: Path,
+async def test_telemetry_discards_video_mtime_changed_after_freeze_before_copy(
+    monkeypatch, tmp_path: Path, caplog,
 ):
     from webapp.backend import analysis_service, config, queue
 
@@ -1144,8 +1130,6 @@ async def test_multimodal_rejects_video_mtime_changed_after_freeze_before_copy(
         user_id="owner-video-copy-mtime-race",
         source_key="video-copy-mtime-race-run",
     )
-    # CV 退役（2026-10-24）：配对外部遥测使快照选到 telemetry_multimodal，
-    # managed video 别名冻结路径保持被测。
     from webapp.tests.test_external_telemetry_analysis_input import (
         _write_paired_external_run,
     )
@@ -1170,22 +1154,18 @@ async def test_multimodal_rejects_video_mtime_changed_after_freeze_before_copy(
 
     monkeypatch.setattr(analysis_service, "copy_path_to_path", touch_video_then_copy)
 
-    with pytest.raises(analysis_service.ProductCommandError) as exc_info:
-        await analysis_service.create_analysis_from_run(
-            "owner-video-copy-mtime-race",
-            run["id"],
-            input_mode="multimodal",
-            managed_video_source=video,
-        )
-
-    assert exc_info.value.code == "source_unavailable"
-    assert str(video) not in exc_info.value.message
-    assert await queue.get_active_session("owner-video-copy-mtime-race") is None
+    created = await analysis_service.create_analysis_from_run(
+        "owner-video-copy-mtime-race", run["id"], managed_video_source=video,
+    )
+    session = await queue.get_session(created["session_id"])
+    assert session["status"] == "queued" and not session["video_path"]
+    assert "code=video_unavailable cause=source_unavailable" in caplog.text
+    assert str(video) not in caplog.text
 
 
 @pytest.mark.asyncio
-async def test_multimodal_reports_video_disappearance_during_managed_copy(
-    monkeypatch, tmp_path: Path,
+async def test_telemetry_discards_video_disappearing_during_managed_copy(
+    monkeypatch, tmp_path: Path, caplog,
 ):
     from webapp.backend import analysis_service, config, queue
 
@@ -1195,8 +1175,6 @@ async def test_multimodal_reports_video_disappearance_during_managed_copy(
         user_id="owner-video-copy-disappears",
         source_key="video-copy-disappears-run",
     )
-    # CV 退役（2026-10-24）：配对外部遥测使快照选到 telemetry_multimodal，
-    # managed video 别名冻结路径保持被测。
     from webapp.tests.test_external_telemetry_analysis_input import (
         _write_paired_external_run,
     )
@@ -1217,17 +1195,13 @@ async def test_multimodal_reports_video_disappearance_during_managed_copy(
 
     monkeypatch.setattr(analysis_service, "copy_path_to_path", delete_video_then_copy)
 
-    with pytest.raises(analysis_service.ProductCommandError) as exc_info:
-        await analysis_service.create_analysis_from_run(
-            "owner-video-copy-disappears",
-            run["id"],
-            input_mode="multimodal",
-            managed_video_source=video,
-        )
-
-    assert exc_info.value.code == "source_unavailable"
-    assert str(video) not in exc_info.value.message
-    assert await queue.get_active_session("owner-video-copy-disappears") is None
+    created = await analysis_service.create_analysis_from_run(
+        "owner-video-copy-disappears", run["id"], managed_video_source=video,
+    )
+    session = await queue.get_session(created["session_id"])
+    assert session["status"] == "queued" and not session["video_path"]
+    assert "code=video_unavailable" in caplog.text
+    assert str(video) not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -1576,8 +1550,6 @@ async def test_automatic_trace_attachment_requires_native_snapshot_coverage_wate
     performance = tmp_path / "Scenario Performance.perf"
     performance.write_bytes(b"performance")
     raw_snapshot = tmp_path / "raw.bin"
-    # A player may be still through the final part of a Challenge. The last Raw
-    # event therefore cannot be used as a tail-coverage signal.
     kovaak_run_store.write_mouse_snapshot(raw_snapshot, [
         {"timestamp_ms": 1_100, "dx": 3, "dy": -2, "buttons": 0},
     ])
@@ -1658,7 +1630,6 @@ async def test_stale_snapshot_coverage_becomes_unavailable_after_retention(
     assert run["trace_state"] == "unavailable"
     assert run["trace_error"] == "trace_snapshot_stale"
     assert run["mouse_trace_path"] is None
-    # The run record is still persisted so the run is not lost.
     stored = await kovaak_run_store.get_kovaak_run(run["id"], "u1")
     assert stored is not None
     assert stored["trace_state"] == "unavailable"
@@ -1928,7 +1899,7 @@ async def test_reconcile_recovers_attached_trace_missing_evidence_from_orphan(
         {"timestamp_ms": start + 30_000, "dx": 1, "dy": 1, "buttons": 0},
     ])
     await kovaak_run_store.attach_mouse_trace(run["id"], "u1", str(real))
-    real.unlink()  # 迁移类事故：文件没了，attached 指针成僵尸
+    real.unlink()
 
     orphans = data_root / "runs" / "orphans"
     orphans.mkdir(parents=True, exist_ok=True)
@@ -2040,7 +2011,7 @@ async def test_reconcile_demotes_attached_video_missing_evidence(tmp_path: Path)
         expected_request_digest="b" * 64,
         data_root=data_root,
     )
-    zombie_video.unlink()  # 迁移类事故：attached 后文件丢失
+    zombie_video.unlink()
 
     outcome = await kovaak_run_store.reconcile_run_videos(data_root)
 
@@ -2208,22 +2179,19 @@ def test_challenge_button_samples_held_counts_in_window_held_samples(tmp_path: P
         {"timestamp_ms": 1, "dx": 0, "dy": 1, "buttons": 1},
         {"timestamp_ms": 2, "dx": 1, "dy": 1, "buttons": 1},
         {"timestamp_ms": 3, "dx": 0, "dy": 0, "buttons": 0},
-        {"timestamp_ms": 900, "dx": 2, "dy": 0, "buttons": 1},  # 窗外不计
+        {"timestamp_ms": 900, "dx": 2, "dy": 0, "buttons": 1},
     ])
     snapshot = {
         "trace": {"availability": "available", "path": str(trace_path)},
         "canonical_time_window": {"start_ms": 0, "end_ms": 10, "duration_ms": 10},
     }
 
-    # canonical 解码后按住状态同时出现在按钮状态点与移动点上：
-    # 窗内 held = t=1 的状态点+移动点、t=2 的移动点共 3 个；t=900 在窗外不计。
     assert analysis_service._challenge_button_samples_held(snapshot) == 3
     shape = analysis_service._challenge_shape_for_run(
         {"stats_summary": {"kill_count": 39}}, snapshot,
     )
     assert shape["button_samples_held"] == 3
 
-    # trace 缺失/不可解码时安静退化为无 raw 信号。
     assert analysis_service._challenge_button_samples_held(
         {"canonical_time_window": snapshot["canonical_time_window"]},
     ) is None
@@ -2242,7 +2210,6 @@ def test_analysis_service_refines_name_candidates_with_challenge_shape():
     )
     assert name_resolution["classification_source"] == "name_heuristic"
     snapshot = _shape_refine_snapshot(name_resolution)
-    # 该合成 run 无 trace → 无按住采样，0 杀走无 raw 弱判据（kill_density_fallback）。
 
     refined = analysis_service._apply_challenge_shape_resolution(
         _shape_refine_run(), snapshot,
@@ -2255,7 +2222,6 @@ def test_analysis_service_refines_name_candidates_with_challenge_shape():
         "kills": 0,
         "duration_ms": 30_000,
     }
-    # 原快照不被就地修改。
     assert snapshot["scenario_resolution"]["classification_source"] == "name_heuristic"
     assert "scenario_challenge_shape" not in snapshot
 
@@ -2268,9 +2234,6 @@ def test_analysis_service_keeps_local_definitions_over_challenge_shape():
     from webapp.backend import analysis_service
     from kovaak_tracker import scenario_profiles
 
-    # [2026-10-04] reviewed 精选档案层退役：registry hash 不再让 shape 层
-    # 让位（reviewed hash 的 name 层结论与普通 name 层同权，可被 shape 替换）；
-    # 本地 .sce 结构（confirmed）仍保持优先。
     exact = scenario_profiles.resolve_scenario_profile(
         "b2ae4a24b710e36afc6e57c61f590ab4",
         display_name="WHJ SmoothStrafeSphere Easy",
@@ -2295,7 +2258,6 @@ def test_analysis_service_skips_challenge_shape_in_the_undecided_band():
     name_resolution = scenario_profiles.resolve_scenario_profile(
         "unreviewed-hash", display_name="Air Angelic 4 Voltaic Easy",
     )
-    # 无 trace、34-39 杀区间（密度判据已推翻）→ 诚实不判定，保持名称层结果。
     run = {"stats_summary": {"kill_count": 39}}
     snapshot = _shape_refine_snapshot(name_resolution)
     snapshot["canonical_time_window"] = {
@@ -2433,23 +2395,16 @@ def test_analysis_service_refines_name_candidates_with_telemetry_observation():
     profile = refined["scenario_observed_profile"]
     assert profile["verdict"]["basis"] == "telemetry_observed_basis_concurrent_targets"
     assert profile["window"]["kind"] == "official_pairing_window"
-    # 原快照不被就地修改；公开投影带观测特征束。
     assert snapshot["scenario_resolution"]["classification_source"] == "name_heuristic"
     assert "scenario_observed_profile" not in snapshot
     public = kovaak_run_projection.public_analysis_input_snapshot(refined)
     assert public["scenario_observed_profile"]["schema_version"] == (
         "scenario_observed_profile.v1"
     )
-    # 后续 challenge shape 层不再覆盖 telemetry_observed。
     shaped = analysis_service._apply_challenge_shape_resolution(
         _shape_refine_run(), refined,
     )
     assert shaped["scenario_resolution"]["classification_source"] == "telemetry_observed"
-    # family 驱动 analysis_type。
-    # [1.3.10 热修] 请求类型必须等于分发引擎产出：static native 分支无条件
-    # 先行且 native 产出固定 "flicking"，static_clicking 请求类型会让落盘
-    # 校验必炸（1.3.9 冷启动首分析 P0）。家族身份仍在 resolution/
-    # result.scenario.aim_family 携带。
     assert analysis_service._analysis_type_for_snapshot(refined) == "flicking"
 
 
@@ -2462,8 +2417,6 @@ def test_analysis_service_telemetry_observation_respects_layer_precedence():
         external_run_id=external_run_id("synthetic|1|observed-precedence"),
     )
 
-    # 本地 .sce 在顶层，观测层不覆盖；registry hash 的 name 层与普通 name
-    # 层同权（[2026-10-04] reviewed 精选档案层退役），可被观测层替换。
     exact = scenario_profiles.resolve_scenario_profile(
         "b2ae4a24b710e36afc6e57c61f590ab4",
         display_name="WHJ SmoothStrafeSphere Easy",
@@ -2477,7 +2430,6 @@ def test_analysis_service_telemetry_observation_respects_layer_precedence():
         _observed_refine_snapshot(local_definition, source),
     )["scenario_resolution"] == local_definition
 
-    # 遥测源不可用 → 安静让位。
     missing_source_snapshot = _observed_refine_snapshot(
         scenario_profiles.resolve_scenario_profile(
             "unreviewed-hash", display_name="Synthetic Grid Six",
@@ -2533,18 +2485,13 @@ def test_scenario_override_beats_name_and_shape_layers():
     assert resolution["classification_confidence"] == "confirmed"
     assert resolution["claim_ceiling"] == "descriptive_only"
     assert resolution["allowed_analyzers"] == ["static_clicking.baseline.v1"]
-    # 识别链后续层（challenge shape）不再覆盖 override。
     shaped = analysis_service._apply_challenge_shape_resolution(
         _shape_refine_run(), overridden,
     )
     assert shaped["scenario_resolution"]["classification_source"] == "scenario_override"
     assert "scenario_challenge_shape" not in shaped
-    # 新来源通过 frozen contracts 校验，并驱动该 family 的 analysis_type。
-    # [1.3.10 热修] 同 test_analysis_service_refines_name_candidates_*：请求
-    # 类型必须等于分发引擎产出（native flicking → "flicking"）。
     validate_scenario_resolution_v1(resolution)
     assert analysis_service._analysis_type_for_snapshot(overridden) == "flicking"
-    # 原快照不被就地修改。
     assert snapshot["scenario_resolution"]["classification_source"] == "name_heuristic"
 
 
@@ -2552,8 +2499,6 @@ def test_scenario_override_applies_to_registry_hashes():
     from webapp.backend import analysis_service
     from kovaak_tracker import scenario_profiles
 
-    # [2026-10-04] reviewed 精选档案层退役：用户确认记忆是分类链顶层，
-    # registry hash 不再享有「override 让位」的特权。
     exact = scenario_profiles.resolve_scenario_profile(
         "b2ae4a24b710e36afc6e57c61f590ab4",
         display_name="WHJ SmoothStrafeSphere Easy",
@@ -2584,13 +2529,11 @@ def test_scenario_override_miss_or_bad_entry_falls_back_to_the_original_chain():
     name_resolution = scenario_profiles.resolve_scenario_profile(
         _OVERRIDE_HASH, display_name="Air Angelic 4 Voltaic Easy",
     )
-    # 未写入 override 文件 → 原链不变。
     untouched = analysis_service._apply_scenario_override_resolution(
         _shape_refine_snapshot(name_resolution),
     )
     assert untouched["scenario_resolution"] == name_resolution
 
-    # 命中但条目不合法（family 越界）→ 该条目被跳过，仍落原链。
     _write_scenario_overrides({
         _OVERRIDE_HASH: {"aim_family": "movement_aiming", "confirmed_by": "user"},
     })
@@ -2599,7 +2542,6 @@ def test_scenario_override_miss_or_bad_entry_falls_back_to_the_original_chain():
     )
     assert skipped["scenario_resolution"] == name_resolution
 
-    # note 超长同理被跳过。
     _write_scenario_overrides({
         _OVERRIDE_HASH: {"aim_family": "static_clicking", "note": "x" * 201},
     })
@@ -2699,7 +2641,6 @@ async def test_create_from_run_enqueues_the_override_family(
     resolution = session["input_snapshot"]["scenario_resolution"]
     assert resolution["classification_source"] == "scenario_override"
     assert resolution["aim_family"] == "target_switching"
-    # 名称层本会把 Complete test scenario 判成 static_clicking；override 改写了入队类型。
     assert session["analysis_type"] == "target_switching"
 
 
@@ -2720,12 +2661,9 @@ async def test_reclassified_done_analysis_creates_a_new_session(
         owner, run["id"], managed_video_source=video,
     )
     first_session = await queue.get_session(first["session_id"])
-    # [1.3.10 热修] static_clicking 家族的请求类型归正为 "flicking"（分发引擎
-    # 真实产出，见 _analysis_type_for_snapshot 注释）；家族身份在 resolution。
     assert first_session["analysis_type"] == "flicking"
     _mark_session_done(first["session_id"])
 
-    # 用户纠正为 target_switching → set 记忆 → 再 create 应按新类型新建。
     _write_scenario_overrides({
         _OVERRIDE_HASH: {"aim_family": "target_switching", "confirmed_by": "user"},
     })
@@ -2739,7 +2677,6 @@ async def test_reclassified_done_analysis_creates_a_new_session(
     resolution = second_session["input_snapshot"]["scenario_resolution"]
     assert resolution["classification_source"] == "scenario_override"
     assert second_session["analysis_type"] == "target_switching"
-    # 旧分析保持不动，成为该 run 的历史版本。
     assert (await queue.get_session(first["session_id"]))["analysis_type"] == "flicking"
 
 
@@ -2762,7 +2699,6 @@ async def test_override_matching_the_done_family_keeps_the_reuse(
     assert (await queue.get_session(first["session_id"]))["analysis_type"] == "flicking"
     _mark_session_done(first["session_id"])
 
-    # 用户确认的类型与现有分析一致（static_clicking 家族 → "flicking"）→ 复用旧的。
     _write_scenario_overrides({
         _OVERRIDE_HASH: {"aim_family": "static_clicking", "confirmed_by": "user"},
     })
@@ -2795,14 +2731,12 @@ async def test_force_rerun_bypasses_done_reuse_gate(monkeypatch, tmp_path: Path)
     )
     _mark_session_done(first["session_id"])
 
-    # 无 force：done 复用门照常命中（快路径回归锚）。
     repeat = await analysis_service.create_analysis_from_run(
         owner, run["id"], managed_video_source=video,
     )
     assert repeat["session_id"] == first["session_id"]
     assert repeat["reused"] is True
 
-    # force=True：跳过 done 复用门，产出新分析。
     forced = await analysis_service.create_analysis_from_run(
         owner, run["id"], managed_video_source=video, force=True,
     )
@@ -2810,7 +2744,6 @@ async def test_force_rerun_bypasses_done_reuse_gate(monkeypatch, tmp_path: Path)
     assert "reused" not in forced
     states = await queue.get_run_analysis_states(owner, run["id"])
     assert len(states) == 2
-    # 复用判定取最新 done（_all_sessions 倒序）：force 的新结果不会被旧结果遮蔽。
     assert states[0]["id"] == forced["session_id"]
 
 
@@ -2838,14 +2771,12 @@ async def test_force_rerun_skips_same_family_override_reuse(monkeypatch, tmp_pat
         _OVERRIDE_HASH: {"aim_family": "static_clicking", "confirmed_by": "user"},
     })
 
-    # 同族确认：无 force 仍复用（既有行为不变）。
     repeat = await analysis_service.create_analysis_from_run(
         owner, run["id"], managed_video_source=video,
     )
     assert repeat["session_id"] == first["session_id"]
     assert repeat["reused"] is True
 
-    # 显式 force：即使类型一致也不复用。
     forced = await analysis_service.create_analysis_from_run(
         owner, run["id"], managed_video_source=video, force=True,
     )
@@ -2853,7 +2784,6 @@ async def test_force_rerun_skips_same_family_override_reuse(monkeypatch, tmp_pat
     assert "reused" not in forced
 
 
-# ── [2026-10-04] Coach 判断制：两段式分析 + coach 记忆层序 ─────────────────
 
 
 @pytest.mark.asyncio
@@ -2882,7 +2812,6 @@ async def test_coach_specified_aim_family_freezes_resolution(monkeypatch, tmp_pa
     assert resolution["classification_confidence"] == "confirmed"
     assert resolution["classification_basis"] == "hold_frac 0.98 且官方杀率 1.41/s"
     assert resolution["aim_family"] == "continuous_tracking"
-    # 名称层本会判 static_clicking；Coach 显式判断改写入队类型。
     assert session["analysis_type"] == "continuous_tracking"
 
 
@@ -2938,7 +2867,6 @@ async def test_coach_memory_judged_layer_and_user_priority(monkeypatch, tmp_path
     assert session["analysis_type"] == "target_switching"
     _mark_session_done(created["session_id"])
 
-    # 用户确认记忆写入同一 hash → 顶层回到 scenario_override。
     _write_scenario_overrides({
         _OVERRIDE_HASH: {"aim_family": "static_clicking", "confirmed_by": "user"},
     })
@@ -2949,7 +2877,6 @@ async def test_coach_memory_judged_layer_and_user_priority(monkeypatch, tmp_path
     assert again_session["input_snapshot"]["scenario_resolution"][
         "classification_source"
     ] == "scenario_override"
-    # [1.3.10 热修] static_clicking 家族请求类型归正为 "flicking"。
     assert again_session["analysis_type"] == "flicking"
 
 
@@ -2968,24 +2895,17 @@ async def test_scenario_evidence_first_stage_does_not_enqueue(monkeypatch, tmp_p
     assert evidence["run_ref"] == f"run:{run['id']}"
     assert evidence["scenario"] == "Complete test scenario"
     assert evidence["scenario_hash"] == _OVERRIDE_HASH
-    # 无线索名：matched_keywords 空、candidate_family None（不构成投票）。
     assert evidence["name_evidence"]["matched_keywords"] == []
     assert evidence["name_evidence"]["candidate_family"] is None
-    # 无旁车遥测、无 Raw trace 且 Stats 无击杀数：两层如实缺席（null）。
     assert evidence["telemetry_evidence"] is None
     assert evidence["shape_evidence"] is None
-    # 字段图例随包传输（知识跟数据走，不进系统提示词）。
     assert "hold_frac" in evidence["field_legend"]["telemetry_evidence"]
     assert "coach_judged" in evidence["field_legend"]["current_resolution"]
     assert "confirmed_by=\"coach\"" in evidence["field_legend"]["how_to_judge"]
-    # 当前 resolution + 记忆状态可见。
     assert evidence["current_resolution"]["classification_source"] == "name_heuristic"
     assert evidence["memory"] is None
-    # 不入队不开跑。
     assert await queue.get_run_analysis_states(owner, run["id"]) == []
 
-    # 写入 Coach 记忆后：同图判过即记住——记忆层 + current_resolution 直接
-    # 返回固化结论，Coach 不重复判断。
     _write_scenario_overrides({
         _OVERRIDE_HASH: {
             "aim_family": "continuous_tracking",
@@ -3057,7 +2977,6 @@ async def test_outcome_only_done_analysis_rebuilds_instead_of_reusing(
     assert second["session_id"] != first["session_id"]
     assert "reused" not in second
 
-    # 重建出的正常分析成为新的复用答案，不会无限重建。
     _mark_session_done(second["session_id"])
     third = await analysis_service.create_analysis_from_run(
         owner, run["id"], managed_video_source=video,
@@ -3093,7 +3012,6 @@ async def test_stale_tracking_generic_v1_done_analysis_rebuilds(
     assert second["session_id"] != first["session_id"]
     assert "reused" not in second
 
-    # 重建出的 v2 分析成为新的复用答案，不会无限重建。
     _mark_session_done(
         second["session_id"], result={"analysis_version": "tracking.generic_visual.v2"},
     )
@@ -3324,8 +3242,6 @@ async def _attach_with_geometry_events(
     geometry_events: object,
     location: str = "replay",
 ):
-    # 每个子场景独立的 run 记录：source_key 必须唯一，否则共享 DATA_ROOT 的
-    # 全局 run 存储会命中上一个场景已 attach 的 run（video 路径冲突）。
     data_root = tmp_path / "data"
     run = await kovaak_run_store.upsert_kovaak_run(
         user_id="u1",
@@ -3361,7 +3277,6 @@ async def test_video_receipt_accepts_geometry_events_as_optional_additive_field(
     tmp_path: Path,
 ):
     """(b)(c) geometryEvents 是可选加性字段：带与不带都通过，replay/root 两处都收。"""
-    # (c) 合同形态事件列表（replay 内，Rust 控制响应内嵌 replay 的形状）。
     with_events = await _attach_with_geometry_events(
         tmp_path / "in-replay",
         geometry_events=[_GEOMETRY_EVENT_FIXTURE],
@@ -3370,7 +3285,6 @@ async def test_video_receipt_accepts_geometry_events_as_optional_additive_field(
     assert with_events["video_receipt"]["replay"]["geometryEvents"] == [
         _GEOMETRY_EVENT_FIXTURE,
     ]
-    # root 级落点同样接受（Rust 最终落点二选一）。
     with_root_events = await _attach_with_geometry_events(
         tmp_path / "at-root",
         geometry_events=[_GEOMETRY_EVENT_FIXTURE],
@@ -3380,14 +3294,12 @@ async def test_video_receipt_accepts_geometry_events_as_optional_additive_field(
     assert with_root_events["video_receipt"]["geometryEvents"] == [
         _GEOMETRY_EVENT_FIXTURE,
     ]
-    # (b) 空数组：字段存在但无事件，照常通过。
     with_empty = await _attach_with_geometry_events(
         tmp_path / "empty",
         geometry_events=[],
     )
     assert with_empty["video_state"] == "attached"
     assert with_empty["video_receipt"]["replay"]["geometryEvents"] == []
-    # (a) 不含该字段：旧形状照常通过（与既有 attach 测试同为绿灯）。
     without = await _attach_with_geometry_events(
         tmp_path / "absent",
         geometry_events=None,
@@ -3409,7 +3321,6 @@ async def test_video_receipt_geometry_events_are_not_deep_validated(tmp_path: Pa
     assert attached["video_receipt"]["replay"]["geometryEvents"] == (
         malformed_entries
     )
-    # 非列表形态同样只做顶层键检查（消费端 fail-safe 归一回退无变换）。
     non_list = await _attach_with_geometry_events(
         tmp_path / "non-list",
         geometry_events="not-a-list",
@@ -3716,9 +3627,6 @@ async def test_run_readiness_exposes_the_best_available_analysis_tier(
 async def test_unavailable_video_snapshot_carries_reason(
     tmp_path: Path,
 ):
-    # 录制管线故障的视频证据以“不可用 + 原因”的桩进入分析快照：
-    # 档位门控行为不变（视频档仍不可选），但 reason 经公开快照与
-    # disclosure 保留，供 Coach/前端区分“没有录制”与“录制失败”。
     run, _, _, _ = await _complete_multimodal_run(
         tmp_path,
         user_id="u1",
@@ -3730,7 +3638,6 @@ async def test_unavailable_video_snapshot_carries_reason(
 
     snapshot = await kovaak_run_store.build_analysis_input_snapshot(run["id"], "u1")
     video = snapshot["sources"]["video"]
-    # video_state=unavailable（非 attached）投影为 not_present，reason 保留故障码。
     assert video["availability"] == "not_present"
     assert video["reason"] == "video_coverage_gap"
     assert video["ownership"] == "run"
@@ -4128,7 +4035,6 @@ async def test_delete_run_rejects_missing_owner_and_active_analysis(
     with pytest.raises(PermissionError):
         await kovaak_run_store.delete_kovaak_run(run["id"], "other-owner", data_root)
 
-    # 挂一个进行中的分析（queued）：run 删除必须拒绝且无副作用。
     from webapp.backend import queue as analysis_queue
     from webapp.backend import workspace as workspace_mod
 
@@ -4161,7 +4067,6 @@ async def test_delete_run_cascades_all_run_products(
 
     video_bytes = Path(run["video_path"]).stat().st_size
     trace_bytes = trace.stat().st_size
-    # done 分析一条（带工作区）+ 孤立工作区一个（目录在、记录已删）。
     done_id = await analysis_queue.enqueue(
         "u1", "", "", status="done", kovaak_run_id=run["id"],
     )
@@ -4174,22 +4079,16 @@ async def test_delete_run_cascades_all_run_products(
 
     result = await kovaak_run_store.delete_kovaak_run(run["id"], "u1", data_root)
 
-    # 1) Run 录像 MP4 + 2) Raw trace（证据墓碑链）。
     assert not Path(run["video_path"]).exists()
     assert not Path(run["mouse_trace_path"]).exists()
-    # 3) 关联 Analysis：记录 + 工作区都消失。
     assert await analysis_queue.get_session(done_id) is None
     assert not workspace_mod.session_dir(done_id).exists()
-    # 4) 孤立分析工作区消失。
     assert not orphan_dir.exists()
-    # run 目录与抑制清单照旧。
     assert not (data_root / "runs" / str(run["id"])).exists()
     assert kovaak_run_store.is_kovaak_run_source_deleted("u1", "removable-u1") is True
-    # 回收字节覆盖四类（工作区 + 证据）。
     assert result["reclaimed_bytes"] >= (
         video_bytes + trace_bytes + len(b"artifact") + len(b"orphan")
     )
-    # 墓碑登记了被级联的分析（对账路径与单删 Analysis 一致）。
     tombstones = file_store.read_json(analysis_queue._ANALYSES_TOMBSTONES) or []
     assert any(t.get("analysis_session_id") == done_id for t in tombstones)
 
@@ -4247,8 +4146,6 @@ async def test_trace_zero_points_after_window_tail_marks_no_points_terminal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    # 窗口 [1000, 2000)，快照点 900/2100 都在窗外且尾点已越过窗口尾：
-    # 窗口内从未有过输入事件，立即终态，不再等满 retention。
     raw_snapshot, discovery = _trace_window_discovery(
         tmp_path, monkeypatch,
         now_ms=2_500,
@@ -4273,7 +4170,6 @@ async def test_trace_zero_points_after_window_tail_marks_no_points_terminal(
         "snapshotPointCount": 2,
         "window_start_epoch_ms": 1_000,
         "window_end_epoch_ms": 2_000,
-        # 窗前后 5s 直方图：900 在窗前 5s 内、2100 在窗后 5s 内。
         "pointsBeforeWindow5s": 1,
         "pointsInWindow": 0,
         "pointsAfterWindow5s": 1,
@@ -4285,8 +4181,6 @@ async def test_trace_zero_points_before_window_tail_keeps_waiting_with_echo(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    # 覆盖水印已过窗口尾但快照尾点尚未越过（落盘滞后）：维持 pending 等待
-    # （原语义不变），并把切窗现场回显进 run meta 供诊断。
     raw_snapshot, discovery = _trace_window_discovery(
         tmp_path, monkeypatch,
         now_ms=2_500,
@@ -4312,7 +4206,6 @@ async def test_trace_zero_points_before_window_tail_keeps_waiting_with_echo(
         "snapshotPointCount": 1,
         "window_start_epoch_ms": 1_000,
         "window_end_epoch_ms": 2_000,
-        # 800 在窗前 5s 内；窗后 5s 内无点。
         "pointsBeforeWindow5s": 1,
         "pointsInWindow": 0,
         "pointsAfterWindow5s": 0,
@@ -4457,14 +4350,21 @@ async def test_mark_mouse_trace_unavailable_preserve_fine_verdict(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_stats_only_ingest_resolves_csv_only_alignment_window():
-    """2026-10-08 CSV-only 兼容：无 .perf 的局用词干日期+Challenge Start 建窗。
-
-    真实 fixture CSV（Challenge Start=23:43:51.211，词干=2026.06.23-23.44.51，
-    114 杀最后一击≈59.5s）。终点=stats 事件终点（production 同语义）；CSV Hash
-    与 .perf scenario_hash 同源同值，判型复判链由此取 hash。起点锚断言按
-    「实际使用的 mapping 偏移」对墙钟，不依赖分析机器本机时区（2026-10-10）。
-    """
+@pytest.mark.parametrize(("scene", "end_source", "timer_ms"), [
+    (None, "stats_event", None),
+    ("Timelimit=60\nBotMaxLives=0;0", "csv_timer_profile", 60_000),
+    ("Timelimit=60\nTimescale=0.5", "csv_timer_profile", 120_000),
+    ("Timelimit=60\nBotMaxLives=1;1", "stats_event", None),
+    ("Timelimit=60\nEndChallengeAfterKills=114", "stats_event", None),
+    ("Timelimit=60\nTimeRefilledByKill=1", "stats_event", None),
+])
+async def test_stats_only_ingest_resolves_csv_only_alignment_window(
+    tmp_path, monkeypatch, scene, end_source, timer_ms,
+):
+    monkeypatch.setattr(kovaak_run_store, "_CSV_ONLY_SCE_CACHE", {})
+    monkeypatch.setattr(kovaak_run_store, "_csv_only_sce_search_dirs", lambda: [(tmp_path, "*.sce")])
+    if scene is not None:
+        (tmp_path / "1wall 6targets small.sce").write_text(scene, encoding="utf-8")
     fixture = Path(
         "data/1wall 6targets small - Challenge - 2026.06.23-23.44.51 Stats.csv"
     ).resolve()
@@ -4476,7 +4376,9 @@ async def test_stats_only_ingest_resolves_csv_only_alignment_window():
     )
     assert run["alignment_state"] == "resolved"
     assert run["alignment_summary"]["csv_only_alignment"] is True
-    assert run["alignment_summary"]["end_source"] == "stats_event"
+    assert run["alignment_summary"]["end_source"] == end_source
+    if timer_ms is not None:
+        assert run["alignment_summary"]["duration_ms"] == timer_ms
     from datetime import datetime, timedelta, timezone
 
     mapping = run["alignment_summary"]["stats_local_to_utc_mapping"]
@@ -4576,7 +4478,8 @@ async def test_stats_only_ingest_pause_run_fails_closed_csv_only(
     )
     monkeypatch.setattr(kovaak_run_store, "parse_stats_csv", lambda _p: stats)
     monkeypatch.setattr(
-        kovaak_run_store, "_csv_only_time_limit_seconds", lambda _s: 60.0,
+        kovaak_run_store, "_csv_only_scenario_timer",
+        lambda _s: kovaak_run_store._ScenarioTimer(60.0, 1.0, True),
     )
     run = await kovaak_run_store.ingest_discovery(
         KovaaKFileDiscovery(stem="2026.10.08-10.00.00 paused-only", stats_path=stats_path),
@@ -4655,7 +4558,6 @@ async def test_public_run_projection_telemetry_probe_uses_run_window(
         _write_paired_external_run,
     )
 
-    # 两轮都匹配同一 run：远处一轮后导入（更“新”），贴合窗的一轮先导入。
     _write_paired_external_run(
         run["id"], user_id,
         external_run_id="ext-window-far",
@@ -4669,7 +4571,7 @@ async def test_public_run_projection_telemetry_probe_uses_run_window(
         external_run_id="ext-window-fit",
         imported_at="2026-08-31T00:00:00Z",
         t_start=0.0, t_end=0.031,
-        epoch_start_est=1.0,  # run 的 canonical 窗 = [1000ms, 2000ms]
+        epoch_start_est=1.0,
         matched_run_ids=[run["id"]],
     )
 

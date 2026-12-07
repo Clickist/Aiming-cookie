@@ -499,8 +499,6 @@ def test_multi_target_aggregate_omits_time_in_radius_and_keeps_weighted_error():
 
     assert aggregate["schema_version"] == "continuous_tracking_analysis.v1"
     assert aggregate["support_status"] == "supported"
-    # 多目标局不产出在靶率（产品拍板 2026-10-07）：顶层无该指标，聚合结果
-    # 标注 limitation；逐轨数值保留在 per_target。
     assert "continuous_tracking.time_in_radius_ratio" not in aggregate["metrics"]
     assert "time_in_radius_requires_single_target" in aggregate["limitations"]
     error = aggregate["metrics"]["continuous_tracking.target_relative_error_px"]
@@ -561,9 +559,6 @@ def test_multi_target_aggregate_requires_two_bound_entries():
         aggregate_continuous_tracking_multi_target_v1(entries)
 
 
-# ---------------------------------------------------------------------------
-# fused raw input 运动样本（player_motion_samples）：真实鼠标运动缝
-# ---------------------------------------------------------------------------
 
 
 def _fused_motion_payload(*, motion_lag_ms: int = 0, radius: float = 100.0) -> dict:
@@ -608,7 +603,6 @@ def test_fused_player_motion_samples_unlock_tracking_kinematics():
         metric = result["metrics"][metric_key]
         assert metric["availability"] == "available", metric_key
         assert metric["value"] is not None and isfinite(metric["value"]), metric_key
-    # 频谱由插值运动序列驱动：滞后 100ms / 增益 1 的跟随者可复原。
     assert result["metrics"]["continuous_tracking.phase_lag_ms"]["value"] == pytest.approx(
         100.0, abs=12.0,
     )
@@ -616,7 +610,6 @@ def test_fused_player_motion_samples_unlock_tracking_kinematics():
         1.0, rel=0.05,
     )
     assert result["metrics"]["continuous_tracking.coherence"]["value"] > 0.95
-    # provenance limitation：result 与受影响 metric record 携带，钉死口径退场。
     assert "player_aim_motion_from_fused_raw_input_trace" in result["limitations"]
     assert "player_aim_motion_unavailable_fixed_viewport_center" not in result["limitations"]
     assert "player_aim_motion_from_fused_raw_input_trace" in (
@@ -641,8 +634,6 @@ def test_removing_player_motion_samples_keeps_geometry_records_byte_identical():
     with_motion = analyze_continuous_tracking_v1(payload_with)
     without_motion = analyze_continuous_tracking_v1(payload_without)
 
-    # error/time_in_radius 及其派生（loss/reacquisition/fixed window 几何）
-    # record 逐字节不变：运动学序列绝不进准星位置几何。
     for metric_key in (
         "continuous_tracking.target_relative_error_px",
         "continuous_tracking.time_in_radius_ratio",
@@ -670,7 +661,6 @@ def test_removing_player_motion_samples_keeps_geometry_records_byte_identical():
     ] == [
         row for row in without_motion["processed_rows"] if row["row_kind"] in outcome_kinds
     ]
-    # 缺字段回落既有口径：运动学 unavailable + 钉死 limitation。
     assert without_motion["metrics"]["continuous_tracking.sparc"]["availability"] == "unavailable"
     assert (
         "player_aim_motion_unavailable_fixed_viewport_center"
@@ -682,7 +672,6 @@ def test_removing_player_motion_samples_keeps_geometry_records_byte_identical():
 def test_motion_samples_never_enter_crosshair_position_geometry():
     payload = _payload()
     payload["player_motion_status"] = "unavailable_fixed_viewport_center"
-    # 离谱运动值若泄入准星位置，误差几何立即变形（钉死准星恒差 10px）。
     payload["player_motion_samples"] = [
         {"canonical_time_ms": time_ms, "x": 9999.0, "y": -9999.0}
         for time_ms in (0, 100, 200, 300)
@@ -701,8 +690,6 @@ def test_motion_samples_never_enter_crosshair_position_geometry():
 
 
 def test_fused_motion_velocity_interpolates_and_takes_precedence():
-    # 匀速 0.1 px/ms 直线运动（密采样覆盖 shared_times 内点）：线性插值回
-    # 0/100/200/300 后速度仍恒定 → 加速度 rms=0、修正反转=0。
     payload = _payload()
     payload["player_motion_status"] = "unavailable_fixed_viewport_center"
     payload["player_motion_samples"] = [
@@ -719,8 +706,6 @@ def test_fused_motion_velocity_interpolates_and_takes_precedence():
     assert reversal["availability"] == "available"
     assert reversal["value"] == 0.0
 
-    # precedence：status available（准星样本匀速 → rms 0）与运动样本并存时，
-    # 速度取自运动序列（速度 0→1→0 → 加速度 1,-1 → rms=1.0）。
     payload_both = _payload()
     payload_both["player_motion_samples"] = [
         {"canonical_time_ms": time_ms, "x": 0.0 if time_ms <= 100 else 100.0, "y": 0.0}
@@ -742,7 +727,6 @@ def test_invalid_player_motion_samples_fail_closed():
         [{"canonical_time_ms": 0.5, "x": 0.0, "y": 0.0}],
         [{"canonical_time_ms": 0, "x": "bad", "y": 0.0}],
         [{"canonical_time_ms": 0},],
-        # 时间戳乱序 / 重复：显式拒绝。
         [
             {"canonical_time_ms": 100, "x": 0.0, "y": 0.0},
             {"canonical_time_ms": 50, "x": 1.0, "y": 0.0},
@@ -759,9 +743,6 @@ def test_invalid_player_motion_samples_fail_closed():
             analyze_continuous_tracking_v1(payload)
 
 
-# ---------------------------------------------------------------------------
-# 多目标聚合的运动学指标合并浮面（样本量加权，gated 门控 fail-closed）
-# ---------------------------------------------------------------------------
 
 
 _MOTION_KINEMATIC_KEYS = (
@@ -834,10 +815,6 @@ def _linear_motion_track_payload(track_id: str, *, offset_px: float, hold_last: 
 
 
 def test_multi_target_aggregate_merges_motion_kinematics_to_top_level():
-    # 手算口径：lag = t + offset/slope。轨 A（offset 0）→ 有效 lag
-    # {100,200,300}（t=0 无前序运动）median 200、valid_count 3；轨 B
-    # （offset 50、末样本驻留）→ 有效 lag {200,300}（t=0 与驻留样本不可
-    # 判定）median 250、valid_count 2。
     entry_a = {
         "track_ref": "analysis:multi:linear:1:target-track:1",
         "payload": _linear_motion_track_payload("1", offset_px=0.0, hold_last=False),
@@ -850,8 +827,6 @@ def test_multi_target_aggregate_merges_motion_kinematics_to_top_level():
         entry["analysis"] = analyze_continuous_tracking_v1(entry["payload"])
     aggregate = aggregate_continuous_tracking_multi_target_v1([entry_a, entry_b])
 
-    # 样本量加权合并浮面：value = (200*3 + 250*2) / 5 = 220（≠ 简单均值
-    # 225），limitation 码在。
     merged = aggregate["metrics"]["continuous_tracking.relative_lag_ms"]
     assert merged["availability"] == "available"
     assert merged["value"] == pytest.approx(220.0)
@@ -860,7 +835,6 @@ def test_multi_target_aggregate_merges_motion_kinematics_to_top_level():
     assert merged["distribution"]["min"] == pytest.approx(200.0)
     assert merged["distribution"]["max"] == pytest.approx(250.0)
 
-    # 门控项（频域）：两轨均不可判定（样本过短）→ 顶层 unavailable。
     for metric_key in (
         "continuous_tracking.phase_lag_ms",
         "continuous_tracking.velocity_gain",
@@ -870,8 +844,6 @@ def test_multi_target_aggregate_merges_motion_kinematics_to_top_level():
         assert merged["availability"] == "unavailable", metric_key
         assert "multi_target_union_motion_kinematics" in merged["limitations"]
 
-    # 自由合并项：匀速运动 → 反转 0、rms 为两轨均值；两轨 sparc 均不可判定
-    # （样本过短）→ 顶层 unavailable（全 unavailable → unavailable）。
     reversal = aggregate["metrics"]["continuous_tracking.correction_direction_reversal_count"]
     assert reversal["availability"] == "available"
     assert reversal["value"] == 0.0
@@ -887,7 +859,6 @@ def test_multi_target_aggregate_merges_motion_kinematics_to_top_level():
     assert sparc["value"] is None
     assert "multi_target_union_motion_kinematics" in sparc["limitations"]
 
-    # 逐轨明细保留：per_target 各自携带运动学 record（B 的逐轨 lag=250）。
     assert len(aggregate["per_target"]) == 2
     assert aggregate["per_target"][1]["result"]["metrics"][
         "continuous_tracking.relative_lag_ms"
@@ -901,14 +872,12 @@ def test_multi_target_aggregate_kinematics_fail_closed_when_any_track_unavailabl
 
     aggregate = aggregate_continuous_tracking_multi_target_v1(entries)
 
-    # 门控项：任一轨 unavailable → 顶层 unavailable（fail-closed）。
     for metric_key in _GATED_MOTION_KINEMATIC_KEYS:
         merged = aggregate["metrics"][metric_key]
         assert merged["availability"] == "unavailable", metric_key
         assert merged["value"] is None, metric_key
         assert "multi_target_union_motion_kinematics" in merged["limitations"]
 
-    # 自由合并项：仅 available 轨计入权重，值 = 该轨值。
     for metric_key in (
         "continuous_tracking.correction_direction_reversal_count",
         "continuous_tracking.smoothness_acceleration_rms",
@@ -932,3 +901,14 @@ def test_single_target_kinematics_records_are_untouched_by_multi_target_merge():
     assert result["metrics"]["continuous_tracking.relative_lag_ms"][
         "population"
     ]["sample_count"] == 256
+
+
+def test_tracking_sparc_is_invariant_to_uniform_time_scaling():
+    import numpy as np
+    from kovaak_tracker.tracking_analysis import _segment_sparc
+
+    profile = np.asarray([2.0, 1.0, 0.0, 1.0, 2.0, 1.0, 0.0, 1.0])
+
+    assert _segment_sparc(profile, 1_000.0) == pytest.approx(
+        _segment_sparc(profile, 100.0)
+    )

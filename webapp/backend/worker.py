@@ -3,13 +3,10 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
-import json
 import logging
 import math
 import os
-import re
 import socket
-import sys
 import time
 import uuid
 from collections.abc import Iterable, Mapping
@@ -25,7 +22,6 @@ from .config import (
 )
 from .contracts import (
     ANALYSIS_RESULT_V2_SCHEMA_VERSION,
-    ANALYSIS_VERSION,
     CONTINUOUS_TRACKING_ANALYSIS_VERSION,
     DYNAMIC_CLICKING_ANALYSIS_VERSION,
     NATIVE_ANALYSIS_VERSION,
@@ -36,7 +32,8 @@ from .contracts import (
     build_error_v1,
     validate_scenario_resolution_v1,
 )
-from .read_models import resolve_calibration_v1
+from .read_models import resolve_calibration_v1, video_decode_preroll_ms
+from .source_requirements import REPLAY_ONLY_MODES
 
 log = logging.getLogger(__name__)
 
@@ -54,51 +51,11 @@ _FAMILY_BASELINE_ANALYSIS_VERSIONS = {
 _FAMILY_BASELINE_DISPATCH_FAMILIES = {
     "static_clicking", "dynamic_clicking", "continuous_tracking", "target_switching",
 }
-VISUAL_WORKER_RESPONSE_LIMIT_BYTES = 64 * 1024 * 1024
-VISUAL_WORKER_SHUTDOWN_GRACE_SECONDS = 2.0
-# Upper bound on a single CV child process. The worker's consume loop is
-# serial, so a hung child would otherwise starve every queued analysis.
-VISUAL_WORKER_TIMEOUT_SECONDS = 600.0
-VISUAL_WORKER_JOB_FIELDS = (
-    "id", "kovaak_run_id", "video_path", "input_snapshot", "video_receipt",
-)
-VISUAL_WORKER_EVIDENCE_JOB_FIELDS = ("id", "user_id", "input_snapshot")
-
-from .worker_visual_producers import (  # noqa: F401 (re-export for backward compat)
-    _REVIEWED_TRACKING_SCENARIO_HASH,
-    _REVIEWED_TRACKING_SCENARIO_PROFILE_REF,
-    _REVIEWED_DYNAMIC_SCENARIO_HASH,
-    _REVIEWED_DYNAMIC_SCENARIO_PROFILE_REF,
-    _REVIEWED_SWITCHING_SCENARIO_HASH,
-    _REVIEWED_SWITCHING_SCENARIO_PROFILE_REF,
-    _REVIEWED_SWITCHING_DETECTOR_CONFIG_REF,
-    _build_reviewed_single_target_tracking_producer,
-    _build_reviewed_dynamic_clicking_producer,
-    _build_reviewed_target_switching_producer,
-    _REVIEWED_VISUAL_PRODUCERS,
-    _resolve_reviewed_visual_producer,
-    _run_owned_visual_video_time_mapping,
-    _visual_runtime_selector,
-    run_visual_preprocessing,
-    video_decode_preroll_ms,
-)
+FAMILY_ANALYSIS_TIMEOUT_SECONDS = 600.0
 
 
-async def _stop_visual_worker_process(process) -> None:
-    if process.returncode is not None:
-        return
-    process.terminate()
-    try:
-        await asyncio.wait_for(
-            process.wait(), timeout=VISUAL_WORKER_SHUTDOWN_GRACE_SECONDS,
-        )
-    except asyncio.TimeoutError:
-        process.kill()
-        await process.wait()
-
-
-class ContinuousTrackingAnalysisProcessError(RuntimeError):
-    """The isolated Tracking postprocessor failed after visual preprocessing."""
+class ContinuousTrackingAnalysisError(RuntimeError):
+    """Tracking analysis failed after projecting the telemetry samples."""
 
     def __init__(self, code: str, visual_result: dict) -> None:
         super().__init__(code)
@@ -107,153 +64,11 @@ class ContinuousTrackingAnalysisProcessError(RuntimeError):
 
 
 class TelemetryPipelineError(RuntimeError):
-    """外部遥测 producer 管线不可用（对齐回执不达标/冻结旁车缺失/投影失败）。
-
-    仿 ContinuousTrackingAnalysisProcessError 携带稳定 code：遥测可用时
-    producer 失败必须可观测地回退——video 可用则回退 CV 子进程，否则落
-    outcome_only；code 以 external_telemetry_unavailable:<code> 进 result
-    warnings/limitations（见 _mark_telemetry_fallback 与各 family 分支）。
-    """
+    """Frozen telemetry could not be projected; code identifies the cause in the result."""
 
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
-
-
-async def _run_isolated_analysis_request(payload: dict) -> dict:
-    from .visual_worker_process import build_child_environment
-    from kovaak_tracker.visual_signals import VisualPreprocessingUnavailable
-
-    request = json.dumps(
-        payload, ensure_ascii=True, separators=(",", ":"), allow_nan=False,
-    ).encode("utf-8")
-    # Under PyInstaller sys.executable is the frozen app itself: it cannot run
-    # "-m module" (the flag is ignored and the full backend would start).
-    # Dispatch to the same one-shot worker via the entry's argv mode instead.
-    if getattr(sys, "frozen", False):
-        worker_argv = [sys.executable, "--visual-worker"]
-    else:
-        worker_argv = [sys.executable, "-m", "webapp.backend.visual_worker_process"]
-    process = await asyncio.create_subprocess_exec(
-        *worker_argv,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=None,
-        env=build_child_environment(),
-    )
-    try:
-        stdout, _ = await asyncio.wait_for(
-            process.communicate(request), timeout=VISUAL_WORKER_TIMEOUT_SECONDS,
-        )
-    except asyncio.TimeoutError:
-        # Kill the child so it cannot leak, then fail the bounded way.
-        await _stop_visual_worker_process(process)
-        raise RuntimeError("visual_preprocessing_timeout") from None
-    except asyncio.CancelledError:
-        await _stop_visual_worker_process(process)
-        raise
-    if process.returncode != 0 or len(stdout) > VISUAL_WORKER_RESPONSE_LIMIT_BYTES:
-        raise RuntimeError("visual_preprocessing_failed")
-    try:
-        response = json.loads(stdout.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise RuntimeError("visual_preprocessing_failed") from error
-    if not isinstance(response, dict) or response.get("ok") is not True:
-        failure = response.get("error") if isinstance(response, dict) else None
-        kind = failure.get("kind") if isinstance(failure, dict) else None
-        code = failure.get("code") if isinstance(failure, dict) else None
-        if kind == "source_snapshot_changed" and isinstance(code, str):
-            raise SourceSnapshotChangedError(code)
-        if kind == "visual_preprocessing_unavailable" and isinstance(code, str):
-            raise VisualPreprocessingUnavailable(code)
-        if kind == "family_analysis_failed" and isinstance(code, str):
-            visual_result = response.get("visual_result")
-            if isinstance(visual_result, dict):
-                raise ContinuousTrackingAnalysisProcessError(code, visual_result)
-        # 保留子进程的具体 kind/code（如 generic_color_hypothesis_unavailable），
-        # 否则排障只能看到笼统的 visual_preprocessing_failed。
-        raise RuntimeError(
-            f"visual_preprocessing_failed:{kind or 'unknown'}:{code or 'unknown'}"
-        )
-    result = response.get("result")
-    if not isinstance(result, dict):
-        raise RuntimeError("visual_preprocessing_failed")
-    return result
-
-
-async def _run_visual_worker_request(
-    job: dict,
-    *,
-    postprocess: str | None = None,
-) -> dict:
-    child_job = {
-        field: job[field]
-        for field in VISUAL_WORKER_JOB_FIELDS
-        if field in job
-    }
-    payload = {"job": child_job}
-    if postprocess is not None:
-        payload["postprocess"] = postprocess
-    return await _run_isolated_analysis_request(payload)
-
-
-async def run_visual_preprocessing_isolated(job: dict) -> dict:
-    """Run reviewed CV outside the API/heartbeat process without changing output."""
-    return await _run_visual_worker_request(job)
-
-
-async def run_generic_static_clicking_isolated(job: dict) -> dict:
-    """Run the untrained generic static-clicking detector in the CV child."""
-    return await _run_visual_worker_request(
-        job, postprocess="generic_static_clicking",
-    )
-
-
-async def run_continuous_tracking_pipeline_isolated(job: dict) -> tuple[dict, dict | None]:
-    """Keep reviewed Tracking CV and its numeric postprocessor in one child process."""
-    result = await _run_visual_worker_request(job, postprocess="continuous_tracking")
-    if set(result) != {"visual_result", "family_result"}:
-        raise RuntimeError("visual_preprocessing_failed")
-    visual_result = result["visual_result"]
-    family_result = result["family_result"]
-    if not isinstance(visual_result, dict) or (
-        family_result is not None and not isinstance(family_result, dict)
-    ):
-        raise RuntimeError("visual_preprocessing_failed")
-    return visual_result, family_result
-
-
-async def run_target_switching_pipeline_isolated(job: dict) -> tuple[dict, dict]:
-    """Keep reviewed Switching CV and local episode projection in one child."""
-    result = await _run_visual_worker_request(job, postprocess="target_switching")
-    if set(result) != {"visual_result", "family_result"}:
-        raise RuntimeError("visual_preprocessing_failed")
-    visual_result = result["visual_result"]
-    episode_result = result["family_result"]
-    if not isinstance(visual_result, dict) or not isinstance(episode_result, dict):
-        raise RuntimeError("visual_preprocessing_failed")
-    return visual_result, episode_result
-
-
-async def commit_continuous_tracking_evidence_isolated(
-    job: dict,
-    result: dict,
-    visual_result: dict,
-    tracking_result: dict,
-) -> dict:
-    """Build and commit Tracking evidence without occupying the desktop runtime."""
-    child_job = {
-        field: job[field]
-        for field in VISUAL_WORKER_EVIDENCE_JOB_FIELDS
-        if field in job
-    }
-    return await _run_isolated_analysis_request({
-        "operation": "commit_continuous_tracking_evidence",
-        "job": child_job,
-        "result": result,
-        "visual_result": visual_result,
-        "tracking_result": tracking_result,
-    })
 
 
 def _unavailable_visual_summary(limitation: str) -> dict:
@@ -346,7 +161,6 @@ def _maybe_commit_analysis_evidence(
     tracking_result: dict | None = None,
     switching_result: dict | None = None,
     outcome_event_bundle: dict | None = None,
-    generic_visual_result: dict | None = None,
 ) -> dict:
     """Best-effort local L1/L2 projection before the terminal result commit.
 
@@ -363,8 +177,6 @@ def _maybe_commit_analysis_evidence(
     sources = snapshot.get("sources") or {}
     stats_source = sources.get("stats") if isinstance(sources, dict) else None
     performance_source = sources.get("performance") if isinstance(sources, dict) else None
-    # CSV-only run 没有 performance 源：evidence 照样提交（stats-only
-    # artifact），不能因为缺 .perf 静默跳过整个 evidence 投影。
     if not isinstance(stats_source, dict):
         return result
     try:
@@ -449,7 +261,7 @@ def _maybe_commit_analysis_evidence(
         return _mark_visual_artifact_unavailable(result) if visual_result is not None else result
     if visual_result is not None:
         try:
-            from kovaak_tracker.visual_signals import (
+            from kovaak_tracker.visual_signal_contract import (
                 extend_analysis_evidence_with_visual_signals_v1,
             )
 
@@ -527,24 +339,6 @@ def _maybe_commit_analysis_evidence(
                 return result
     else:
         artifact = base_artifact
-        if generic_visual_result is not None:
-            try:
-                artifact, result = _extend_with_generic_visual(
-                    base_artifact,
-                    result,
-                    generic_visual_result,
-                    job=job,
-                    parsed_stats=parsed_stats,
-                    native_result=native_result,
-                )
-            except (ValueError, OSError) as error:
-                log.warning(
-                    "generic visual evidence unavailable session=%s error=%s",
-                    job.get("id"),
-                    type(error).__name__,
-                    exc_info=error,
-                )
-                artifact = base_artifact
         try:
             processed_event_tables = build_processed_event_table_catalog(artifact)
             safe_ref = evidence_store.write_analysis_evidence_artifact(
@@ -715,110 +509,6 @@ async def _heartbeat_loop(session_id: int, stop: asyncio.Event) -> None:
             continue
 
 
-# --- 包装 kovaak_tracker(隔离 + 便于 mock)---
-
-def run_analysis(
-    video_path: str, csv_path: str,
-    cm_per_360: float | None = None, fov: float | None = None,
-    *, stats=None, profile_default: Mapping[str, object] | None = None,
-    manual_override: Mapping[str, object] | None = None,
-) -> tuple[dict, dict]:
-    """调 kovaak_tracker.analyze_flicking_fair_summary,返回 (summary, extras)。
-
-    cm_per_360 / fov 优先用 caller 传的(用户填);若 None,从 CSV fallback:
-      - fov:csv_parser stats.fov(KovaaK CSV 的 FOV 字段)
-      - cm_per_360:csv_parser stats.cm_per_360(DPI + Horiz Sens + Sens Scale yaw 表)
-    传给 analyze_flicking_fair_summary 影响 deg_per_px(fov) + peak_cm_per_s(cm/360)。
-    """
-    from kovaak_tracker.csv_parser import parse_stats_csv
-    from kovaak_tracker.pan_tracker import analyze_flicking_fair_summary
-
-    # CSV fallback(若 caller 没传):从 KovaaK CSV config 块读真实值
-    if stats is None:
-        stats = parse_stats_csv(csv_path)
-    stats_values = {
-        "cm_per_360": getattr(stats, "cm_per_360", None) if stats is not None else None,
-        "fov": getattr(stats, "fov", None) if stats is not None else None,
-    }
-    manual_override = _manual_override_or_legacy(
-        manual_override, cm_per_360=cm_per_360, fov=fov,
-    )
-    calibration = resolve_calibration_v1(
-        stats=stats_values,
-        manual_override=manual_override,
-        profile_default=profile_default,
-    )
-    cm_per_360 = calibration["cm_per_360"]["value"]
-    fov = calibration["fov"]["value"]
-
-    summary, extras = analyze_flicking_fair_summary(
-        video_path,
-        csv_path,
-        fov=fov,
-        cm_per_360=cm_per_360,
-        stats=stats,
-        return_extras=True,
-    )
-    if isinstance(extras, dict):
-        extras["calibration"] = calibration
-    return summary, extras
-
-
-# B3 i18n：timeline 事件 label 双目录（type 是稳定枚举 peak/corrective/kill；
-# label 按 job locale 生成并随 result 落盘，读侧不回翻）。
-_TIMELINE_EVENT_LABELS = {
-    "peak": {"zh-CN": "速度峰值", "en-US": "Peak speed"},
-    "corrective": {"zh-CN": "修正", "en-US": "Correction"},
-    "kill": {"zh-CN": "击杀", "en-US": "Kill"},
-}
-
-
-def _timeline_label(kind: str, locale: str) -> str:
-    entry = _TIMELINE_EVENT_LABELS.get(kind)
-    if entry is None:
-        return kind
-    return entry.get(locale) or entry["zh-CN"]
-
-
-def _build_timeline(extras: dict, locale: str = "zh-CN") -> list[dict]:
-    """把 analyze_flicking_fair_summary 的 extras 转成 timeline events 列表。
-
-    schema(routes.get_session_timeline 消费):
-        {"frame": int, "time_s": float, "type": str, "label": str}
-    types: "kill" | "peak" | "corrective"。flicking pipeline 没有 miss 概念
-    (那是 tracking 的事),所以这里不产 miss markers。
-    """
-    if not isinstance(extras, dict):
-        return []
-    fps = extras.get("fps") or 60
-    if fps <= 0:
-        fps = 60
-    events: list[dict] = []
-
-    def _add(frame: int, type_: str, label: str) -> None:
-        if frame is None or frame < 0:
-            return
-        events.append({
-            "frame": int(frame),
-            "time_s": round(frame / fps, 3),
-            "type": type_,
-            "label": label,
-        })
-
-    for flick in extras.get("flicks") or []:
-        peak_frame = flick.get("peak_frame")
-        if peak_frame is not None:
-            _add(peak_frame, "peak", _timeline_label("peak", locale))
-    for frame in extras.get("corrective_frames") or []:
-        _add(frame, "corrective", _timeline_label("corrective", locale))
-    for frame in extras.get("kill_frames") or []:
-        _add(frame, "kill", _timeline_label("kill", locale))
-
-    # 按 frame 升序排,方便前端顺序渲染。
-    events.sort(key=lambda e: e["frame"])
-    return events
-
-
 def run_report(
     summary: dict,
     locale: str = "zh-CN",
@@ -833,13 +523,12 @@ def run_report(
     """
     from dataclasses import asdict, is_dataclass
     from kovaak_tracker.coach.report import build_report
-    report = build_report(summary, meta={
+    report = build_report(summary, include_figures=False, meta={
         "locale": locale,
         **({"scenario_reading": scenario_reading} if scenario_reading else {}),
         **({"install_dir": install_dir} if install_dir else {}),
     })
     d = asdict(report) if is_dataclass(report) else {"_raw": str(report)}
-    # plotly Figure 不可 JSON 序列化 → 转 dict
     figures = d.get("figures")
     if isinstance(figures, dict):
         d["figures"] = {
@@ -861,20 +550,6 @@ def _sqlite_created_at_to_iso_z(created_at: str | None) -> str:
 
 def _utc_now_iso_z() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _delete_video_safely(path) -> None:
-    """失败路径清理临时文件(视频/CSV)。
-
-    用户上传的视频/CSV 是可再生副本(源在用户本地),属 CLAUDE.md §5 例外
-    (regenerable 临时文件可 hard remove 而非走 Recycle Bin);且 worker
-    批量清理场景下 os.remove 比 SendToRecycleBin 快千倍。函数名沿用历史。
-    """
-    try:
-        if path and os.path.exists(path):
-            os.remove(path)
-    except Exception as e:
-        log.warning("删临时文件失败 %s: %s", path, e)
 
 
 def run_native_analysis(
@@ -911,9 +586,6 @@ def run_native_analysis(
         if isinstance(performance_path, str)
         else None
     )
-    # Raw input trace 的冻结指纹校验必须先于任何 parse：坏 stats CSV 会让
-    # parse_stats_bytes 先抛 ValueError，raw_input 的 SourceSnapshotChangedError
-    # 永远没机会上报（校验顺序回归）。读出的 bytes 在下方 decode 处复用。
     trace_bytes = (
         _read_frozen_source_bytes("raw_input", trace)
         if isinstance(trace_path, str)
@@ -950,15 +622,9 @@ def run_native_analysis(
     if trace_bytes is not None:
         trace_points = decode_mouse_snapshot_bytes(trace_bytes)
     else:
-        # 遥测-only 运行（无 raw input trace，如应用停机期间的局）：从冻结的
-        # 外部遥测 inputs 旁车合成等价轨迹输入；旁车不可用时 analyze 层落
-        # unavailable + limitation（受控降级），绝不硬抛崩掉整场分析。
         from .telemetry_input_adapter import telemetry_mouse_trace_points
 
         trace_points, telemetry_limitations = telemetry_mouse_trace_points(snapshot)
-    # CSV-only run（KovaaK 不产 .perf）：performance=None 下传，对齐走快照的
-    # 冻结 canonical 窗口（v2/v3 已强制在场）；analyze 把 performance 源标为
-    # missing、事件时间线缺席进 limitations——诚实降级，不冒充 available。
     performance = (
         parse_performance_bytes(performance_bytes)
         if performance_bytes is not None
@@ -1020,12 +686,9 @@ def _freeze_job_calibration(job: dict, parsed_stats: object) -> dict:
 from .worker_family_analysis import (  # noqa: F401 (re-export for backward compat)
     _parse_frozen_stats_for_visual,
     _raw_left_button_rising_edges,
-    _target_switching_episode_tracks,
-    _target_switching_stats_kills,
     _build_validated_outcome_association,
     run_dynamic_clicking_analysis,
     run_continuous_tracking_analysis,
-    run_target_switching_analysis,
     run_target_switching_telemetry_analysis,
 )
 
@@ -1039,8 +702,6 @@ def _native_deterministic_v2(
 ) -> dict:
     """Adapt the native payload to v2's path-safe public contract."""
     deterministic = native_result.get("deterministic") or {}
-    # Preserve native metric keys and envelopes; v2 path safety rejects path
-    # fields, not metric names such as path_length or path_efficiency.
     metrics: dict[str, object] = {}
     for key, value in (deterministic.get("metrics") or {}).items():
         if not isinstance(value, dict):
@@ -1109,10 +770,6 @@ def _native_quality_projection(native_result: Mapping[str, object]) -> dict:
         and has_flick_evidence
     )
     quality_limitations = list(dict.fromkeys(limitations)) if not complete else []
-    # 遥测合成轨迹的来源标注（mouse_trajectory_*）是 provenance，不是质量
-    # 告警：完整结果也必须保留，下游才能区分遥测轨迹与原生 Raw Input 轨迹。
-    # performance_events_unavailable 同理——CSV-only 局的 .perf 缺席是事实
-    # 标注（事件时间线只剩点击派生 flick），完整结果也不许吞掉。
     quality_limitations = list(dict.fromkeys([
         *quality_limitations,
         *(item for item in limitations if item.startswith("mouse_trajectory_")),
@@ -1327,9 +984,6 @@ def _native_source_contract(
         if snapshot_source.get("artifact_ref"):
             version = snapshot_source.get("format_version", 1)
         else:
-            # raw input trace 缺失：轨迹要么由遥测冻结 inputs 旁车合成（ref
-            # 如实指向遥测 artifact，provenance 可追溯），要么受控降级为 run
-            # 域占位 ref（evidence 合同要求每个 source 都有稳定 ref）。
             telemetry = (snapshot.get("sources") or {}).get(
                 "external_telemetry",
             )
@@ -1347,9 +1001,6 @@ def _native_source_contract(
     else:
         snapshot_source = (snapshot.get("sources") or {}).get(kind) or {}
         if not snapshot_source.get("artifact_ref") and kind == "performance":
-            # CSV-only run：.perf 源缺席——evidence 合同要求每个 source 都有
-            # 稳定 ref，占位指向 run 的 performance 槽位（与 raw_input 缺失
-            # 占位同构）；缺席事实由 availability=missing 诚实呈现。
             snapshot_source = {
                 "artifact_ref": f"run:{snapshot.get('run_id')}:performance",
             }
@@ -1549,9 +1200,8 @@ def _ensure_round_bb_for_external_run(
 
 
 def _build_external_telemetry_visual_result(job: dict) -> dict:
-    """外部遥测冻结副本 -> 与 CV 同形的 visual_result（本进程投影，不 import cv2）。
+    """Project frozen telemetry into a visual_result bound to analysis:{job_id}.
 
-    绑定契约与 CV 路径对齐：analysis_ref=analysis:{job_id}，顶层
     canonical_time_window 原样取快照窗口（family adapter 与证据提交都按它
     校验绑定）；对齐回执 merge_manifest.alignment.accepted != True 时
     fail-closed 拒绝遥测路径。
@@ -1586,7 +1236,6 @@ def _build_external_telemetry_visual_result(job: dict) -> dict:
         or end_ms <= start_ms
     ):
         raise TelemetryPipelineError("telemetry_canonical_window_missing")
-    # 对齐回执：合并清单未声明几何+时间对齐达标就不做真值投影（fail-closed）。
     try:
         from . import file_store
 
@@ -1602,17 +1251,12 @@ def _build_external_telemetry_visual_result(job: dict) -> dict:
     )
     if alignment is None or alignment.get("accepted") is not True:
         raise TelemetryPipelineError("telemetry_alignment_not_accepted")
-    # [fix 2026-10-04] 逐轮部分验收：merge 端 session 级未过但部分轮过验时，manifest
-    # 记 round_verdicts；被拒轮（alignment_rejected，无 views/inputs）在投影前拒绝，
-    # 归并为稳定 limitation，不吞掉其余过验轮的动作层。
     round_verdicts = (
         alignment.get("round_verdicts")
         if isinstance(alignment.get("round_verdicts"), dict) else None
     )
     if round_verdicts is not None and round_verdicts.get(str(round_number)) is False:
         raise TelemetryPipelineError("telemetry_alignment_round_rejected")
-    # 冻结副本文件名映射：轮帧固定为 round.jsonl；views/inputs 保留源名，
-    # NN 取自 origin.round_file，避免轮号补零口径差异。
     round_file = str(origin.get("round_file") or "").replace("\\", "/").rsplit("/", 1)[-1]
     file_names = {
         "round": "round.jsonl",
@@ -1625,21 +1269,10 @@ def _build_external_telemetry_visual_result(job: dict) -> dict:
             or f"inputs_{round_number:02d}.jsonl"
         ),
     }
-    # 本局身份透传：入库 meta 已冻结该局的 targets/t_start。共享 rounds_index
-    # 是活文件（后续导入会覆盖它），重放旧局绝不回读——只认本局 meta。
     frozen_round_meta = {
         "targets": meta.get("targets") if isinstance(meta.get("targets"), list) else [],
         "t_start": (meta.get("time") or {}).get("t_start"),
     }
-    # [fix 2026-10-05e] 冻结路径 origin_t 锚校正：帧域局窗起点 = canonical 窗
-    # 起点(epoch ms→s) − epoch 锚。锚优先取对齐回执的精确锚
-    # alignment.t0_epoch_from_index（= index t0_epoch，回执已验收），缺失回落
-    # meta.time.epoch_anchor.epoch_start_est（文件名 est，±1s 精度语义沿用既有
-    # limitation 口径）。producer 只消费本字段、不自行推导；源目录入口（无
-    # frozen_round_meta）行为不变。旧语义直接透传 rounds_index 轮起点
-    # t_start=52.0955 作 origin——那是采集窗起点带局前垫，比真实局开始早
-    # 7.88s：窗整体偏早（截入局前垃圾段、丢局末 ~10 杀、混入 5 条自然收尾
-    # 段误判 kill，run 54095 实测 85→80）。
     anchor_epoch = alignment.get("t0_epoch_from_index")
     if not (isinstance(anchor_epoch, (int, float)) and not isinstance(anchor_epoch, bool)
             and math.isfinite(float(anchor_epoch))):
@@ -1648,8 +1281,6 @@ def _build_external_telemetry_visual_result(job: dict) -> dict:
     if isinstance(anchor_epoch, (int, float)) and not isinstance(anchor_epoch, bool) \
             and math.isfinite(float(anchor_epoch)):
         frozen_round_meta["origin_t"] = start_ms / 1000.0 - float(anchor_epoch)
-    # bb 缺失就现场生成缓存（内置表→本机 .sce）；失败降级不崩，bb 仍缺时
-    # producer 按现行语义给几何指标 unavailable + 兜底标注。
     round_dir = Path(frames_path).parent
     _ensure_round_bb_for_external_run(
         snapshot, external_id, round_dir, round_number, meta,
@@ -1668,8 +1299,6 @@ def _build_external_telemetry_visual_result(job: dict) -> dict:
     except TelemetryPipelineError:
         raise
     except Exception:
-        # 旁车缺（views/round 不可读）与几何/窗口异常都归并为同一稳定 code，
-        # 具体原因已在 producer 内部 limitation 中可观测。
         raise TelemetryPipelineError("telemetry_projection_failed") from None
     visual_result["canonical_time_window"] = window
     return visual_result
@@ -1786,18 +1415,12 @@ def _scenario_dispatch(job: dict, input_mode: str) -> str:
     if not isinstance(resolution, dict):
         raise ValueError("scenario resolution is invalid")
     resolution = validate_scenario_resolution_v1(resolution)
-    # [2026-10-04] reviewed 精选档案层退役：static native 分析对所有
-    # static_clicking 场景开放（泛化优先），不再检查 manifest_status 与
-    # allowed_analyzers/allowed_metric_families 门禁（那些字段来自精选档案，
-    # 非精选场景没有它们——保留门禁会让全部 static_clicking 局进不了 native）。
     if (
         resolution.get("family_analyzer_dispatch") == "allowed"
         and resolution.get("aim_family") == "static_clicking"
         and input_mode in {"input_native", "multimodal"}
     ):
         return NATIVE_ANALYSIS_VERSION
-    # 1002 拍板：场景支持名单退役——family 分发只看家族归类 + 数据档位，
-    # 不再看 manifest_status（未复核身份的诚实标记留在 resolution limitations）。
     if (
         resolution.get("family_analyzer_dispatch") == "allowed"
         and resolution.get("aim_family") == "dynamic_clicking"
@@ -1817,12 +1440,6 @@ def _scenario_dispatch(job: dict, input_mode: str) -> str:
         in (resolution.get("allowed_metric_families") or [])
     ):
         return CONTINUOUS_TRACKING_ANALYSIS_VERSION
-    # [2026-10-05] target_switching 遥测真值动作层分析器：能力授予镜像
-    # continuous_tracking（family_analyzer_dispatch=allowed + allowed_analyzers/
-    # metric_families + multimodal），但额外要求作业声明可用的外部遥测源——
-    # 权威击杀与准星-目标几何都来自遥测真值，无遥测源的局保持既有回退
-    # （input-kinematics baseline / outcome_only），CV episode producer 路径
-    # 继续退役不可达。
     if (
         resolution.get("family_analyzer_dispatch") == "allowed"
         and resolution.get("aim_family") == "target_switching"
@@ -1833,18 +1450,12 @@ def _scenario_dispatch(job: dict, input_mode: str) -> str:
         and _external_telemetry_source(job) is not None
     ):
         return TARGET_SWITCHING_ANALYSIS_VERSION
-    # target_switching 的完整管线依赖逐场景标定的视觉 episode producer
-    #（worker_visual_producers 的 fail-closed 数据件，非精选场景没有）；
-    # reviewed 档案层退役后无 resolution 能满足该门，switching 一律落
-    # input-kinematics baseline。
     baseline_analyzer = f"{resolution.get('aim_family')}.baseline.v1"
     if (
         resolution.get("family_analyzer_dispatch") == "allowed"
         and resolution.get("claim_ceiling") == "descriptive_only"
         and resolution.get("aim_family") in _FAMILY_BASELINE_DISPATCH_FAMILIES
         and baseline_analyzer in (resolution.get("allowed_analyzers") or [])
-        # 完整家族分析器授予后未复核 resolution 会带家族指标（超集）；
-        # 无视觉数据的 input_native / producer 失败场景仍落到输入运动学基线。
         and {"outcome", "input_kinematics"}
         <= set(resolution.get("allowed_metric_families") or [])
         and input_mode in {"input_native", "multimodal"}
@@ -1948,7 +1559,6 @@ def _build_outcome_only_result_v2(
     snapshot = job.get("input_snapshot") or {}
     resolution = snapshot.get("scenario_resolution") or {}
     input_mode = _execution_input_mode(job.get("input_mode"), default="video_fallback")
-    # 回放不依赖分析档：input_native 有冻结视频别名时同样挂 mp4 证据。
     include_video = input_mode in {"multimodal", "video_fallback"} or (
         input_mode == "input_native" and bool(job.get("video_path"))
     )
@@ -2334,8 +1944,6 @@ def _build_native_result_v2(
     owner_id, local_profile = _result_owner(job)
     run_ref = f"run:{run_id}"
     input_mode = _execution_input_mode(job.get("input_mode"), default="input_native")
-    # 施工单⑤：诊断读图语境描述符只作 advice 判读档分支的输入（fail-open），
-    # 绝不参与判型（sce_reading 既有红线）。
     reading_descriptor = snapshot.get("scenario_reading_descriptor")
     deterministic = _native_deterministic_v2(
         native_result,
@@ -2347,9 +1955,6 @@ def _build_native_result_v2(
         ),
     )
     resolution = snapshot.get("scenario_resolution")
-    # [2026-10-04] reviewed 档案层退役：native static 支持状态映射对所有
-    # static_clicking native 分析生效，不再要求 manifest active + 精选
-    # allowed lists（门禁已从分发删除，这里保持同一口径）。
     active_static = (
         isinstance(resolution, Mapping)
         and resolution.get("family_analyzer_dispatch") == "allowed"
@@ -2374,9 +1979,6 @@ def _build_native_result_v2(
     if isinstance(calibration, Mapping):
         public_snapshot["calibration"] = dict(calibration)
     if input_mode == "input_native":
-        # 保留“不可用 + 原因”的视频证据桩（若有）：结果与 disclosure 才能
-        # 区分用户未录制与录制管线故障（如 video_coverage_gap）。可用视频
-        # 不作为输入披露——它只是回放资产，走 evidence.sources.mp4。
         video_stub = public_snapshot.get("sources", {}).get("video")
         if not (
             isinstance(video_stub, dict)
@@ -2497,668 +2099,43 @@ def _build_clicking_baseline_result_v2(
     return result
 
 
-_VIDEO_FALLBACK_SPARC_METRIC_VERSION = "flicking_fair_summary.sparc.v2"
+def _disclose_replay_availability(job: dict, result: dict, replay_expected: bool) -> None:
+    if result.get("schema_version") != ANALYSIS_RESULT_V2_SCHEMA_VERSION:
+        return
+    evidence = result["evidence"]
+    sources = evidence["sources"]
+    if "mp4" in sources:
+        sources["mp4"]["role"] = "visual_replay_only"
+    if job.get("video_path") or not replay_expected:
+        return
 
-
-def _extend_with_generic_visual(
-    artifact: dict,
-    result: dict,
-    generic_visual_result: dict,
-    *,
-    job: dict,
-    parsed_stats,
-    native_result: dict | None,
-) -> tuple[dict, dict]:
-    """Associate generic visual tracks per family and upgrade the result.
-
-    Returns the extended artifact and result when the quality gate passes;
-    a failed gate returns the untouched artifact with an annotated result.
-    """
-    from kovaak_tracker.generic_static_clicking_analysis import (
-        GENERIC_STATIC_CLICKING_ANALYSIS_VERSION,
-        associate_generic_static_clicks_v1,
-        extend_analysis_evidence_with_generic_static_clicking_v1,
-        extract_left_click_rising_edges_v1,
-    )
-
-    snapshot = job.get("input_snapshot") or {}
-    window = artifact["canonical_time_window"]
-    window_start = int(window["start_ms"])
-    window_end = int(window["end_ms"])
-    analysis_ref = artifact["analysis_ref"]
-    aim_family = (snapshot.get("scenario_resolution") or {}).get("aim_family")
-    # 头部计数口径源：KVK stats 权威数字（shots/kills/misses）+ stats 溯源 ref。
-    stats_counts = _kovaak_stats_authoritative_counts(parsed_stats)
-    stats_source = (snapshot.get("sources") or {}).get("stats")
-    stats_source_ref = (
-        stats_source.get("artifact_ref")
-        if isinstance(stats_source, dict)
-        else None
-    )
-
-    points = (
-        ((native_result or {}).get("deterministic") or {}).get("trajectory") or {}
-    ).get("points")
-    click_times = (
-        extract_left_click_rising_edges_v1(
-            points, start_ms=window_start, end_ms=window_end,
-        )
-        if isinstance(points, list)
-        else []
-    )
-    kill_records = []
-    for record in artifact.get("normalized_outcome_records") or []:
-        values = record.get("values") if isinstance(record, dict) else None
-        if not isinstance(values, list):
-            continue
-        kill_index = next(
-            (
-                item.get("value")
-                for item in values
-                if isinstance(item, dict)
-                and item.get("metric_key") == "stats.kill.kill_index"
-            ),
-            None,
-        )
-        if isinstance(kill_index, int) and not isinstance(kill_index, bool):
-            kill_records.append({
-                "canonical_time_ms": record["canonical_time_ms"],
-                "kill_index": kill_index,
-            })
-
-    resolution = getattr(parsed_stats, "resolution", None)
-    match = (
-        re.fullmatch(r"\s*([1-9][0-9]*)\s*[xX]\s*([1-9][0-9]*)\s*", resolution)
-        if isinstance(resolution, str)
-        else None
-    )
-    viewport = (
-        [int(match.group(1)), int(match.group(2))]
-        if match
-        else generic_visual_result.get("resolution")
-    )
-    deg_per_px = None
-    fov = getattr(parsed_stats, "fov", None)
-    if (
-        match
-        and isinstance(fov, (int, float))
-        and not isinstance(fov, bool)
-        and fov > 0
-    ):
-        deg_per_px = float(fov) / float(viewport[0])
-
-    if aim_family == "static_clicking" or aim_family is None:
-        association = associate_generic_static_clicks_v1(
-            analysis_ref=analysis_ref,
-            generic_visual_result=generic_visual_result,
-            click_times_ms=click_times,
-            kill_records=kill_records,
-            viewport_size=viewport,
-            deg_per_px=deg_per_px,
-        )
-        if not association["gate"]["passed"]:
-            return (
-                artifact,
-                _annotate_result_generic_gate_failed(
-                    result, association, stats_counts,
-                ),
-            )
-        video_source_ref = _video_source_ref(snapshot, analysis_ref)
-        extended = extend_analysis_evidence_with_generic_static_clicking_v1(
-            artifact,
-            generic_visual_result,
-            association,
-            video_source_ref=video_source_ref,
-        )
-        return extended, _upgrade_result_with_generic_visual(
-            result,
-            association,
-            version=GENERIC_STATIC_CLICKING_ANALYSIS_VERSION,
-            aim_family="static_clicking",
-            source_ref=video_source_ref,
-            stats_counts=stats_counts,
-            stats_source_ref=stats_source_ref,
-        )
-
-    from kovaak_tracker.generic_aim_family_analysis import (
-        associate_generic_dynamic_clicks_v1,
-        associate_generic_switching_v1,
-        associate_generic_tracking_v1,
-        extend_analysis_evidence_with_generic_family_v1,
-        generic_family_analysis_version,
-    )
-
-    version = generic_family_analysis_version(aim_family)
-    if version is None:
-        raise ValueError(f"unsupported generic aim family: {aim_family}")
-    if aim_family == "continuous_tracking":
-        association = associate_generic_tracking_v1(
-            analysis_ref=analysis_ref,
-            generic_visual_result=generic_visual_result,
-            canonical_time_window=window,
-            viewport_size=viewport,
-            deg_per_px=deg_per_px,
-        )
-    elif aim_family == "dynamic_clicking":
-        association = associate_generic_dynamic_clicks_v1(
-            analysis_ref=analysis_ref,
-            generic_visual_result=generic_visual_result,
-            click_times_ms=click_times,
-            kill_records=kill_records,
-            viewport_size=viewport,
-            deg_per_px=deg_per_px,
-        )
-    else:
-        association = associate_generic_switching_v1(
-            analysis_ref=analysis_ref,
-            generic_visual_result=generic_visual_result,
-            click_times_ms=click_times,
-            kill_records=kill_records,
-            viewport_size=viewport,
-            deg_per_px=deg_per_px,
-        )
-    if not association["gate"]["passed"]:
-        return artifact, _annotate_result_generic_gate_failed(
-            result, association, stats_counts,
-        )
-    extended = extend_analysis_evidence_with_generic_family_v1(
-        artifact,
-        generic_visual_result,
-        association,
-        aim_family=aim_family,
-        video_source_ref=_video_source_ref(snapshot, analysis_ref),
-    )
-    return extended, _upgrade_result_with_generic_visual(
-        result,
-        association,
-        version=version,
-        aim_family=aim_family,
-        source_ref=_video_source_ref(snapshot, analysis_ref),
-        stats_counts=stats_counts,
-        stats_source_ref=stats_source_ref,
-    )
-
-
-def _video_source_ref(snapshot: dict, analysis_ref: str) -> str:
-    video_source_ref = (
-        (snapshot.get("sources") or {}).get("video") or {}
-    ).get("artifact_ref")
-    if not isinstance(video_source_ref, str) or not video_source_ref:
-        video_source_ref = f"{analysis_ref}:video"
-    return video_source_ref
-
-
-def _kovaak_stats_authoritative_counts(parsed_stats) -> dict | None:
-    """KVK stats 权威计数（shots/kills/misses）——头部计数指标的口径源。
-
-    v0.1.6 内测实测：CV 关联层口径 128/125 vs KVK 真实 127/118。产品拍板
-    （2026-08-25）头部计数以 stats 为准：click=weapon 汇总 Shots、
-    hit=击杀表行数、miss=Shots−kills。weapon 汇总缺失（旧版 CSV/合成
-    mock）时返回 None，投给 Coach 的计数回退 CV 估计值。
-    """
-    shots_total = 0
-    has_aggregate = False
-    for row in getattr(parsed_stats, "weapon_aggregates", None) or ():
-        if not isinstance(row, dict):
-            return None
-        value = row.get("Shots")
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return None
-        shots_total += int(value)
-        has_aggregate = True
-    if not has_aggregate:
-        return None
-    kills_table = getattr(parsed_stats, "kills", None)
-    try:
-        kill_count = int(len(kills_table.index))
-    except AttributeError:
-        return None
-    if shots_total <= 0:
-        return None
-    miss_count = shots_total - kill_count
-    if miss_count < 0:
-        return None
-    return {
-        "click_count": shots_total,
-        "hit_count": kill_count,
-        "miss_count": miss_count,
-    }
-
-
-def _generic_visual_summary_fields(
-    association: Mapping[str, object],
-    stats_counts: Mapping[str, int] | None = None,
-) -> dict:
-    cv_keys = ("click_count", "hit_count", "miss_count", "no_target_count")
-    summary = {}
-    for key in (*cv_keys, "kills_total", "kills_paired", "kill_pairing_rate", "coverage"):
-        if key not in association:
-            continue
-        # 头部计数指标以 KVK stats 权威值为口径；CV 估计值保留在
-        # cv_estimates 里，口径差异（128/125 vs 127/118）可对比定位。
-        summary[key] = stats_counts[key] if key in (stats_counts or {}) else association[key]
-    if stats_counts:
-        summary["count_source"] = "kovaak_stats"
-        cv_estimates = {key: association[key] for key in cv_keys if key in association}
-        if cv_estimates:
-            summary["cv_estimates"] = cv_estimates
-    summary["frame_coverage"] = association["gate"]["frame_coverage"]
-    summary["gate_passed"] = association["gate"]["passed"]
-    return summary
-
-
-def _upgrade_result_with_generic_visual(
-    result: dict,
-    association: Mapping[str, object],
-    *,
-    version: str,
-    aim_family: str,
-    source_ref: str,
-    stats_counts: Mapping[str, int] | None = None,
-    stats_source_ref: str | None = None,
-) -> dict:
-    result = dict(result)
-    deterministic = dict(result.get("deterministic") or {})
-    limitations = [
-        item
-        for item in (deterministic.get("limitations") or [])
-        if item != "target_relative_facts_unavailable"
-    ]
-    limitations.append("generic_visual_limited_validation")
-    deterministic["limitations"] = limitations
-    # 把 generic 视觉指标投到 metrics 面（Coach 的讲解读取面）：
-    # metrics.json / overview.metrics_summary 由 deterministic.metrics 物化，
-    # knowledge_refs 显式指向知识条目的 metric_refs，让条目匹配不靠猜。
-    deterministic["metrics"] = {
-        **(deterministic.get("metrics") or {}),
-        **_generic_visual_metric_entries(
-            association,
-            aim_family,
-            source_ref,
-            stats_counts=stats_counts,
-            stats_source_ref=stats_source_ref,
-        ),
-    }
-    result["deterministic"] = deterministic
-    result["analysis_version"] = version
-    scenario = dict(result.get("scenario") or {})
-    scenario["analyzer_refs"] = [version]
-    scenario["limitations"] = list(limitations)
-    result["scenario"] = scenario
-    result["warnings"] = [
-        *result.get("warnings", []),
-        {"code": "generic_visual"},
-    ]
-    result["generic_visual_summary"] = _generic_visual_summary_fields(
-        association, stats_counts,
-    )
-    return result
-
-
-# generic 指标 → 知识条目 metric_refs 的显式桥。只配语义核对过的映射；
-# 未列出的指标照常投影数字，不带 knowledge_refs。miss_distance 挂
-# normalized_click_error 依赖条目的 comparison_only 语义：同条件对比下
-# 绝对角度与归一化形态等价（目标尺寸恒定）。static 家族不配——该家族
-# 条目明确声明不含 target-relative 误差。
-_GENERIC_METRIC_KNOWLEDGE_REFS: dict[str, list[str]] = {
-    "tracking.generic.error_median_deg": ["metric:tracking_error"],
-    "tracking.generic.error_p90_deg": ["metric:tracking_error"],
-    "tracking.generic.in_target_ratio": ["metric:time_in_radius"],
-    "tracking.generic.loss_count": ["metric:loss_count"],
-    "switching.generic.transition_time_ms": [
-        "metric:target_switching.transition_time_ms",
-    ],
-    "dynamic_clicking.generic.miss_distance_deg": [
-        "metric:normalized_click_error",
-    ],
-    "switching.generic.miss_distance_deg": [
-        "metric:normalized_click_error",
-    ],
-}
-
-
-def _generic_visual_metric_entries(
-    association: Mapping[str, object],
-    aim_family: str,
-    source_ref: str,
-    *,
-    stats_counts: Mapping[str, int] | None = None,
-    stats_source_ref: str | None = None,
-) -> dict[str, dict]:
-    if aim_family == "static_clicking":
-        from kovaak_tracker.generic_static_clicking_analysis import (
-            build_generic_static_metric_records_v1,
-        )
-
-        records = build_generic_static_metric_records_v1(
-            association, source_ref=source_ref,
-        )
-    else:
-        from kovaak_tracker.generic_aim_family_analysis import (
-            build_generic_family_metric_records_v1,
-        )
-
-        records = build_generic_family_metric_records_v1(
-            association, aim_family=aim_family, source_ref=source_ref,
-        )
-    entries: dict[str, dict] = {}
-    for record in records:
-        key = record.get("metric_key")
-        if not isinstance(key, str) or not key:
-            continue
-        # deterministic.metrics 的 v2 持久化合同要求九个必填字段
-        # （key/value/unit/availability/provenance/metric_version/coverage/
-        # classification/limitations），形态对齐 native 指标条目。
-        entry = {
-            "key": key,
-            "value": record.get("value"),
-            "unit": record.get("unit"),
-            "availability": record.get("availability"),
-            "provenance": {
-                "kind": "measured",
-                "sources": [source_ref],
-            },
-            "metric_version": record.get("metric_version"),
-            "coverage": record.get("coverage"),
-            "classification": record.get("classification"),
-            "limitations": ["generic_visual_limited_validation"],
-        }
-        knowledge_refs = _GENERIC_METRIC_KNOWLEDGE_REFS.get(key)
-        if knowledge_refs:
-            entry["knowledge_refs"] = knowledge_refs
-        entries[key] = entry
-    # 头部计数指标以 KVK stats 为准（口径源见
-    # _kovaak_stats_authoritative_counts）；no_target 是纯 CV 分类，保留估计值。
-    if stats_counts:
-        stats_suffix_values = {
-            "click_count": stats_counts["click_count"],
-            "hit_clicks": stats_counts["hit_count"],
-            "miss_clicks": stats_counts["miss_count"],
-        }
-        for key, entry in entries.items():
-            suffix = key.rsplit(".", 1)[-1]
-            if ".generic." not in key or suffix not in stats_suffix_values:
-                continue
-            entry["value"] = float(stats_suffix_values[suffix])
-            if isinstance(stats_source_ref, str) and stats_source_ref:
-                entry["provenance"] = {
-                    "kind": "measured",
-                    "sources": [stats_source_ref],
-                }
-    return entries
-
-
-def _annotate_result_generic_gate_failed(
-    result: dict,
-    association: Mapping[str, object],
-    stats_counts: Mapping[str, int] | None = None,
-) -> dict:
-    result = dict(result)
-    deterministic = dict(result.get("deterministic") or {})
-    limitations = list(dict.fromkeys([
-        *(deterministic.get("limitations") or []),
-        "generic_visual_quality_below_threshold",
-    ]))
-    deterministic["limitations"] = limitations
-    result["deterministic"] = deterministic
-    scenario = dict(result.get("scenario") or {})
-    scenario["limitations"] = list(limitations)
-    result["scenario"] = scenario
-    result["generic_visual_summary"] = {
-        **_generic_visual_summary_fields(association, stats_counts),
-        "gate_reasons": list(association["gate"]["reasons"]),
-    }
-    return result
-
-
-_VIDEO_FALLBACK_METRIC_UNITS = {
-    "peak_speed_deg": "degrees_per_second",
-    "linearity": "dimensionless",
-    "sparc": "dimensionless",
-    "reverse_ratio": "dimensionless",
-    "decel_frac": "dimensionless",
-    "endpoint_peak": "dimensionless",
-    "peak_position_pct": "percent",
-    "corrective_count": "count",
-    "submovement_overlap": "dimensionless",
-    "path_efficiency": "dimensionless",
-    "path_length_deg": "degrees",
-    "throughput": "bits_per_second",
-    "peak_cm_per_s": "centimeters_per_second",
-    "flick_count": "count",
-}
-
-
-def _video_fallback_metrics(summary: dict) -> dict:
-    metrics: dict[str, dict] = {}
-    flick_count = summary.get("flick_count")
-    sample_count = (
-        int(flick_count)
-        if isinstance(flick_count, (int, float))
-        and not isinstance(flick_count, bool)
-        and math.isfinite(float(flick_count))
-        else None
-    )
-    for key, raw_value in summary.items():
-        distribution = raw_value if isinstance(raw_value, dict) else {}
-        value = distribution.get("med") if distribution else raw_value
-        available = (
-            isinstance(value, (int, float)) and not isinstance(value, bool)
-            and math.isfinite(float(value))
-        )
-        unit = _VIDEO_FALLBACK_METRIC_UNITS.get(key, "unknown")
-        limitations = ["raw_input_not_used"]
-        if distribution:
-            limitations.append("descriptive_distribution_not_health_threshold")
-        limitations.append("coverage_not_recorded")
-        if unit == "unknown":
-            limitations.append("unit_not_registered")
-        if not available:
-            limitations.append("metric_value_unavailable")
-        metric = {
-            "key": key,
-            "value": value if available else None,
-            "unit": unit,
-            "availability": "available" if available else "unavailable",
-            "provenance": {"kind": "fused", "sources": ["mp4", "stats"]},
-            "metric_version": (
-                _VIDEO_FALLBACK_SPARC_METRIC_VERSION
-                if key == "sparc"
-                else ANALYSIS_VERSION
-            ),
-            "sample_count": sample_count,
-            "coverage": None,
-            "classification": "deterministic",
-            "limitations": limitations,
-        }
-        for distribution_key in ("med", "p75", "p90"):
-            if distribution_key in distribution:
-                metric[distribution_key] = distribution[distribution_key]
-        metrics[key] = metric
-    return metrics
-
-
-def _build_video_fallback_result_v2(
-    job: dict,
-    summary: dict,
-    report: dict,
-    timeline: list[dict],
-    *,
-    created_at: str,
-    completed_at: str,
-    narration_status: str,
-    video_timeline_status: str | None = None,
-) -> dict:
-    from .kovaak_run_store import public_analysis_input_snapshot
-
-    snapshot = job.get("input_snapshot") or {}
-    run_id = job.get("kovaak_run_id") or snapshot.get("run_id")
-    run_ref = f"run:{run_id}" if run_id is not None else None
-    analysis_id = f"analysis:{job['id']}"
-    owner_id, local_profile = _result_owner(job)
-    stats_ref = f"analysis:{job['id']}:stats"
     video_ref = f"analysis:{job['id']}:video"
-
-    if run_ref is not None:
-        public_snapshot = public_analysis_input_snapshot(snapshot)
-        public_snapshot["sources"] = {
-            key: value
-            for key, value in public_snapshot.get("sources", {}).items()
-            if key in {"stats", "video"}
-        }
-        stats_source = public_snapshot["sources"].get("stats")
-        if stats_source and stats_source.get("artifact_ref"):
-            stats_ref = stats_source["artifact_ref"]
-    else:
-        stats_source = {
-            "artifact_ref": stats_ref,
-            "availability": "available" if job.get("csv_path") else "missing",
-        }
-        public_snapshot = {
-            "schema_version": "analysis_input_snapshot.v1",
-            "run_id": None,
-            "scenario": None,
-            "sources": {"stats": stats_source},
-            "trace": None,
-        }
-
-    video_source = dict(public_snapshot["sources"].get("video") or {})
-    video_source.update({
+    sources["mp4"] = {
+        "source": "mp4",
+        "role": "visual_replay_only",
+        "availability": "unavailable",
         "artifact_ref": video_ref,
-        "availability": "available" if job.get("video_path") else "missing",
-    })
-    public_snapshot["sources"]["video"] = video_source
-    public_snapshot["trace"] = None
-    calibration = job.get("calibration_snapshot")
-    if isinstance(calibration, Mapping):
-        public_snapshot["calibration"] = dict(calibration)
-    stats_availability = (
-        "available"
-        if stats_source and stats_source.get("availability") == "available"
-        else "missing"
+        "parser_or_format_version": "mp4",
+        "alignment": "not_required",
+        "warnings": [{"code": "video_unavailable"}],
+    }
+    evidence["availability"]["mp4"] = "unavailable"
+    external_inputs = result["artifact_manifest"]["external_inputs"]
+    replay_entry = _artifact_entry(
+        artifact_id=video_ref, kind="mp4", source="mp4", availability="unavailable",
+        ownership="analysis", managed=True, local_only=True, format_version="mp4", derived_from=[],
     )
-    sources = {
-        "stats": {
-            "source": "stats",
-            "role": "scenario_config",
-            "availability": stats_availability,
-            "artifact_ref": stats_ref,
-            "parser_or_format_version": _source_parser_version("stats", stats_source or {}),
-            "alignment": "not_required",
-            "warnings": [],
-        },
-        "mp4": {
-            "source": "mp4",
-            "role": "visual_evidence",
-            "availability": "available" if job.get("video_path") else "missing",
-            "artifact_ref": video_ref,
-            "parser_or_format_version": "mp4",
-            "alignment": "not_required",
-            "warnings": [],
-        },
-    }
-    external_inputs = [
-        _artifact_entry(
-            artifact_id=stats_ref,
-            kind="stats",
-            source="stats",
-            availability=stats_availability,
-            ownership="user_source" if run_ref is not None else "analysis",
-            managed=run_ref is None,
-            local_only=True,
-            parser_version=_source_parser_version("stats", stats_source or {}),
-            derived_from=[],
-        ),
-        _artifact_entry(
-            artifact_id=video_ref,
-            kind="mp4",
-            source="mp4",
-            availability="available" if job.get("video_path") else "missing",
-            ownership="analysis",
-            managed=True,
-            local_only=True,
-            format_version="mp4",
-            checksum=(
-                video_source.get("fingerprint", {}).get("sha256")
-                if isinstance(video_source.get("fingerprint"), dict)
-                else None
-            ),
-            derived_from=[],
-        ),
-    ]
-    narration = report.get("narration") if narration_status == "available" else None
-    result_warnings = [{"code": "raw_input_not_used"}]
-    deterministic_limitations = ["raw_input_not_used"]
-    # [rb P1-4 2026-10-11] 视频中途解码失败 → CV 管线用截断轨迹打分：结果层
-    # 必须带 partial 标注（对齐 native 路径 timeline_status 语义），禁止静默
-    # 输出看似完整的报告。
-    if video_timeline_status == "partial":
-        deterministic_limitations.append("video_timeline_partial")
-        result_warnings.append({"code": "video_timeline_partial"})
-    provenance = {
-        "adapter": "video_flicking_fair_summary",
-        "adapter_version": ANALYSIS_VERSION,
-    }
-    if run_ref is not None:
-        provenance["kovaak_run_ref"] = run_ref
-    result = build_analysis_result_v2(
-        analysis_version=ANALYSIS_VERSION,
-        analysis_id=analysis_id,
-        analysis_type="flicking",
-        input_mode="video_fallback",
-        owner_id=owner_id,
-        local_profile=local_profile,
-        kovaak_run_ref=run_ref,
-        evidence={
-            "sources": sources,
-            "provenance": provenance,
-            "availability": {
-                key: value["availability"] for key, value in sources.items()
-            },
-            "alignment": {"status": "not_required"},
-            "coverage": None,
-            "warnings": [],
-        },
-        deterministic={
-            "status": "available",
-            "summary": summary,
-            "metrics": _video_fallback_metrics(summary),
-            "diagnosis": report.get("diagnosis", {}),
-            "figures": report.get("figures", {}),
-            "timeline": timeline,
-            "limitations": deterministic_limitations,
-        },
-        artifact_manifest=build_artifact_manifest_v2(
-            external_inputs=external_inputs,
-            owned_outputs=[_artifact_entry(
-                artifact_id=analysis_id,
-                kind="analysis_result",
-                source="analysis",
-                availability="available",
-                ownership="analysis",
-                managed=True,
-                local_only=True,
-                format_version=ANALYSIS_RESULT_V2_SCHEMA_VERSION,
-                derived_from=[entry["id"] for entry in external_inputs],
-            )],
-        ),
-        input_snapshot=public_snapshot,
-        created_at=created_at,
-        completed_at=completed_at,
-        warnings=result_warnings,
-        errors=[],
-    )
-    result["narration"] = {
-        "status": narration_status,
-        "text": narration,
-        "provider": None,
-        "model": None,
-        "usage": None,
-    }
-    return result
+    for index, entry in enumerate(external_inputs):
+        if entry["id"] == video_ref:
+            external_inputs[index] = replay_entry
+            break
+    else:
+        external_inputs.append(replay_entry)
+    video = result["input_snapshot"].setdefault("sources", {}).setdefault("video", {})
+    video.update({"artifact_ref": video_ref, "availability": "unavailable"})
+    if not video.get("reason") or video["reason"] == "video_state_attached":
+        video["reason"] = "video_unavailable"
 
-
-# --- 编排 ---
 
 async def _execute_claimed_job(job: dict, sid: int) -> None:
     """执行已 claim 的单个 job：分析、落盘、终态标记与心跳清理。
@@ -3166,38 +2143,54 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
     [fix 2026-10-04] 原 process_one claim 之后的 try 块整体提取为独立协程：
     心跳只证消费循环活着、不证任务在前进，单个挂死的分析协程会被心跳持续
     续租（lease 永不过期、作业永不终态）还占死串行消费循环。提取后由
-    process_one 的 wait_for 总预算兜底；取消路径上子进程清理护栏
-    （CancelledError → kill child）与 finally 的心跳清理照常执行。
+    process_one 限定总时长，取消后在 finally 中清理心跳。
     """
-    # raw_input_mode 仅供视频合同校验区分遥测档；执行语义一律走归一化值。
     raw_input_mode = job.get("input_mode") or "video_fallback"
     input_mode = _execution_input_mode(raw_input_mode, default="video_fallback")
+    replay_only = raw_input_mode in REPLAY_ONLY_MODES
+
+    def discard_replay(error: SourceSnapshotChangedError) -> None:
+        job["video_path"] = ""
+        log.warning("analysis replay unavailable session=%s code=video_unavailable cause=%s", sid, error)
+
     stop_hb = asyncio.Event()
     hb_task = asyncio.create_task(_heartbeat_loop(sid, stop_hb))
     try:
+        snapshot_video = ((job.get("input_snapshot") or {}).get("sources") or {}).get("video")
+        replay_expected = bool(job.get("video_path")) or (
+            isinstance(snapshot_video, dict)
+            and snapshot_video.get("availability") in {"available", "invalid", "missing", "unavailable"}
+        )
         created_at_iso = _sqlite_created_at_to_iso_z(job.get("created_at"))
         completed_at_iso = _utc_now_iso_z()
         frozen_stats = None
         visual_result = None
-        generic_visual_result = None
         dynamic_result = None
         tracking_result = None
         switching_result = None
         outcome_event_bundle = None
-        # 非空 = 遥测 producer 失败但会话声明了可用遥测源：结果层必须带降级标记。
         telemetry_unavailable_code = None
-        # True = visual_result 来自遥测 producer：tracking 证据提交走本进程
-        # （CV 子进程 import 链拉起 cv2，遥测路径不得依赖它）。
-        telemetry_visual_used = False
-        # [perf P0-1 2026-10-11] 单次分析对托管视频只做一次全量读+SHA256 定约；
-        # 后续阶段复核走 (size, mtime_ns) stat 基线（漂移即回退重哈希，语义见
-        # worker_source_validation）。旧实现每个分支/收尾各付一次全量哈希，
-        # happy path 一段几百 MB 视频被完整读 2-4 次，全部串在消费循环上。
-        video_source_baseline = await asyncio.to_thread(
-            _establish_managed_video_baseline,
-            job,
-            raw_input_mode,
-        )
+        video_source_baseline = None
+        try:
+            video_source_baseline = await asyncio.to_thread(
+                _establish_managed_video_baseline, job, raw_input_mode,
+            )
+        except SourceSnapshotChangedError as exc:
+            if not replay_only:
+                raise
+            discard_replay(exc)
+
+        async def recheck_video() -> None:
+            try:
+                await asyncio.to_thread(
+                    _assert_managed_video_matches_snapshot_with_baseline,
+                    job, raw_input_mode, video_source_baseline,
+                )
+            except SourceSnapshotChangedError as exc:
+                if not replay_only:
+                    raise
+                discard_replay(exc)
+
         calibration_request = job.get("calibration_request")
         profile_default = (
             calibration_request.get("profile_default")
@@ -3231,8 +2224,6 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
             )
             _freeze_job_calibration(job, frozen_stats)
             try:
-                # 遥测源可用时优先 producer（真值投影，无 cv2）；producer 失败
-                # 回退 CV 子进程，无 video 则抛 TelemetryPipelineError 落 outcome_only。
                 visual_result, telemetry_unavailable_code = (
                     await _visual_result_with_telemetry_preference(job)
                 )
@@ -3256,19 +2247,14 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
                     analysis_type_override="dynamic_clicking",
                 )
             except Exception as error:
-                from kovaak_tracker.visual_signals import (
+                from kovaak_tracker.visual_signal_contract import (
                     VisualPreprocessingUnavailable,
                 )
 
                 telemetry_unavailable_code = getattr(
                     error, "telemetry_unavailable_code", telemetry_unavailable_code,
                 )
-                await asyncio.to_thread(
-                    _assert_managed_video_matches_snapshot_with_baseline,
-                    job,
-                    raw_input_mode,
-                    video_source_baseline,
-                )
+                await recheck_video()
                 limitation = (
                     error.code
                     if isinstance(error, VisualPreprocessingUnavailable)
@@ -3387,14 +2373,7 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
                     await _external_telemetry_visual_or_none(job)
                 )
                 if visual_result is not None:
-                    # 遥测路径：family adapter 在本进程跑（纯数值）；adapter 失败
-                    # 沿用 CV 管线的 family 失败落点（保留 visual 作 validation）。
-                    telemetry_visual_used = True
                     try:
-                        # 本进程 adapter 也必须有界：挂死则 heartbeat 续租、
-                        # 作业永不完成。超时对齐 CV 子进程路径的量级；wait_for
-                        # 取消的是 await（线程体无法中断），超时后作业沿
-                        # ContinuousTrackingAnalysisProcessError 走 outcome_only。
                         adapter_started = time.monotonic()
                         tracking_result = await asyncio.wait_for(
                             asyncio.to_thread(
@@ -3402,7 +2381,7 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
                                 job,
                                 visual_result,
                             ),
-                            timeout=VISUAL_WORKER_TIMEOUT_SECONDS,
+                            timeout=FAMILY_ANALYSIS_TIMEOUT_SECONDS,
                         )
                         log.info(
                             "continuous tracking adapter session=%s took=%.1fs",
@@ -3412,33 +2391,23 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
                     except SourceSnapshotChangedError:
                         raise
                     except Exception as error:
-                        raise ContinuousTrackingAnalysisProcessError(
+                        raise ContinuousTrackingAnalysisError(
                             "continuous_tracking_analysis_unavailable",
                             visual_result,
                         ) from error
                 else:
-                    # CV 视频管线已退役（2026-10-24，PRD §14）：producer 失败/
-                    # 无遥测源都直接落 outcome_only（下方 TelemetryPipelineError
-                    # 分支），不再拉起 CV 子进程。
                     raise TelemetryPipelineError(
                         telemetry_unavailable_code or "telemetry_source_unavailable"
                     )
             except SourceSnapshotChangedError:
                 raise
-            except ContinuousTrackingAnalysisProcessError as error:
+            except ContinuousTrackingAnalysisError as error:
                 telemetry_unavailable_code = getattr(
                     error, "telemetry_unavailable_code", telemetry_unavailable_code,
                 )
-                await asyncio.to_thread(
-                    _assert_managed_video_matches_snapshot_with_baseline,
-                    job,
-                    raw_input_mode,
-                    video_source_baseline,
-                )
+                await recheck_video()
                 visual_result = error.visual_result
                 visual_validation = dict(visual_result.get("safe_summary") or {})
-                # 底层异常（__cause__）必须可查：600s 超时与分析器真错误在
-                # 报障包里要可分辨；只记类型+摘要，不把整个 visual_result 带出。
                 cause = error.__cause__
                 log.warning(
                     "continuous tracking analysis unavailable session=%s "
@@ -3458,7 +2427,6 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
                     analysis_type_override="continuous_tracking",
                 )
             except TelemetryPipelineError as error:
-                # producer 失败且无 video 可回退：outcome_only + 来源降级标记。
                 telemetry_unavailable_code = error.code
                 limitation = f"external_telemetry_unavailable:{error.code}"
                 log.warning(
@@ -3476,19 +2444,14 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
                     analysis_type_override="continuous_tracking",
                 )
             except Exception as error:
-                from kovaak_tracker.visual_signals import (
+                from kovaak_tracker.visual_signal_contract import (
                     VisualPreprocessingUnavailable,
                 )
 
                 telemetry_unavailable_code = getattr(
                     error, "telemetry_unavailable_code", telemetry_unavailable_code,
                 )
-                await asyncio.to_thread(
-                    _assert_managed_video_matches_snapshot_with_baseline,
-                    job,
-                    raw_input_mode,
-                    video_source_baseline,
-                )
+                await recheck_video()
                 limitation = (
                     error.code
                     if isinstance(error, VisualPreprocessingUnavailable)
@@ -3574,19 +2537,12 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
             )
             _freeze_job_calibration(job, frozen_stats)
             try:
-                # [2026-10-05] 遥测优先：分发层已确认作业声明可用遥测源；
-                # producer 真值投影 + 本进程遥测分析器（纯数值，无 CV 子进程）。
-                # producer 失败回退 CV episode 管线（保持原行为），无 video 落
-                # TelemetryPipelineError → outcome_only + 来源降级标记。
                 visual_result, telemetry_unavailable_code = (
                     await _external_telemetry_visual_or_none(job)
                 )
                 if visual_result is not None:
-                    telemetry_visual_used = True
                     visual_validation = dict(visual_result.get("safe_summary") or {})
                     quality = visual_result.get("quality")
-                    # 遥测 producer 的 family 词汇是 "switching"（ALL_METRIC_
-                    # FAMILIES 合同），与分支既有 "target_switching" 门等价。
                     quality_enabled = (
                         isinstance(quality, Mapping)
                         and quality.get("status") in {"accepted", "limited"}
@@ -3608,8 +2564,6 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
                         )
                     else:
                         try:
-                            # 本进程 adapter 有界（挂死则 heartbeat 续租、作业
-                            # 永不完成），超时对齐 CV 子进程量级。
                             adapter_started = time.monotonic()
                             switching_result = await asyncio.wait_for(
                                 asyncio.to_thread(
@@ -3617,7 +2571,7 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
                                     job,
                                     visual_result,
                                 ),
-                                timeout=VISUAL_WORKER_TIMEOUT_SECONDS,
+                                timeout=FAMILY_ANALYSIS_TIMEOUT_SECONDS,
                             )
                             log.info(
                                 "target switching telemetry adapter session=%s "
@@ -3686,9 +2640,6 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
                                         completed_at=completed_at_iso,
                                     )
                 else:
-                    # CV 视频管线已退役（2026-10-24，PRD §14）：producer 失败/
-                    # 无遥测源都直接落 outcome_only（下方 TelemetryPipelineError
-                    # 分支），不再拉起 CV 子进程。
                     raise TelemetryPipelineError(
                         telemetry_unavailable_code or "telemetry_source_unavailable"
                     )
@@ -3712,16 +2663,11 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
                     analysis_type_override="target_switching",
                 )
             except Exception as error:
-                from kovaak_tracker.visual_signals import (
+                from kovaak_tracker.visual_signal_contract import (
                     VisualPreprocessingUnavailable,
                 )
 
-                await asyncio.to_thread(
-                    _assert_managed_video_matches_snapshot_with_baseline,
-                    job,
-                    raw_input_mode,
-                    video_source_baseline,
-                )
+                await recheck_video()
                 telemetry_unavailable_code = getattr(
                     error, "telemetry_unavailable_code", telemetry_unavailable_code,
                 )
@@ -3769,8 +2715,6 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
                 snapshot = job.get("input_snapshot")
                 if isinstance(snapshot, dict):
                     snapshot["calibration"] = dict(native_result["calibration"])
-            # input_native 的回放视频独立于分析：工作区有冻结别名就挂 mp4
-            # 证据（role=visual_replay_only），没有则保持 None 不出证据。
             video_availability = (
                 "available"
                 if input_mode == "input_native" and job.get("video_path")
@@ -3784,9 +2728,6 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
                 and (
                     scenario_dispatch not in _FAMILY_BASELINE_ANALYSIS_VERSIONS
                     or (
-                        # baseline 档默认不进视觉管线（无遥测源时行为不变）；
-                        # 但声明了可用遥测源的作业优先 producer 真值投影，
-                        # 失败回退/CV 兜底语义与本块其余分支一致。
                         snapshot.get("schema_version") in {
                             "analysis_input_snapshot.v2", "analysis_input_snapshot.v3",
                         }
@@ -3798,13 +2739,8 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
                 if snapshot.get("schema_version") in {
                     "analysis_input_snapshot.v2", "analysis_input_snapshot.v3",
                 }:
-                    # evidence mp4 按真实情况记录：无视频不能标 available，
-                    # 否则 queue 的 partial_outcome 判定漏标（与 artifact
-                    # manifest 的 missing 词汇一致）。
                     video_availability = "available" if job.get("video_path") else "missing"
                     try:
-                        # 遥测源可用时 visual_validation 优先来自 producer 真值
-                        # 投影；失败回退 CV 子进程（无 video 则走下方降级标记）。
                         visual_result, telemetry_unavailable_code = (
                             await _visual_result_with_telemetry_preference(job)
                         )
@@ -3820,19 +2756,14 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
                             error.code,
                         )
                     except Exception as error:
-                        from kovaak_tracker.visual_signals import (
+                        from kovaak_tracker.visual_signal_contract import (
                             VisualPreprocessingUnavailable,
                         )
 
                         telemetry_unavailable_code = getattr(
                             error, "telemetry_unavailable_code", telemetry_unavailable_code,
                         )
-                        await asyncio.to_thread(
-                            _assert_managed_video_matches_snapshot_with_baseline,
-                            job,
-                            raw_input_mode,
-                            video_source_baseline,
-                        )
+                        await recheck_video()
                         if isinstance(error, VisualPreprocessingUnavailable):
                             limitation = error.code
                         else:
@@ -3845,22 +2776,11 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
                             f"{type(error).__name__}: {error}",
                         )
                 else:
-                    # 遗留 v1 快照（在途/重试兼容）：CV 视频管线已退役
-                    # （2026-10-24，PRD §14），不再拉起 run_analysis，直接降级；
-                    # mp4 事实可用性照实记录（与 v2/v3 分支同口径）。
                     video_availability = "available" if job.get("video_path") else "missing"
                     limitation = "video_cv_retired"
                     visual_validation = _unavailable_visual_summary(limitation)
                     warnings.append({"code": "video_cv_unavailable"})
-            generic_visual_result = None
             if scenario_dispatch in _FAMILY_BASELINE_ANALYSIS_VERSIONS:
-                # The baseline tier consumes no visual measurement, but the
-                # managed MP4 stays replayable: attach the video evidence
-                # reference when the workspace video exists. input_native 同样
-                # 建别名（档位收敛后它接手"有视频但无遥测"的局）。
-                # input_native 无视频时不给 None 以外的值：无 MP4 不出 mp4
-                # 证据，回放判定保持"本档无回放"（native_only），不会误报
-                # 成"视频丢了"。
                 baseline_video_availability = (
                     ("available" if job.get("video_path") else "unavailable")
                     if input_mode == "multimodal"
@@ -3888,10 +2808,6 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
                 )
             cost = 0.0
         else:
-            # video_fallback 遗留会话（在途/重试兼容）：CV 视频管线已退役
-            # （2026-10-24，PRD §14），不再拉起 run_analysis，直接降级为
-            # outcome-only 结果并如实标注。run-less 手动上传遗留会话没有
-            # 可分析证据，_build_outcome_only_result_v2 抛错落 failed（诚实拦截）。
             await queue.set_task_phase(sid, "computing_kinematics", worker_id=WORKER_ID)
             result = _build_outcome_only_result_v2(
                 job,
@@ -3902,48 +2818,25 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
             )
             cost = 0.0
         if telemetry_unavailable_code:
-            # producer 失败但会话带可用遥测源：无论最终走 CV 还是 outcome_only，
-            # 结果层都要可观测地标记来源降级（history/前端可区分）。
             result = _mark_telemetry_fallback(result, telemetry_unavailable_code)
-        await asyncio.to_thread(
-            _assert_managed_video_matches_snapshot_with_baseline,
-            job,
-            raw_input_mode,
-            video_source_baseline,
-        )
+        await recheck_video()
         await queue.set_task_phase(sid, "generating_diagnostics", worker_id=WORKER_ID)
-        if (
-            scenario_dispatch == CONTINUOUS_TRACKING_ANALYSIS_VERSION
-            and isinstance(visual_result, dict)
-            and isinstance(tracking_result, dict)
-            and not telemetry_visual_used
-        ):
-            result = await commit_continuous_tracking_evidence_isolated(
-                job,
-                result,
-                visual_result,
-                tracking_result,
-            )
-        else:
-            result = await asyncio.to_thread(
-                _maybe_commit_analysis_evidence,
-                job,
-                result,
-                parsed_stats=frozen_stats,
-                native_result=(native_result if "native_result" in locals() else None),
-                visual_result=visual_result,
-                dynamic_result=dynamic_result,
-                tracking_result=tracking_result,
-                switching_result=switching_result,
-                outcome_event_bundle=outcome_event_bundle,
-                generic_visual_result=generic_visual_result,
-            )
-        # 所有结果路径统一在落盘前做一次知识库回退探测（规划 C3）。
+        result = await asyncio.to_thread(
+            _maybe_commit_analysis_evidence,
+            job,
+            result,
+            parsed_stats=frozen_stats,
+            native_result=(native_result if "native_result" in locals() else None),
+            visual_result=visual_result,
+            dynamic_result=dynamic_result,
+            tracking_result=tracking_result,
+            switching_result=switching_result,
+            outcome_event_bundle=outcome_event_bundle,
+        )
         result = _mark_knowledge_fallback(result)
-        # Carry the capture receipt preroll so downstream video-relative
-        # times (overview anchors, frontend playback seeks) can correct
-        # for the decode preroll between MP4 PTS 0 and the canonical window.
-        preroll_ms = video_decode_preroll_ms(job)
+        if replay_only:
+            _disclose_replay_availability(job, result, replay_expected)
+        preroll_ms = video_decode_preroll_ms(job) if job.get("video_path") or not replay_only else None
         if preroll_ms:
             result["video_decode_preroll_ms"] = preroll_ms
         marked_done = await queue.mark_done(sid, result, cost, worker_id=WORKER_ID)
@@ -3979,7 +2872,6 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
                     sid,
                     exc_info=True,
                 )
-        # 视频保留——coach 回放 + 失败重试；用户删除走 History 删除语义。
     except SourceSnapshotChangedError:
         log.warning("analysis source unavailable session=%s code=source_unavailable", sid)
         error_v1 = build_error_v1(
@@ -4006,7 +2898,6 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
         await queue.set_failure_domain(sid, domain)
         if not await queue.mark_failed(sid, error_v1, worker_id=WORKER_ID):
             log.warning("lost lease session=%s worker=%s", sid, WORKER_ID)
-        # 不删输入文件：支持用户 retry；与「用户自己删」产品决定一致。
     finally:
         stop_hb.set()
         try:
@@ -4017,17 +2908,10 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
 
 async def process_one() -> bool:
     """处理一个 job。True=处理了(无论成败),False=队列空。"""
-    # Stale-lease recovery runs from the idle loop (throttled). Doing it here
-    # made every job start a full sessions-directory scan on top of claim_next's.
     job = await queue.claim_next(WORKER_ID)
     if job is None:
         return False
     sid = job["id"]
-    # [fix 2026-10-04] 任务级总预算兜底：超时取消执行协程并把作业标为可重试
-    # 失败（回收路径晚到时 mark_failed 的租约检查会挡住重复终态）。
-    # CancelledError 是 BaseException，不会被 except Exception 吞掉，停机
-    # 语义不受影响。TimeoutError 只可能来自本层 wait_for：body 内部的
-    # 子进程/adapter 超时都在各自 except 里转成了带码的 RuntimeError。
     try:
         await asyncio.wait_for(
             _execute_claimed_job(job, sid),
@@ -4048,8 +2932,6 @@ async def process_one() -> bool:
             trace_id=trace_id,
         )
         domain = "video" if input_mode == "multimodal" else "kinematics"
-        # failure_domain 走 mark_failed 的带租约守卫参数：旁路清扫已把作业
-        # 标失败时（worker_id 清空）这里整体 no-op，不会改写已终态的会话。
         if not await queue.mark_failed(
             sid, error_v1, worker_id=WORKER_ID, failure_domain=domain,
         ):
@@ -4077,8 +2959,6 @@ async def _run_loop_async() -> None:
             await asyncio.sleep(2)
 
 
-# 分析链关键源文件（仓库相对路径）：代码指纹覆盖范围。用于「旧进程
-# 算新单」的事后归因——结果日志带上指纹即可判断是哪版代码算的。
 ANALYSIS_CODE_FINGERPRINT_FILES = (
     "kovaak_tracker/tracking_analysis.py",
     "kovaak_tracker/telemetry_signals.py",

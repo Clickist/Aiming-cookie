@@ -1,23 +1,15 @@
-"""External telemetry producer: world-truth sidecars projected as a CV-shaped
-``visual_result``.
+"""External telemetry producer for the shared visual signal contract.
 
 外部遥测 producer（SIDECARS 合同，见 FPSAimTrainer analysis/external/SIDECARS.md）：
 读取真值旁车目录（round_NN / views_NN / inputs_NN / bb.json / merge_manifest.json），
-把角度域真值投影到虚拟 1920x1080 视口（px 域），产出与 CV 路径
-``visual_signals._preprocess_visual_signals_with_global_identity_v1`` 完全同形的
-``visual_result``，使五个分析器 / 证据 / 前端 / coach 零改动消费。
+把角度域真值投影到虚拟 1920x1080 视口（px 域），按共享的 visual_result 合同输出给分析器、证据存储、前端和 Coach。
 
 投影数学（已实证链路，参照 merge_channels.kill_click_check 与 SIDECARS §4）：
-- 目标方向角：yaw_t = atan2(dy, dx)、pitch_t = atan2(dz, hypot(dx, dy))；
-- 角差：dyaw = wrap(yaw_t - cam_yaw 到 ±pi)、dpitch = pitch_t - cam_pitch
-  （UE4 约定：views.rot = [pitch, yaw, roll]，度）；
-- 视口：游戏渲染为 rectilinear/针孔投影；KovaaK fov 为水平 fov
-  （UE POV.FOV），单焦距 f = (W/2)/tan(hfov/2)（103° 时 f≈763.6），
-  px_x = W/2 + f*tan(dyaw)，px_y = H/2 - f*tan(dpitch)，准心恒 (W/2, H/2)；
-- 目标像素半径：角半径 atan(bb_radius_cm / 视点-目标距离) * f；
-- 视锥门（producer 循环）：前方但出视锥（|dyaw| > hfov/2 + 角半径 或
-  |dpitch| > vfov/2 + 角半径，vfov/2 = atan((H/W)·tan(hfov/2))）的样本在
-  tan 爆炸区，直接丢弃不产样本，run 级记 target_outside_frustum_skipped。
+- UE4 rot 顺序为 pitch、yaw、roll（度）。按 pitch/yaw 构建相机正交基，
+  将目标相对相机的向量分解为向右 x、向上 y、向前 z。
+- 水平 fov 对应焦距 f = (W/2)/tan(hfov/2)，屏幕坐标为
+  (W/2 + f*x/z, H/2 - f*y/z)。角半径 atan2(bb_radius_cm, distance) 乘 f 得像素半径。
+- 视锥按相机空间的 atan2(x,z)、atan2(y,z) 判断，保留目标半径与视口相交的样本。
 
 fov 用该轮 views 流的稳健值（中位；views 有少量 fov 撕裂帧），全轮统一投影；
 量化取整后编入 visual quality profile ref（不同 fov 的 px/rad 尺度不可比）。
@@ -44,8 +36,7 @@ import statistics
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-# 产物形状与版本对齐 visual_signals.py（producer 身份可区分，形状合同不变）。
-from .visual_signals import VISUAL_SIGNAL_SCHEMA_VERSION
+from .visual_signal_contract import VISUAL_SIGNAL_SCHEMA_VERSION
 from .analysis_evidence import validate_event_bundle_v1, validate_signal_bundle_v1
 
 TELEMETRY_PRODUCER_ID = "external_telemetry"
@@ -55,16 +46,11 @@ TELEMETRY_TIMEBASE_VERSION = "telemetry_sidecar_t.v1"
 
 VIEWPORT_WIDTH_PX = 1920
 VIEWPORT_HEIGHT_PX = 1080
-# bb.json 缺失（如 verify0831 会话）或挑战窗未覆盖时的兜底半径（cm）。
-# 纯粹为让 visible_radius 通道可计算，必须记 limitation 提示不可作几何依据。
 FALLBACK_TARGET_RADIUS_CM = 30.0
-# 与 visual_signals 一致的合同约束。
 _EVENT_BUNDLE_LIMIT = 512
 _MAX_SAMPLE_GAP_MS = 100
-# 轮帧插值只在同一条生命窗内做；边界放宽 50ms 吸收 cleaner 的量化误差。
 _LIFE_FRAME_EPSILON_S = 0.05
 ALL_METRIC_FAMILIES = ("dynamic_clicking", "tracking", "switching")
-# 这些 limitation 触发与 CV 相同的 fail-closed 门槛：全 family 停用。
 _DISABLE_ALL_LIMITATIONS = frozenset({
     "visual_frame_gap",
     "visual_event_budget_exceeded",
@@ -126,15 +112,33 @@ def _wrap_pi(angle_rad: float) -> float:
     return (angle_rad + math.pi) % (2.0 * math.pi) - math.pi
 
 
-def _target_angles(
-    target: tuple[float, float, float],
-    camera_pos: Sequence[float],
-) -> tuple[float, float]:
-    """目标相对相机的 (yaw, pitch)，弧度，UE4 约定（rot[0]=pitch, rot[1]=yaw）。"""
-    dx = target[0] - camera_pos[0]
-    dy = target[1] - camera_pos[1]
-    dz = target[2] - camera_pos[2]
-    return math.atan2(dy, dx), math.atan2(dz, math.hypot(dx, dy))
+def _camera_rotation(rot: Sequence[float]) -> tuple[float, float, float, float]:
+    pitch, yaw = math.radians(rot[0]), math.radians(rot[1])
+    return math.cos(yaw), math.sin(yaw), math.cos(pitch), math.sin(pitch)
+
+
+def _camera_coordinates(target, pos, rotation) -> tuple[float, float, float]:
+    cos_yaw, sin_yaw, cos_pitch, sin_pitch = rotation
+    dx, dy, dz = target[0] - pos[0], target[1] - pos[1], target[2] - pos[2]
+    horizontal = cos_yaw * dx + sin_yaw * dy
+    return (
+        cos_yaw * dy - sin_yaw * dx,
+        cos_pitch * dz - sin_pitch * horizontal,
+        cos_pitch * horizontal + sin_pitch * dz,
+    )
+
+
+def _projectable_depth(x: float, y: float, depth: float) -> bool:
+    # A direction on the camera plane can acquire a tiny positive depth from rotation.
+    return depth > 1e-12 * max(abs(x), abs(y))
+
+
+def _inside_frustum(x, y, depth, hfov_half, vfov_half, angular_radius) -> bool:
+    return (
+        _projectable_depth(x, y, depth)
+        and abs(math.atan2(x, depth)) <= hfov_half + angular_radius
+        and abs(math.atan2(y, depth)) <= vfov_half + angular_radius
+    )
 
 
 def _is_in_front(
@@ -143,17 +147,7 @@ def _is_in_front(
     rot: Sequence[float],
 ) -> bool:
     """目标是否在相机前方（前向点积 > 0），避免绕 ±yaw wrap 投影出镜像坐标。"""
-    dx = target[0] - camera_pos[0]
-    dy = target[1] - camera_pos[1]
-    dz = target[2] - camera_pos[2]
-    pitch = math.radians(float(rot[0]))
-    yaw = math.radians(float(rot[1]))
-    forward = (
-        math.cos(pitch) * math.cos(yaw),
-        math.cos(pitch) * math.sin(yaw),
-        math.sin(pitch),
-    )
-    return (dx * forward[0] + dy * forward[1] + dz * forward[2]) > 0.0
+    return _camera_coordinates(target, camera_pos, _camera_rotation(rot))[2] > 0
 
 
 def project_world_to_viewport(
@@ -165,16 +159,13 @@ def project_world_to_viewport(
     target_radius_cm: float,
 ) -> tuple[float, float, float]:
     """世界坐标 -> 虚拟视口 (px_x, px_y, px_radius)。目标在相机后方时抛 ValueError。"""
-    if not _is_in_front(target, camera_pos, rot):
-        raise ValueError("target is behind the camera")
+    x, y, depth = _camera_coordinates(target, camera_pos, _camera_rotation(rot))
+    if not _projectable_depth(x, y, depth):
+        raise ValueError("target is behind the camera or on its plane")
     focal_px = _focal_length_px(horizontal_fov_deg)
-    yaw_target, pitch_target = _target_angles(target, camera_pos)
-    dyaw = _wrap_pi(yaw_target - math.radians(float(rot[1])))
-    dpitch = pitch_target - math.radians(float(rot[0]))
-    px_x = VIEWPORT_WIDTH_PX / 2.0 + focal_px * math.tan(dyaw)
-    px_y = VIEWPORT_HEIGHT_PX / 2.0 - focal_px * math.tan(dpitch)
-    distance = math.dist(target, tuple(float(item) for item in camera_pos))
-    angular_radius = math.atan2(target_radius_cm, distance) if distance > 0 else math.pi / 2
+    px_x = VIEWPORT_WIDTH_PX / 2.0 + focal_px * (x / depth)
+    px_y = VIEWPORT_HEIGHT_PX / 2.0 - focal_px * (y / depth)
+    angular_radius = math.atan2(target_radius_cm, math.dist(target, camera_pos))
     return px_x, px_y, angular_radius * focal_px
 
 
@@ -186,27 +177,12 @@ def _is_in_view_frustum(
     horizontal_fov_deg: float,
     target_radius_cm: float,
 ) -> bool:
-    """角度域视锥判定（双轴 + 目标包围圆，与 px 投影同一组角量）。
-
-    可见 ⇔ |dyaw| ≤ hfov/2 + angular_radius 且 |dpitch| ≤ vfov/2 + angular_radius，
-    其中 vfov/2 = atan((H/W)·tan(hfov/2))。angular_radius 为目标角半径：这是
-    包围球-视锥相交测试（游戏引擎 culling 标准做法），中心出界但圆盘与视口
-    相交 = 部分可见 = 保留。阈值判定天然挡掉 px=f·tan(θ) 在 |θ|→90° 的爆炸
-    样本；pitch 侧无 wrap（dpitch ∈ ±180°），超界 dpitch 同样被阈值拦下。
-    """
-    yaw_target, pitch_target = _target_angles(target, camera_pos)
-    dyaw = _wrap_pi(yaw_target - math.radians(float(rot[1])))
-    dpitch = pitch_target - math.radians(float(rot[0]))
-    distance = math.dist(target, tuple(float(item) for item in camera_pos))
-    angular_radius = math.atan2(target_radius_cm, distance) if distance > 0 else math.pi / 2
+    """Test the target's angular extent against the camera-space frustum."""
+    x, y, depth = _camera_coordinates(target, camera_pos, _camera_rotation(rot))
+    angular_radius = math.atan2(target_radius_cm, math.dist(target, camera_pos))
     hfov_half = math.radians(horizontal_fov_deg) / 2.0
-    vfov_half = math.atan(
-        (VIEWPORT_HEIGHT_PX / VIEWPORT_WIDTH_PX) * math.tan(hfov_half)
-    )
-    return (
-        abs(dyaw) <= hfov_half + angular_radius
-        and abs(dpitch) <= vfov_half + angular_radius
-    )
+    vfov_half = math.atan((VIEWPORT_HEIGHT_PX / VIEWPORT_WIDTH_PX) * math.tan(hfov_half))
+    return _inside_frustum(x, y, depth, hfov_half, vfov_half, angular_radius)
 
 
 def _load_round_target_positions(
@@ -531,7 +507,6 @@ def build_telemetry_visual_result(
     frames_name = name_overrides.get("round", f"round_{round_number:02d}.jsonl")
     views_name = name_overrides.get("views", f"views_{round_number:02d}.jsonl")
     inputs_name = name_overrides.get("inputs", f"inputs_{round_number:02d}.jsonl")
-    # 路径不进 ref（stable ref 禁分隔符），只取目录 basename + 轮号，保证确定性。
     analysis_ref = analysis_ref or f"analysis:telemetry:{round_dir.name}:round:{round_number:02d}"
 
     limitations: list[str] = []
@@ -542,8 +517,6 @@ def build_telemetry_visual_result(
 
     manifest = _read_json(round_dir / "merge_manifest.json")
     if frozen_round_meta is not None:
-        # 冻结路径：身份只来自本局 meta，不调用 _load_round_index_entry，也不
-        # 读 manifest 声明的共享 rounds_index 绝对路径（活文件，会被新局覆盖）。
         index_entry = _frozen_round_meta_entry(frozen_round_meta)
     else:
         index_entry, index_limitations = _load_round_index_entry(
@@ -562,8 +535,6 @@ def build_telemetry_visual_result(
     click_times, inputs_malformed = _load_click_times(
         round_dir, round_number, inputs_name, return_malformed_count=True,
     )
-    # [rb P1-5 2026-10-11] JSONL 坏行不再静默丢：损坏行覆盖的时段会被当成
-    # 死亡间隙/丢帧，必须记 limitation 与真死亡区分（可观测性硬合同）。
     if frames_malformed:
         add_limitation("round_jsonl_malformed_lines_skipped")
     if views_malformed:
@@ -575,9 +546,6 @@ def build_telemetry_visual_result(
     if not positions:
         raise ValueError("telemetry sidecar round frames are unavailable")
 
-    # tid -> (addr, lives)。tid 优先取 index_entry（源目录入口=共享索引条目，
-    # 冻结入口=本局 meta）的 targets[].tid/addr 映射；无身份时按地址首次
-    # 出现顺序去重编号，整轮视作一条生命。
     if index_entry is not None:
         targets: dict[int, dict] = {}
         for target in index_entry.get("targets") or []:
@@ -615,9 +583,6 @@ def build_telemetry_visual_result(
 
     origin_t: float | None = None
     if index_entry is not None:
-        # [fix 2026-10-05e] 冻结路径的锚校正 origin_t（worker 用对齐回执锚
-        # 换算的帧域局窗起点）优先；源目录入口的 rounds_index 条目只有
-        # t_start（无 origin_t），保持现行为。
         for key in ("origin_t", "t_start"):
             try:
                 origin_t = float(index_entry[key])
@@ -634,27 +599,16 @@ def build_telemetry_visual_result(
 
     fovs = [fov for _, _, _, fov in views if fov is not None]
     selector_fov = float(statistics.median(fovs)) if fovs else float(fov_fallback)
-    # 视锥/投影常量只由 selector_fov 决定（原在每对 (帧,目标) 内重算，提前
-    # 求值；表达式与 _is_in_view_frustum / _focal_length_px 逐字相同）。
     hfov_half = math.radians(selector_fov) / 2.0
     vfov_half = math.atan(
         (VIEWPORT_HEIGHT_PX / VIEWPORT_WIDTH_PX) * math.tan(hfov_half)
     )
     focal_px = _focal_length_px(selector_fov)
 
-    # 采样时钟 = view 帧；目标世界位置在该生命窗内的轮帧间插值。
     crosshair_samples: list[dict] = []
     track_samples: dict[int, list[dict]] = {tid: [] for tid in sorted(targets)}
     center_x = float(VIEWPORT_WIDTH_PX / 2.0)
     center_y = float(VIEWPORT_HEIGHT_PX / 2.0)
-    # [perf P0-2 2026-10-11] 投影内循环热路径前置计算（逐位等价优化；同构
-    # 问题在 telemetry_scenario_features._ObservedWorld 已定罪为冻结运行时
-    # ~100x 放大，此处是该函数的孪生路径）：
-    #   - sorted(targets) 原先每帧重排一次 → 循环外一次定序；
-    #   - 生命窗线性扫全部窗 → 生命起点有序且互不重叠时 bisect 定位唯一
-    #     候选窗（前提不成立则该目标回退原线性扫描，语义不变）；
-    #   - 相机 rot→radians / forward 向量原先在 _is_in_front 内每对
-    #     (帧, 目标) 重算 → 每帧一次（同公式同输入，浮点逐位一致）。
     target_entries: list[tuple[int, Sequence[tuple[float, float, float, float]], Sequence[tuple[float, float]], list[float] | None]] = []
     for tid in sorted(targets):
         target = targets[tid]
@@ -693,17 +647,8 @@ def build_telemetry_visual_result(
             "y": center_y,
             "confidence": 1.0,
         })
-        # fov 用全轮稳健值（中位，撕裂帧不逐帧跟随）：同一轮内像素尺度必须一致。
-        # bb 窗未覆盖该帧时 radius 是兜底常数：测量域样本记 None（不可作几何
-        # 依据），通道域发射时才回填兜底值（schema 硬约束点值必须有限）。
         radius_cm, radius_measured = _radius_at(radius_windows, fallback_radius, frame_t)
-        # _is_in_front 的逐帧不变前缀：与原内联实现同公式同输入（pitch/yaw
-        # → radians → forward 三元组），逐对重算时结果逐位一致。
-        pitch_rad = math.radians(float(rot[0]))
-        yaw_rad = math.radians(float(rot[1]))
-        fwd_x = math.cos(pitch_rad) * math.cos(yaw_rad)
-        fwd_y = math.cos(pitch_rad) * math.sin(yaw_rad)
-        fwd_z = math.sin(pitch_rad)
+        rotation = _camera_rotation(rot)
         for tid, points, lives, life_starts in target_entries:
             world = None
             if life_starts is not None:
@@ -722,39 +667,17 @@ def build_telemetry_visual_result(
                         )
                         break
             if world is None:
-                # 死亡间隙或该 addr 无帧：目标不存在，不产生样本（非遮挡）。
                 continue
-            if not (
-                (world[0] - pos[0]) * fwd_x
-                + (world[1] - pos[1]) * fwd_y
-                + (world[2] - pos[2]) * fwd_z
-            ) > 0.0:
+            x, y, depth = _camera_coordinates(world, pos, rotation)
+            if depth <= 0:
                 add_limitation("target_behind_camera_skipped")
                 continue
-            # 视锥门 + 投影内联（[perf P0-2 2026-10-11]）：原先每对调
-            # _is_in_view_frustum 与 project_world_to_viewport 两次，各自重算
-            # _target_angles/_wrap_pi/distance/angular_radius 与前方点积；
-            # 此处同一中间量只算一次。全部表达式与两个原函数逐字相同、输入
-            # 相同（focal_px/hfov/vfov 常量对 selector_fov 确定，提前到循环外
-            # 求值），浮点逐位一致；前置前方过滤后 project 的 ValueError
-            # 分支不可达（其唯一 raise 是同一个前方判定）。
-            yaw_target, pitch_target = _target_angles(world, pos)
-            dyaw = _wrap_pi(yaw_target - yaw_rad)
-            dpitch = pitch_target - pitch_rad
-            distance = math.dist(world, pos)
-            angular_radius = (
-                math.atan2(radius_cm, distance) if distance > 0 else math.pi / 2
-            )
-            if not (
-                abs(dyaw) <= hfov_half + angular_radius
-                and abs(dpitch) <= vfov_half + angular_radius
-            ):
-                # 前方但出视锥（tan 爆炸区）：画外样本丢弃不产样本，与死亡
-                # 间隙同型；run 级记 limitation，不静默。
+            angular_radius = math.atan2(radius_cm, math.dist(world, pos))
+            if not _inside_frustum(x, y, depth, hfov_half, vfov_half, angular_radius):
                 add_limitation("target_outside_frustum_skipped")
                 continue
-            px_x = center_x + focal_px * math.tan(dyaw)
-            px_y = center_y - focal_px * math.tan(dpitch)
+            px_x = center_x + focal_px * (x / depth)
+            px_y = center_y - focal_px * (y / depth)
             px_radius = angular_radius * focal_px
             track_samples[tid].append({
                 "canonical_time_ms": canonical_ms,
@@ -765,15 +688,10 @@ def build_telemetry_visual_result(
                 "measurement_source": "telemetry_world_projection",
             })
             if not radius_measured:
-                # 兜底半径流进了任何需要 px 半径的几何判定（tracking on_target、
-                # dynamic_clicking 归一误差），必须显式披露而非静默降级。
                 add_limitation("target_radius_measurement_unavailable")
     if view_sample_count == 0:
         raise ValueError("telemetry sidecar views fall outside the canonical window")
 
-    # 事件：kill=生命窗 t_end；target_change_point=生命窗出生；shot=L_down 沿。
-    # event_bundle.v1 硬上限 512，按 kill > 出生 > shot 的优先级保留（CV 同款
-    # limitation 字符串），保证击杀与变点在 mega-round 里尽量不被截断。
     def build_event(kind: str, time_ms: int, actor_refs: list[str], attributes: dict) -> dict:
         return {
             "event_id": "",
@@ -824,7 +742,6 @@ def build_telemetry_visual_result(
         events.append(event)
     events.sort(key=lambda item: (item["start_ms"], item["event_id"]))
 
-    # ---- 质量与 profile ----
     disable_all = any(code in limitations for code in _DISABLE_ALL_LIMITATIONS)
     quality = {
         "status": "limited" if disable_all or limitations else "accepted",
@@ -842,7 +759,6 @@ def build_telemetry_visual_result(
     }
     profile = build_telemetry_quality_profile_v2(selector=selector)
 
-    # ---- signal_bundle / sample_sets（exact-keys 对齐 analysis_evidence）----
     sample_sets: list[dict] = []
     channels: list[dict] = []
 
@@ -896,9 +812,6 @@ def build_telemetry_visual_result(
             [[s["canonical_time_ms"], s["y"]] for s in samples],
             len(samples) / view_sample_count,
         )
-        # 通道域（signal_bundle）：sample_sets 点值必须有限数（schema 硬约束，
-        # analysis_evidence._finite_number 拒 None），测量域的 None 在这里回填
-        # 兜底常数并显式标注——outcome 交叉校验强制 visible_radius 通道在场。
         radius_fallback_used = any(s["visible_radius"] is None for s in samples)
         add_channel(
             f"target.{tid}.visible_radius",
@@ -1031,7 +944,7 @@ def build_telemetry_quality_profile_v2(*, selector: dict) -> dict:
     profile_ref 编入量化 fov（四舍五入取整防抖动）：px/rad 尺度随 fov 变化，
     不同 fov 的 run 在 history_trends 的 ref 精确匹配下不可比。
     """
-    from .visual_signals import build_visual_quality_profile_v2
+    from .visual_signal_contract import build_visual_quality_profile_v2
 
     profile = build_visual_quality_profile_v2(
         producer_id=TELEMETRY_PRODUCER_ID,

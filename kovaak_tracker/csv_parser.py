@@ -16,11 +16,13 @@ seconds.
 
 from __future__ import annotations
 
+import codecs
+import math
 from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import zip_longest
 from pathlib import Path
 
-import pandas as pd
 
 KILL_HEADER = (
     "Kill #",
@@ -39,38 +41,147 @@ KILL_HEADER = (
 )
 
 
-# KovaaK's Sens Scale → game yaw(度/count)。
-# cm/360 = 914.4 / (DPI × Horiz_Sens × yaw),其中 914.4 = 360 × 2.54。
-# 信源:Gemini grounding search(2026-07-05)+ 社区共识(mouse-sensitivity.com / kovaaks.com)。
-# Valorant yaw=0.07 经用户数据反推验证(DPI 1600, Horiz 0.16 → 51cm,接近实测 48)。
-# 未列出的 game(如 R6 XFactorAiming)→ 返回 None,用户需手填 cm/360。
 GAME_YAW: dict[str, float] = {
-    "Source": 0.022,        # CS2 / CSGO / TF2
+    "Source": 0.022,
     "CSGO": 0.022,
     "CS2": 0.022,
-    "Quake": 0.022,         # Quake Live / III / Reflex
+    "Quake": 0.022,
     "Quake Live": 0.022,
     "Reflex": 0.022,
     "Apex Legends": 0.022,
-    "Valorant": 0.07,       # Valorant 内部 yaw(非 CSGO 0.022)
+    "Valorant": 0.07,
     "Overwatch": 0.0066,
     "Overwatch 2": 0.0066,
     "Call of Duty": 0.0066,
     "COD": 0.0066,
-    "Fortnite": 0.022,      # UE4 hipfire default;因 config 而异
+    "Fortnite": 0.022,
 }
 
-# Case-insensitive lookup index: KovaaK's Sens Scale casing is not guaranteed,
-# and cm_per_360 already lowercases for the "cm/360" literal check. This keeps
-# GAME_YAW readable (proper game names) while making yaw lookups case-insensitive.
 _GAME_YAW_LOWER: dict[str, float] = {k.lower(): v for k, v in GAME_YAW.items()}
+
+
+class _KillColumn(list):
+    def tolist(self):
+        return list(self)
+
+    @property
+    def iloc(self):
+        return self
+
+    def max(self):
+        return max((v for v in self if v is not None and v == v), default=math.nan)
+
+    def min(self):
+        return min((v for v in self if v is not None and v == v), default=math.nan)
+
+
+class _KillRowPositions:
+    def __init__(self, table):
+        self.table = table
+
+    def __getitem__(self, key):
+        if isinstance(key, tuple):
+            row, col = key
+            return self.table._rows[row][self.table.columns[col]]
+        if isinstance(key, slice):
+            return KillsTable(self.table._rows[key])
+        return self.table._rows[key].copy()
+
+
+class KillsTable:
+    """The ordered kill records and column operations used by Stats consumers."""
+
+    columns = (*KILL_HEADER, "Timestamp_dt", "time_s")
+
+    def __init__(self, rows=()):
+        self._rows = list(rows)
+
+    @property
+    def index(self):
+        return range(len(self._rows))
+
+    @property
+    def empty(self):
+        return not self._rows
+
+    @property
+    def iloc(self):
+        return _KillRowPositions(self)
+
+    def __len__(self):
+        return len(self._rows)
+
+    def __iter__(self):
+        return iter(self.columns)
+
+    def __getitem__(self, col):
+        if col not in self.columns:
+            raise KeyError(col)
+        return _KillColumn(row[col] for row in self._rows)
+
+    def iterrows(self):
+        return ((i, row.copy()) for i, row in enumerate(self._rows))
+
+    def to_dict(self, orient="dict"):
+        if orient == "records":
+            return [row.copy() for row in self._rows]
+        if orient == "dict":
+            return {col: dict(enumerate(self[col])) for col in self.columns}
+        raise ValueError(f"unsupported kill table orientation: {orient}")
+
+    def equals(self, other):
+        if not isinstance(other, KillsTable) or len(self) != len(other):
+            return False
+        return all(
+            a == b or (a != a and b != b)
+            for left, right in zip(self._rows, other._rows)
+            for a, b in zip(left.values(), right.values())
+        )
+
+
+def _kill_number(raw):
+    if raw is None or "_" in raw:
+        return math.nan
+    try:
+        return int(raw)
+    except ValueError:
+        try:
+            return float(raw)
+        except ValueError:
+            return math.nan
+
+
+def _kill_table(rows: list[list[str]], start: datetime) -> KillsTable:
+    if rows and max(map(len, rows)) != len(KILL_HEADER):
+        raise ValueError("Kill row width does not match the Stats header")
+    records = []
+    for cells in rows:
+        row = dict(zip_longest(KILL_HEADER, cells))
+        for col in ("Kill #", "Shots", "Hits", "Cheated", "OverShots"):
+            value = _kill_number(row[col])
+            if value != value:
+                row[col] = None
+            elif not -(2**63) <= value < 2**63 or int(value) != value:
+                raise TypeError(f"{col} must contain signed 64-bit integers")
+            else:
+                row[col] = int(value)
+        for col in ("Accuracy", "Damage Done", "Damage Possible", "Efficiency"):
+            row[col] = _kill_number(row[col])
+        row["TTK"] = _kill_number(row["TTK"].rstrip("s") if row["TTK"] else None)
+        row["Timestamp_dt"] = _parse_wallclock(row["Timestamp"])
+        records.append(row)
+
+    times = _unwrap_relative_seconds([row["Timestamp_dt"] for row in records], start)
+    for row, time_s in zip(records, times):
+        row["time_s"] = time_s
+    return KillsTable(records)
 
 
 @dataclass(frozen=True)
 class KovaaKStats:
     """One parsed KovaaK's stats CSV file."""
 
-    kills: pd.DataFrame
+    kills: KillsTable
     summary: dict[str, str]
     config: dict[str, str]
     file_name: str
@@ -178,10 +289,11 @@ def parse_stats_csv(csv_path: str | Path) -> KovaaKStats:
 
 def parse_stats_bytes(data: bytes, *, file_name: str = "<memory>") -> KovaaKStats:
     """Parse the exact Stats bytes already accepted by a source fingerprint."""
+    encoding = "utf-16" if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig"
     try:
-        lines = data.decode("utf-8-sig").splitlines()
+        lines = data.decode(encoding).splitlines()
     except UnicodeDecodeError as exc:
-        raise ValueError("KovaaK Stats CSV is not valid UTF-8") from exc
+        raise ValueError(f"KovaaK Stats CSV is not valid {exc.encoding.upper()}") from exc
 
     if not lines or lines[0].strip() != ",".join(KILL_HEADER):
         found = lines[0] if lines else "<empty>"
@@ -197,9 +309,6 @@ def parse_stats_bytes(data: bytes, *, file_name: str = "<memory>") -> KovaaKStat
         if line.strip() == "":
             continue
         cells = line.split(",")
-        # Kill table has exactly len(KILL_HEADER) columns. A line starting with
-        # the weapon-name header ("Weapon,Shots,...") marks the weapon-config row
-        # and ends the kill table.
         if cells and cells[0] == "Weapon":
             weapon_header_idx = idx
             break
@@ -231,27 +340,12 @@ def parse_stats_bytes(data: bytes, *, file_name: str = "<memory>") -> KovaaKStat
 
     summary, config = _parse_kv_blocks(lines, summary_start_idx - 1)
     if not summary.get("Challenge Start"):
-        # [rb P1-2 2026-10-11] header 校验只看首行；summary 被截断（磁盘满/
-        # 同步中断）会让下方的 summary["Challenge Start"] 裸抛 KeyError，
-        # 绕开「坏 CSV → ValueError」的既有分类合同。此处按同合同提前失败。
         raise ValueError(
             "KovaaK Stats CSV summary block is missing 'Challenge Start' "
             "(file may be truncated)"
         )
 
-    kills = pd.DataFrame(kill_rows, columns=list(KILL_HEADER))
-    # Coerce numeric columns. TTK carries an "s" suffix ("0.395000s").
-    kills["Kill #"] = pd.to_numeric(kills["Kill #"], errors="coerce").astype("Int64")
-    for col in ("Shots", "Hits", "Cheated", "OverShots"):
-        kills[col] = pd.to_numeric(kills[col], errors="coerce").astype("Int64")
-    for col in ("Accuracy", "Damage Done", "Damage Possible", "Efficiency"):
-        kills[col] = pd.to_numeric(kills[col], errors="coerce")
-    kills["TTK"] = pd.to_numeric(kills["TTK"].str.rstrip("s"), errors="coerce")
-    kills["Timestamp_dt"] = kills["Timestamp"].map(_parse_wallclock)
-    kills["time_s"] = _unwrap_relative_seconds(
-        kills["Timestamp_dt"].tolist(),
-        _parse_wallclock(summary["Challenge Start"]),
-    )
+    kills = _kill_table(kill_rows, _parse_wallclock(summary["Challenge Start"]))
 
     return KovaaKStats(
         kills=kills,
@@ -297,15 +391,23 @@ def _parse_weapon_aggregate(cells: list[str]) -> dict[str, object]:
 def _unwrap_relative_seconds(
     timestamps: list[datetime], challenge_start: datetime
 ) -> list[float]:
-    start_us = _time_of_day_microseconds(challenge_start)
-    previous: float | None = None
+    day_us = 86_400_000_000
+    last_clock_us = _time_of_day_microseconds(challenge_start)
+    elapsed_us = 0
+    latest_us = 0
     result: list[float] = []
     for timestamp in timestamps:
-        delta = (_time_of_day_microseconds(timestamp) - start_us) / 1_000_000.0
-        while delta < 0 or (previous is not None and delta < previous):
-            delta += 24 * 60 * 60
-        result.append(delta)
-        previous = delta
+        clock_us = _time_of_day_microseconds(timestamp)
+        step_us = clock_us - last_clock_us
+        if step_us < -day_us // 2:
+            step_us += day_us
+        elif step_us >= day_us - 1_000_000:
+            # Subsecond disorder across midnight looks like an almost 24-hour advance.
+            step_us -= day_us
+        elapsed_us += step_us
+        latest_us = max(latest_us, elapsed_us)
+        result.append(latest_us / 1_000_000)
+        last_clock_us = clock_us
     return result
 
 
@@ -359,4 +461,4 @@ def _parse_wallclock(ts: str) -> datetime:
     return datetime.strptime(ts, "%H:%M:%S.%f")
 
 
-__all__ = ["KovaaKStats", "parse_stats_bytes", "parse_stats_csv", "KILL_HEADER"]
+__all__ = ["KillsTable", "KovaaKStats", "parse_stats_bytes", "parse_stats_csv", "KILL_HEADER"]

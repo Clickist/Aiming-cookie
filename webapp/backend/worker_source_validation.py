@@ -4,6 +4,9 @@ import hashlib
 import os
 from pathlib import Path
 
+from .source_requirements import REPLAY_ONLY_MODES
+from .workspace import resolve_managed_session_video
+
 
 class SourceSnapshotChangedError(ValueError):
     """Frozen Analysis source is missing, unidentified, or no longer the same revision."""
@@ -48,23 +51,21 @@ def _read_frozen_source_bytes(kind: str, source: object) -> bytes:
             f"source_unavailable: {kind} changed while reading"
         )
     actual_sha = hashlib.sha256(data).hexdigest()
-    # Content identity is sha256 + size. mtime_ns is not stable to
-    # sub-microsecond on every filesystem (2026-08-16 deep test: drift between
-    # time windows while sha/size stayed identical), so a mtime drift is an
-    # auxiliary signal, not a revision change.
     if actual_sha != expected["sha256"] or len(data) != expected["size"]:
         raise SourceSnapshotChangedError(f"source_unavailable: {kind} revision changed")
     return data
 
 
 def _managed_video_contract(job: dict, input_mode: str) -> tuple[str, str, int] | None:
-    if input_mode not in {"multimodal", "video_fallback", "telemetry_multimodal"}:
-        return None
-    if input_mode == "telemetry_multimodal" and not job.get("video_path"):
-        # 遥测档的视频是可选增强（tier 只要求遥测+原生五源）：无冻结视频
-        # 别名时跳过视频合同校验，走 CV 降级路径，而不是硬判 source_unavailable。
-        return None
-    if job.get("kovaak_run_id") is None:
+    path = job.get("video_path")
+    if input_mode in REPLAY_ONLY_MODES:
+        if not path:
+            return None
+        managed_path = resolve_managed_session_video(job["id"], path)
+        if managed_path is None:
+            raise SourceSnapshotChangedError("source_unavailable: managed video missing or path invalid")
+        path = str(managed_path)
+    elif input_mode not in {"multimodal", "video_fallback"} or job.get("kovaak_run_id") is None:
         return None
     snapshot = job.get("input_snapshot")
     if not isinstance(snapshot, dict):
@@ -90,7 +91,6 @@ def _managed_video_contract(job: dict, input_mode: str) -> tuple[str, str, int] 
         or expected_size < 0
     ):
         raise SourceSnapshotChangedError("source_unavailable: video identity missing")
-    path = job.get("video_path")
     if not isinstance(path, str) or not path:
         raise SourceSnapshotChangedError("source_unavailable: managed video missing")
     return path, expected_sha, expected_size

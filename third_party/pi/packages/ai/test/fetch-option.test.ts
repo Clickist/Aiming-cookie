@@ -120,8 +120,24 @@ describe("fetch stream option", () => {
 		expect(globalThis.fetch).toBe(fallback);
 	});
 
-	it("rejects custom fetch for Google adapters instead of silently bypassing it", async () => {
+	it("passes custom fetch through Google adapters", async () => {
 		const { custom, fallback } = mockFetches();
+		custom.mockImplementation(
+			async () =>
+				new Response(
+					`data: ${JSON.stringify({
+						candidates: [
+							{
+								content: { role: "model", parts: [{ text: "custom fetch SSE" }] },
+								finishReason: "STOP",
+								index: 0,
+							},
+						],
+						usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 3, totalTokenCount: 4 },
+					})}\n\n`,
+					{ status: 200, headers: { "content-type": "text/event-stream" } },
+				),
+		);
 		const google = await streamGoogleGenerativeAI(createModel("google-generative-ai"), context, {
 			apiKey: "test-key",
 			fetch: custom,
@@ -131,9 +147,23 @@ describe("fetch stream option", () => {
 			fetch: custom,
 		}).result();
 
-		expect(google.errorMessage).toContain("Custom fetch is not supported by the Google Generative AI adapter");
-		expect(vertex.errorMessage).toContain("Custom fetch is not supported by the Google Vertex adapter");
-		expect(custom).not.toHaveBeenCalled();
+		expect(google.errorMessage).toBeUndefined();
+		expect(vertex.errorMessage).toBeUndefined();
+		expect(google.stopReason).toBe("stop");
+		expect(vertex.stopReason).toBe("stop");
+		expect(
+			google.content
+				.filter((part) => part.type === "text")
+				.map((part) => part.text)
+				.join(""),
+		).toBe("custom fetch SSE");
+		expect(
+			vertex.content
+				.filter((part) => part.type === "text")
+				.map((part) => part.text)
+				.join(""),
+		).toBe("custom fetch SSE");
+		expect(custom).toHaveBeenCalledTimes(2);
 		expect(fallback).not.toHaveBeenCalled();
 		expect(globalThis.fetch).toBe(fallback);
 	});

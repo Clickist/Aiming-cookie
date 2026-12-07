@@ -9,10 +9,6 @@ function read(relativePath: string): string {
   return readFileSync(join(frontendRoot, relativePath), "utf8");
 }
 
-// RuntimeGate 启动闸门（2026-10-06 启动闪退案前端侧）合同：
-// 启动屏 = logo + 流动进度条（不承诺百分比）+ 慢启动提示；失败态窗口存活、
-// 给一键导出诊断包出口；reduced-motion 下流动条降级为静态满宽条（全局
-// reduced-motion 块会把动画钉在首帧＝滑块停在轨道外，必须有显式兜底）。
 
 test("gate shows the product mark and an indeterminate bar, no fake percentage", () => {
   const tsx = read("components/task3/RuntimeGate.tsx");
@@ -43,7 +39,6 @@ test("gate styles carry the slide animation and a reduced-motion static fallback
   const thumb = css.match(/\.task3-runtime-gate__thumb\s*\{[^}]*\}/)?.[0] ?? "";
   assert.match(thumb, /task3-runtime-gate-slide/);
   assert.match(css, /@keyframes task3-runtime-gate-slide/);
-  // logo 资产是纯白单色：浅色底反相成黑（点点 1006 分离度反馈），深色恢复原白。
   const mark = css.match(/\.task3-runtime-gate__mark\s*\{[^}]*\}/)?.[0] ?? "";
   assert.match(mark, /filter:\s*invert\(1\)/);
   assert.match(css, /:root\[data-theme="dark"\] \.task3-runtime-gate__mark\s*\{[^}]*filter:\s*none/);
@@ -71,14 +66,11 @@ test("gate i18n keys exist in both locales", () => {
   }
 });
 
-// 1012 黑屏修复（拓帧实证：visible:true 创建时 WebView2 首帧前有 0~700ms
-// 黑窗）：窗口 visible:false 创建 → 启动闸首帧渲染后 show()+setFocus()；
-// Rust 侧 5s 看门狗兜底 show（前端失败窗口也不失踪），关窗收尾后不复活。
-test("window starts hidden and is revealed by the gate's first frame with a Rust watchdog fallback", () => {
+test("window starts hidden and is revealed by the gate on mount with a Rust watchdog fallback", () => {
   const config = JSON.parse(read("src-tauri/tauri.conf.json"));
   assert.equal(config.app.windows[0].visible, false);
   const tsx = read("components/task3/RuntimeGate.tsx");
-  assert.match(tsx, /useEffect\(\(\) => \{\s*void showDesktopWindow\(\);/);
+  assert.match(tsx, /useEffect\(\(\) => \{\s*void \(async \(\) => \{[\s\S]*?await restoreDesktopCloseToTrayPreference\(\);[\s\S]*?await showDesktopWindow\(\);\s*\}\)\(\);\s*\}, \[\]\);/);
   assert.match(tsx, /getCurrentWindow\(\)/);
   assert.match(tsx, /\.show\(\)/);
   assert.match(tsx, /\.setFocus\(\)/);

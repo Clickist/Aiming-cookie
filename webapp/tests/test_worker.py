@@ -1,12 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-from copy import deepcopy
 import hashlib
 import json
 import os
 import threading
-import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -29,62 +27,13 @@ async def test_process_one_empty_returns_false():
     assert await worker.process_one() is False
 
 
-def _video_time_mapping_job_fixture() -> dict:
-    window = {
-        "schema_version": "canonical_time_window.v1",
-        "start_ms": 5_000,
-        "end_ms": 6_000,
-        "duration_ms": 1_000,
-        "window_semantics": "half_open",
-        "timebase_version": "test.v1",
-        "start_source": "fixture",
-        "end_source": "fixture",
-        "warnings": [],
-    }
-    return {
-        "id": 79,
-        "kovaak_run_id": 79,
-        "input_snapshot": {
-            "schema_version": "analysis_input_snapshot.v3",
-            "run_id": 79,
-            "canonical_time_window": window,
-            "sources": {
-                "video": {
-                    "ownership": "run",
-                    "availability": "available",
-                    "format_version": "mp4",
-                    "artifact_ref": "run:79:video:abcdef0123456789",
-                },
-            },
-        },
-        "video_receipt": {"replay": {"decodePreroll100ns": 1_219_700}},
-    }
-
-
-def test_video_time_mapping_v2_carries_receipt_preroll_and_v1_stays_frozen():
-    from webapp.backend.worker_visual_producers import (
-        _run_owned_visual_video_time_mapping,
-        _run_owned_visual_video_time_mapping_v2,
-        video_decode_preroll_ms,
-    )
-
-    job = _video_time_mapping_job_fixture()
-    assert video_decode_preroll_ms(job) == pytest.approx(121.97)
-    mapping = _run_owned_visual_video_time_mapping_v2(job)
-    assert mapping["schema_version"] == "visual_video_time_mapping.v2"
-    assert mapping["decode_preroll_ms"] == pytest.approx(121.97)
-    assert mapping["canonical_origin_ms"] == 5_000
-    # The reviewed-producer path keeps its frozen v1 selector contract.
-    assert _run_owned_visual_video_time_mapping(job)["schema_version"] == (
-        "visual_video_time_mapping.v1"
-    )
-    # Without a receipt preroll the v2 mapping fails closed instead of guessing.
-    with pytest.raises(ValueError):
-        _run_owned_visual_video_time_mapping_v2({**job, "video_receipt": None})
-    with pytest.raises(ValueError):
-        _run_owned_visual_video_time_mapping_v2(
-            {**job, "video_receipt": {"replay": {"decodePreroll100ns": -1}}},
-        )
+@pytest.mark.parametrize(("value", "expected"), [
+    (1_219_700, 121.97), (0, 0.0), (-1, None), (True, None), (None, None),
+])
+def test_replay_decode_preroll_from_capture_receipt(value, expected):
+    job = {"video_receipt": {"replay": {"decodePreroll100ns": value}}}
+    assert worker.video_decode_preroll_ms(job) == expected
+    assert worker.video_decode_preroll_ms({}) is None
 
 
 def test_worker_attaches_committed_evidence_before_terminal_result(
@@ -237,8 +186,6 @@ def test_worker_commits_stats_only_evidence_for_csv_only_runs(
     ) as build:
         updated = worker._maybe_commit_analysis_evidence(job, result)
 
-    # CSV-only：performance 缺席时 evidence 投影照样提交（stats-only artifact），
-    # performance 侧输入保持 None，绝不静默跳过整个 evidence。
     parse_perf.assert_not_called()
     assert build.call_args.kwargs["performance"] is None
     assert build.call_args.kwargs["performance_source_ref"] is None
@@ -255,14 +202,26 @@ def test_worker_commits_stats_only_evidence_for_csv_only_runs(
     ]
 
 
+def _telemetry_evidence(tmp_path, analysis_ref, window):
+    from kovaak_tracker.telemetry_signals import build_telemetry_visual_result
+    from webapp.tests.test_worker_telemetry import _sidecar_payloads
+
+    for name, payload in _sidecar_payloads().items():
+        (tmp_path / name).write_bytes(payload)
+    visual = build_telemetry_visual_result(
+        tmp_path, 1,
+        canonical_window=(window["start_ms"], window["end_ms"]),
+        analysis_ref=analysis_ref,
+        file_names={"round": "round.jsonl"},
+        frozen_round_meta={"t_start": 0.0},
+    )
+    visual["canonical_time_window"] = window
+    return visual
+
+
 def test_worker_commits_validated_visual_signals_into_local_evidence(
     monkeypatch, tmp_path,
 ):
-    from kovaak_tracker.visual_signals import (
-        build_visual_quality_profile_v2,
-        preprocess_visual_signals_v1,
-    )
-
     monkeypatch.setattr(config, "DATA_ROOT", tmp_path / "data")
     analysis_ref = "analysis:79"
     window = {
@@ -276,87 +235,7 @@ def test_worker_commits_validated_visual_signals_into_local_evidence(
         "end_source": "fixture",
         "warnings": [],
     }
-    selector = {
-        "schema_version": "visual_runtime_selector.v1",
-        "scenario_hash": "fixture-hash",
-        "resolution": [1920, 1080],
-        "canonical_video_mapping_version": "visual_video_time_mapping.v1",
-        "fov": 103.0,
-    }
-    profile = build_visual_quality_profile_v2(
-        producer_id="fixture_detector",
-        producer_version="fixture_detector.v1",
-        annotation_set_ref="annotation-set:fixture.v1",
-        annotation_protocol_version="visual_annotation_protocol.v1",
-        coordinate_space="capture_pixels",
-        calibration_context={
-            "detector_config_ref": "detector-config:fixture.v1",
-            "hud_mask_version": None,
-            "annotated_map_or_background_labels": ["fixture"],
-            "annotated_target_appearance_labels": ["sphere"],
-        },
-        validated_selectors=[selector],
-        required_selector_keys_by_metric_family={
-            "tracking": [
-                "scenario_hash", "resolution", "canonical_video_mapping_version",
-            ],
-        },
-        required_quality_fields_by_metric_family={
-            "tracking": [
-                "center_error_median_px", "center_error_p95_px",
-                "radius_or_hitbox_error_px", "false_positive_rate",
-                "identity_switch_rate", "occlusion_reentry_accuracy",
-                "minimum_coverage",
-            ],
-        },
-        compatibility_predicate_version="visual_runtime_compatibility.v2",
-        acceptance_thresholds={
-            "center_error_median_px": 2.0,
-            "center_error_p95_px": 4.0,
-            "radius_or_hitbox_error_px": 2.0,
-            "false_positive_rate": 0.05,
-            "identity_switch_rate": 0.01,
-            "occlusion_reentry_accuracy": 0.95,
-            "minimum_coverage": 0.9,
-        },
-        validation_results={
-            "center_error_median_px": 1.0,
-            "center_error_p95_px": 2.0,
-            "radius_or_hitbox_error_px": 1.0,
-            "false_positive_rate": 0.0,
-            "identity_switch_rate": 0.0,
-            "occlusion_reentry_accuracy": 1.0,
-            "minimum_coverage": 1.0,
-        },
-        validated_metric_families=["tracking"],
-        status="accepted",
-        limitations=[],
-    )
-    visual = preprocess_visual_signals_v1(
-        analysis_ref=analysis_ref,
-        canonical_time_window=window,
-        frame_observations=[{
-            "source_pts_ms": 0,
-            "crosshair": {"x": 100.0, "y": 100.0},
-            "targets": [{
-                "detector_ref": "target-1",
-                "x": 110.0,
-                "y": 100.0,
-                "visible_radius": 12.0,
-                "confidence": 1.0,
-            }],
-            "scene": "gameplay",
-        }],
-        visual_quality_profile=profile,
-        visual_runtime_selector=selector,
-        video_time_mapping={
-            "schema_version": "visual_video_time_mapping.v1",
-            "source_pts_origin_ms": 0.0,
-            "canonical_origin_ms": window["start_ms"],
-            "mapping_method": "run_owned_exact_canonical_clip",
-            "timebase_version": window["timebase_version"],
-        },
-    )
+    visual = _telemetry_evidence(tmp_path, analysis_ref, window)
     generic_artifact = {
         "schema_version": "analysis_evidence_artifact.v1",
         "analysis_ref": analysis_ref,
@@ -409,17 +288,13 @@ def test_worker_commits_validated_visual_signals_into_local_evidence(
     )
     assert committed["signal_bundles"] == [visual["signal_bundle"]]
     assert committed["event_bundles"] == [visual["event_bundle"]]
+    assert committed["sample_sets"] == visual["sample_sets"]
     assert "local_samples" not in committed
 
 
 def test_worker_downgrades_visual_summary_when_visual_artifact_commit_fails(
     monkeypatch, tmp_path,
 ):
-    from kovaak_tracker.visual_signals import (
-        build_visual_quality_profile_v2,
-        preprocess_visual_signals_v1,
-    )
-
     monkeypatch.setattr(config, "DATA_ROOT", tmp_path / "data")
     analysis_ref = "analysis:80"
     window = {
@@ -433,87 +308,7 @@ def test_worker_downgrades_visual_summary_when_visual_artifact_commit_fails(
         "end_source": "fixture",
         "warnings": [],
     }
-    selector = {
-        "schema_version": "visual_runtime_selector.v1",
-        "scenario_hash": "fixture-hash",
-        "resolution": [1920, 1080],
-        "canonical_video_mapping_version": "visual_video_time_mapping.v1",
-        "fov": 103.0,
-    }
-    profile = build_visual_quality_profile_v2(
-        producer_id="fixture_detector",
-        producer_version="fixture_detector.v1",
-        annotation_set_ref="annotation-set:fixture.v1",
-        annotation_protocol_version="visual_annotation_protocol.v1",
-        coordinate_space="capture_pixels",
-        calibration_context={
-            "detector_config_ref": "detector-config:fixture.v1",
-            "hud_mask_version": None,
-            "annotated_map_or_background_labels": ["fixture"],
-            "annotated_target_appearance_labels": ["sphere"],
-        },
-        validated_selectors=[selector],
-        required_selector_keys_by_metric_family={
-            "tracking": [
-                "scenario_hash", "resolution", "canonical_video_mapping_version",
-            ],
-        },
-        required_quality_fields_by_metric_family={
-            "tracking": [
-                "center_error_median_px", "center_error_p95_px",
-                "radius_or_hitbox_error_px", "false_positive_rate",
-                "identity_switch_rate", "occlusion_reentry_accuracy",
-                "minimum_coverage",
-            ],
-        },
-        compatibility_predicate_version="visual_runtime_compatibility.v2",
-        acceptance_thresholds={
-            "center_error_median_px": 2.0,
-            "center_error_p95_px": 4.0,
-            "radius_or_hitbox_error_px": 2.0,
-            "false_positive_rate": 0.05,
-            "identity_switch_rate": 0.01,
-            "occlusion_reentry_accuracy": 0.95,
-            "minimum_coverage": 0.9,
-        },
-        validation_results={
-            "center_error_median_px": 1.0,
-            "center_error_p95_px": 2.0,
-            "radius_or_hitbox_error_px": 1.0,
-            "false_positive_rate": 0.0,
-            "identity_switch_rate": 0.0,
-            "occlusion_reentry_accuracy": 1.0,
-            "minimum_coverage": 1.0,
-        },
-        validated_metric_families=["tracking"],
-        status="accepted",
-        limitations=[],
-    )
-    visual = preprocess_visual_signals_v1(
-        analysis_ref=analysis_ref,
-        canonical_time_window=window,
-        frame_observations=[{
-            "source_pts_ms": 0,
-            "crosshair": {"x": 100.0, "y": 100.0},
-            "targets": [{
-                "detector_ref": "target-1",
-                "x": 110.0,
-                "y": 100.0,
-                "visible_radius": 12.0,
-                "confidence": 1.0,
-            }],
-            "scene": "gameplay",
-        }],
-        visual_quality_profile=profile,
-        visual_runtime_selector=selector,
-        video_time_mapping={
-            "schema_version": "visual_video_time_mapping.v1",
-            "source_pts_origin_ms": 0.0,
-            "canonical_origin_ms": window["start_ms"],
-            "mapping_method": "run_owned_exact_canonical_clip",
-            "timebase_version": window["timebase_version"],
-        },
-    )
+    visual = _telemetry_evidence(tmp_path, analysis_ref, window)
     generic_artifact = {
         "schema_version": "analysis_evidence_artifact.v1",
         "analysis_ref": analysis_ref,
@@ -992,29 +787,6 @@ async def test_process_one_happy_path_writes_analysis_result_v2(tmp_path: Path):
     assert result["completed_at"].endswith("Z")
 
 
-def test_video_fallback_explicit_manual_override_wins_over_legacy_flat_values():
-    stats = MagicMock(cm_per_360=None, fov=None)
-    with patch(
-        "kovaak_tracker.pan_tracker.analyze_flicking_fair_summary",
-        return_value=({}, {}),
-    ) as analyze:
-        _summary, extras = worker.run_analysis(
-            "video.mp4",
-            "stats.csv",
-            cm_per_360=30.0,
-            fov=90.0,
-            stats=stats,
-            manual_override={"cm_per_360": 40.0, "fov": 100.0},
-        )
-
-    assert analyze.call_args.kwargs["cm_per_360"] == 40.0
-    assert analyze.call_args.kwargs["fov"] == 100.0
-    assert extras["calibration"] == {
-        "cm_per_360": {"value": 40.0, "source": "manual_override"},
-        "fov": {"value": 100.0, "source": "manual_override"},
-    }
-
-
 @pytest.mark.asyncio
 async def test_process_one_without_selected_provider_keeps_v2_narration_null(tmp_path: Path):
     sid = await _retired_video_fallback_session(
@@ -1050,7 +822,7 @@ async def test_process_one_normalizes_non_finite_values_before_persisting():
         "created_at": "2026-07-13 12:00:00",
     }
 
-    result, _calls, _native_mock, _cv_mock = await _capture_mode_result(
+    result, _calls, _native_mock, _spawn_mock = await _capture_mode_result(
         job, native_result=native_result,
     )
 
@@ -1061,19 +833,17 @@ async def test_process_one_normalizes_non_finite_values_before_persisting():
 
 
 @pytest.mark.asyncio
-async def test_process_one_analysis_failure_marks_failed():
-    """分析崩(目标检测失败等)→ job failed,记录 error。"""
-    sid = await queue.enqueue("u1", "/tmp/v.mp4", "/tmp/s.csv")
-    with patch("webapp.backend.worker.run_analysis",
-               side_effect=RuntimeError("CSRT 丢失目标")), \
-         patch("webapp.backend.worker._delete_video_safely"):
+async def test_process_one_analysis_failure_marks_failed(tmp_path):
+    sid = await _retired_video_fallback_session(tmp_path, user_id="u1", source_key="failed")
+    with patch("webapp.backend.worker._build_outcome_only_result_v2", side_effect=RuntimeError("private cause")) as analyze:
         handled = await worker.process_one()
+    analyze.assert_called_once()
 
     assert handled is True
     s = await queue.get_session(sid)
     assert s["status"] == "failed"
     assert s["error"]["code"] == "analysis_failed"
-    assert "CSRT" not in s["error"]["message"]
+    assert "private cause" not in s["error"]["message"]
 
 
 @pytest.mark.asyncio
@@ -1170,8 +940,6 @@ async def test_run_based_video_fallback_writes_v2_without_raw_provenance(
     assert stored["result"]["input_mode"] == "video_fallback"
     assert stored["result"]["deterministic"]["support_status"] == "outcome_only"
     assert stored["result"]["deterministic"]["limitations"] == ["video_cv_retired"]
-    # 快照源以 outcome_source 身份如实列出（不声称 raw 运动学被消费）；
-    # mp4 是未参与分析的视觉源。
     evidence_sources = stored["result"]["evidence"]["sources"]
     assert evidence_sources["mp4"]["role"] == "visual_source_not_analyzed"
     assert stored["result"]["deterministic"]["metrics"] == {}
@@ -1195,40 +963,6 @@ async def test_process_one_never_loads_narration_backend(tmp_path: Path):
     s = await queue.get_session(sid)
     assert s["status"] == "done"
     assert "narration" not in s["result"]
-
-
-def test_build_timeline_combines_peaks_correctives_kills():
-    """flick peak / corrective / kill 都进 timeline,按 frame 升序。"""
-    extras = {
-        "fps": 60,
-        "duration_frames": 1000,
-        "flicks": [
-            {"start_frame": 10, "peak_frame": 15, "end_frame": 25,
-             "peak_speed_px": 800.0, "duration_s": 0.25},
-            {"start_frame": 60, "peak_frame": 65, "end_frame": 75,
-             "peak_speed_px": 700.0, "duration_s": 0.25},
-        ],
-        "corrective_frames": [70],
-        "kill_frames": [20, 80],
-    }
-    events = worker._build_timeline(extras)
-    types_by_frame = {e["frame"]: e["type"] for e in events}
-    assert types_by_frame[15] == "peak"
-    assert types_by_frame[65] == "peak"
-    assert types_by_frame[70] == "corrective"
-    assert types_by_frame[20] == "kill"
-    assert types_by_frame[80] == "kill"
-    frames = [e["frame"] for e in events]
-    assert frames == sorted(frames)
-    assert events[0]["time_s"] == round(15 / 60, 3)
-
-
-def test_build_timeline_handles_empty_and_garbage():
-    """extras 空 / 非 dict → 返回 [];fps 缺失走默认 60。"""
-    assert worker._build_timeline({}) == []
-    assert worker._build_timeline(None) == []
-    events = worker._build_timeline({"flicks": [{"peak_frame": 60}]})
-    assert events == [{"frame": 60, "time_s": 1.0, "type": "peak", "label": "速度峰值"}]
 
 
 @pytest.mark.asyncio
@@ -1259,7 +993,6 @@ async def test_process_one_heartbeats_during_analysis(tmp_path: Path):
     real_set_task_phase = queue.set_task_phase
 
     async def slow_phase(session_id, phase, **kwargs):
-        # Yield long enough between phase writes for heartbeat loop ticks.
         await asyncio.sleep(0.15)
         return await real_set_task_phase(session_id, phase, **kwargs)
 
@@ -1282,14 +1015,13 @@ async def test_process_one_heartbeats_during_analysis(tmp_path: Path):
 
 @pytest.mark.asyncio
 async def test_process_one_failure_keeps_input_files(tmp_path: Path):
-    video = tmp_path / "v.mp4"
-    csv = tmp_path / "s.csv"
-    video.write_bytes(b"video")
+    sid = await _retired_video_fallback_session(tmp_path, user_id="u1", source_key="retain")
+    video = tmp_path / "retain-video.mp4"
+    csv = tmp_path / "retain-stats.csv"
     csv.write_text("csv")
-    sid = await queue.enqueue("u1", str(video), str(csv))
-    with patch("webapp.backend.worker.run_analysis",
-               side_effect=RuntimeError("boom")):
+    with patch("webapp.backend.worker._build_outcome_only_result_v2", side_effect=RuntimeError("boom")) as analyze:
         await worker.process_one()
+    analyze.assert_called_once()
     assert video.is_file()
     assert csv.is_file()
     s = await queue.get_session(sid)
@@ -1730,7 +1462,7 @@ def test_dynamic_evidence_merge_failure_downgrades_public_result(
              return_value=base_artifact,
          ), \
          patch(
-             "kovaak_tracker.visual_signals.extend_analysis_evidence_with_visual_signals_v1",
+             "kovaak_tracker.visual_signal_contract.extend_analysis_evidence_with_visual_signals_v1",
              return_value=base_artifact,
          ), \
          patch(
@@ -1810,7 +1542,7 @@ def test_tracking_evidence_merge_failure_downgrades_public_result(
              return_value=base_artifact,
          ), \
          patch(
-             "kovaak_tracker.visual_signals.extend_analysis_evidence_with_visual_signals_v1",
+             "kovaak_tracker.visual_signal_contract.extend_analysis_evidence_with_visual_signals_v1",
              return_value=base_artifact,
          ), \
          patch(
@@ -1891,7 +1623,7 @@ def test_switching_evidence_merge_failure_downgrades_public_result(
              return_value=base_artifact,
          ), \
          patch(
-             "kovaak_tracker.visual_signals.extend_analysis_evidence_with_visual_signals_v1",
+             "kovaak_tracker.visual_signal_contract.extend_analysis_evidence_with_visual_signals_v1",
              return_value=base_artifact,
          ), \
          patch(
@@ -2189,8 +1921,6 @@ async def _capture_mode_result(
     *,
     native_result: dict,
     parsed_stats=None,
-    cv_result=None,
-    cv_error=None,
 ):
     completed: list[dict] = []
     calls: list[str] = []
@@ -2205,42 +1935,22 @@ async def _capture_mode_result(
             return native_result, parsed_stats
         return native_result
 
-    def cv(*_args, **_kwargs):
-        calls.append("cv")
-        if cv_error is not None:
-            raise cv_error
-        return cv_result
-
-    async def isolated_cv(*_args, **_kwargs):
-        if cv_error is not None:
-            raise cv_error
-        if cv_result is not None:
-            return cv_result
-        from kovaak_tracker.visual_signals import VisualPreprocessingUnavailable
-
-        raise VisualPreprocessingUnavailable("visual_quality_profile_unavailable")
-
     with patch("webapp.backend.queue.recover_stale_jobs", new=AsyncMock()), \
          patch("webapp.backend.queue.claim_next", new=AsyncMock(return_value=job)), \
          patch("webapp.backend.queue.heartbeat", new=AsyncMock(return_value=True)), \
          patch("webapp.backend.queue.mark_done", new=AsyncMock(side_effect=mark_done)), \
          patch("webapp.backend.worker.run_native_analysis", side_effect=native) as native_mock, \
-         patch(
-             "webapp.backend.worker.run_visual_preprocessing_isolated",
-             new=AsyncMock(side_effect=isolated_cv),
-         ), \
-         patch("webapp.backend.worker.run_analysis", side_effect=cv) as cv_mock:
+         patch("asyncio.create_subprocess_exec") as spawn_mock:
         assert await worker.process_one() is True
 
     assert len(completed) == 1
-    return completed[0], calls, native_mock, cv_mock
+    return completed[0], calls, native_mock, spawn_mock
 
 
 async def _capture_mode_failure(
     job: dict,
     *,
     native_result: dict,
-    cv_side_effect=None,
 ):
     failed: list[dict] = []
 
@@ -2260,23 +1970,23 @@ async def _capture_mode_failure(
          patch("webapp.backend.queue.mark_done", new=mark_done), \
          patch("webapp.backend.queue.mark_failed", new=AsyncMock(side_effect=mark_failed)), \
          patch("webapp.backend.worker.run_native_analysis", side_effect=native) as native_mock, \
-         patch("webapp.backend.worker.run_analysis", side_effect=cv_side_effect) as cv_mock:
+         patch("asyncio.create_subprocess_exec") as spawn_mock:
         assert await worker.process_one() is True
 
     assert len(failed) == 1
     mark_done.assert_not_awaited()
-    return failed[0], native_mock, cv_mock
+    return failed[0], native_mock, spawn_mock
 
 
 @pytest.mark.asyncio
 async def test_process_one_input_native_uses_snapshot_sources_without_cv_or_private_paths():
     snapshot = _native_snapshot()
+    video = queue.session_dir(101) / "video.mp4"
+    video.parent.mkdir(parents=True)
+    video.write_bytes(b"frozen replay")
     snapshot["sources"]["video"] = {
-        "basename": "ignored.mp4",
-        "fingerprint": {"sha256": "ignored", "size": 1, "mtime_ns": 1},
+        **_video_source(video),
         "path": "/db-private/source/ignored.mp4",
-        "availability": "available",
-        "format_version": "mp4",
     }
     job = {
         "id": 101,
@@ -2284,7 +1994,7 @@ async def test_process_one_input_native_uses_snapshot_sources_without_cv_or_priv
         "input_mode": "input_native",
         "kovaak_run_id": 42,
         "input_snapshot": snapshot,
-        "video_path": "/managed/session/ignored.mp4",
+        "video_path": str(video),
         "csv_path": "",
         "cm_per_360": 30.0,
         "fov": 90.0,
@@ -2292,7 +2002,7 @@ async def test_process_one_input_native_uses_snapshot_sources_without_cv_or_priv
     }
 
     native_result = _native_adapter_result()
-    result, calls, native_mock, cv_mock = await _capture_mode_result(
+    result, calls, native_mock, spawn_mock = await _capture_mode_result(
         job,
         native_result=native_result,
     )
@@ -2305,7 +2015,7 @@ async def test_process_one_input_native_uses_snapshot_sources_without_cv_or_priv
         profile_default=None,
         manual_override=None,
     )
-    cv_mock.assert_not_called()
+    spawn_mock.assert_not_called()
     assert result["schema_version"] == "analysis_result.v2"
     assert result["analysis_version"] == "native_flicking.v1"
     assert result["owner_id"] == "u1"
@@ -2320,8 +2030,6 @@ async def test_process_one_input_native_uses_snapshot_sources_without_cv_or_priv
     assert result["evidence"]["sources"]["raw_input"]["parser_or_format_version"] == 1
     assert result["evidence"]["sources"]["stats"]["parser_or_format_version"] == "kovaak_stats.v1"
     assert result["evidence"]["sources"]["performance"]["parser_or_format_version"] == "kovaak_performance.v1"
-    # 回放与档位解耦：有冻结视频别名时挂回放级 mp4 证据，但视频不参与任何
-    # 运动学计算（CV 未调用），也不作为分析输入披露。
     assert result["evidence"]["sources"]["mp4"]["role"] == "visual_replay_only"
     assert result["evidence"]["sources"]["mp4"]["artifact_ref"] == "analysis:101:video"
     assert result["evidence"]["sources"]["mp4"]["availability"] == "available"
@@ -2382,8 +2090,6 @@ async def test_process_one_input_native_uses_snapshot_sources_without_cv_or_priv
     assert set(entries["analysis:101"]["derived_from"]) == {
         "run:42:stats", "run:42:performance", "run:42:trace", "analysis:101:video",
     }
-    # 回放视频进 manifest，ownership=analysis（本分析冻结的别名），
-    # 但不进 derived_from 之外的任何分析输入语义。
     assert entries["analysis:101:video"]["kind"] == "mp4"
     assert entries["analysis:101:video"]["source"] == "mp4"
     assert entries["analysis:101:video"]["ownership"] == "analysis"
@@ -2431,14 +2137,11 @@ def test_outcome_only_input_native_attaches_replay_evidence():
     assert entries["analysis:205:video"]["kind"] == "mp4"
     assert entries["analysis:205:video"]["ownership"] == "analysis"
     assert entries["analysis:205:video"]["availability"] == "available"
-    # 视频不作为分析输入披露。
     assert "video" not in result["input_snapshot"]["sources"]
 
 
 @pytest.mark.asyncio
 async def test_process_one_input_native_keeps_unavailable_video_reason():
-    # 录制管线故障（如 video_coverage_gap）的视频证据桩必须保留到公开快照，
-    # disclosure/Coach 才能区分“没有录制”与“录制失败”，而不是静默降级。
     snapshot = _native_snapshot()
     snapshot["sources"]["video"] = {
         "artifact_ref": "run:42:video",
@@ -2459,13 +2162,13 @@ async def test_process_one_input_native_keeps_unavailable_video_reason():
         "created_at": "2026-07-13 12:00:00",
     }
 
-    result, calls, _native_mock, cv_mock = await _capture_mode_result(
+    result, calls, _native_mock, spawn_mock = await _capture_mode_result(
         job,
         native_result=_native_adapter_result(),
     )
 
     assert calls == ["native"]
-    cv_mock.assert_not_called()
+    spawn_mock.assert_not_called()
     video = result["input_snapshot"]["sources"]["video"]
     assert video["availability"] == "unavailable"
     assert video["reason"] == "video_coverage_gap"
@@ -2489,13 +2192,13 @@ async def test_process_one_v2_native_projects_frozen_window_into_result():
         "created_at": "2026-07-13 12:00:00",
     }
 
-    result, calls, _native_mock, cv_mock = await _capture_mode_result(
+    result, calls, _native_mock, spawn_mock = await _capture_mode_result(
         job,
         native_result=_native_v2_adapter_result(),
     )
 
     assert calls == ["native"]
-    cv_mock.assert_not_called()
+    spawn_mock.assert_not_called()
     assert result["input_snapshot"]["canonical_time_window"] == (
         snapshot["canonical_time_window"]
     )
@@ -2542,14 +2245,14 @@ async def test_process_one_non_active_scenario_is_outcome_only_without_family_an
         "webapp.backend.worker._parse_frozen_stats_for_visual",
         return_value=parsed_stats,
     ) as parse_stats:
-        result, calls, native_mock, cv_mock = await _capture_mode_result(
+        result, calls, native_mock, spawn_mock = await _capture_mode_result(
             job,
             native_result=_native_v2_adapter_result(),
         )
 
     assert calls == []
     native_mock.assert_not_called()
-    cv_mock.assert_not_called()
+    spawn_mock.assert_not_called()
     assert result["analysis_version"] == "scenario_outcome_only.v1"
     assert result["deterministic"] == {
         "support_status": "outcome_only",
@@ -2597,7 +2300,6 @@ async def test_outcome_only_legacy_flat_calibration_is_frozen_into_result_and_te
         kovaak_run_id=run["id"],
         input_snapshot=snapshot,
     )
-    # Simulate a pre-calibration-request job that only has legacy flat columns.
     session = file_store.read_json(f"sessions/{sid}.json")
     assert isinstance(session, dict)
     session["calibration_request"] = None
@@ -2623,54 +2325,36 @@ async def test_outcome_only_legacy_flat_calibration_is_frozen_into_result_and_te
     assert session["calibration_snapshot"] == expected
 
 
-@pytest.mark.parametrize("mode", ["video", "native"])
-def test_legacy_flat_values_do_not_override_explicit_manual_calibration(mode: str):
+def test_legacy_flat_values_do_not_override_explicit_manual_calibration():
     stats = MagicMock(cm_per_360=None, fov=None)
-    if mode == "video":
-        with patch(
-            "kovaak_tracker.pan_tracker.analyze_flicking_fair_summary",
-            return_value=({}, {}),
-        ) as analyze:
-            _summary, extras = worker.run_analysis(
-                "video.mp4",
-                "stats.csv",
-                cm_per_360=30.0,
-                fov=90.0,
-                stats=stats,
-                manual_override={"cm_per_360": 40.0, "fov": 100.0},
-            )
-        assert (analyze.call_args.kwargs["cm_per_360"], analyze.call_args.kwargs["fov"]) == (
-            40.0, 100.0,
+    with patch(
+        "webapp.backend.worker._read_frozen_source_bytes",
+        return_value=b"fixture",
+    ), patch(
+        "webapp.backend.kovaak_run_store.decode_mouse_snapshot_bytes",
+        return_value=[],
+    ), patch(
+        "kovaak_tracker.csv_parser.parse_stats_bytes",
+        return_value=stats,
+    ), patch(
+        "kovaak_tracker.performance_parser.parse_performance_bytes",
+        return_value=object(),
+    ), patch(
+        "kovaak_tracker.native_flicking_analysis.analyze_native_flicking",
+        return_value={},
+    ) as analyze:
+        result = worker.run_native_analysis(
+            _native_snapshot(),
+            cm_per_360=30.0,
+            fov=90.0,
+            manual_override={"cm_per_360": 40.0, "fov": 100.0},
         )
-    else:
-        with patch(
-            "webapp.backend.worker._read_frozen_source_bytes",
-            return_value=b"fixture",
-        ), patch(
-            "webapp.backend.kovaak_run_store.decode_mouse_snapshot_bytes",
-            return_value=[],
-        ), patch(
-            "kovaak_tracker.csv_parser.parse_stats_bytes",
-            return_value=stats,
-        ), patch(
-            "kovaak_tracker.performance_parser.parse_performance_bytes",
-            return_value=object(),
-        ), patch(
-            "kovaak_tracker.native_flicking_analysis.analyze_native_flicking",
-            return_value={},
-        ) as analyze:
-            result = worker.run_native_analysis(
-                _native_snapshot(),
-                cm_per_360=30.0,
-                fov=90.0,
-                manual_override={"cm_per_360": 40.0, "fov": 100.0},
-            )
-        assert result["calibration"] == {
-            "cm_per_360": {"value": 40.0, "source": "manual_override"},
-            "fov": {"value": 100.0, "source": "manual_override"},
-        }
-        assert analyze.call_args.kwargs["stats"]["cm_per_360"] == 40.0
-        assert analyze.call_args.kwargs["stats"]["fov"] == 100.0
+    assert result["calibration"] == {
+        "cm_per_360": {"value": 40.0, "source": "manual_override"},
+        "fov": {"value": 100.0, "source": "manual_override"},
+    }
+    assert analyze.call_args.kwargs["stats"]["cm_per_360"] == 40.0
+    assert analyze.call_args.kwargs["stats"]["fov"] == 100.0
 
 
 def test_run_native_analysis_stats_only_snapshot_passes_performance_none():
@@ -2748,14 +2432,14 @@ async def test_process_one_active_exact_hash_dispatches_only_frozen_allowed_anal
         "created_at": "2026-07-13 12:00:00",
     }
 
-    result, calls, native_mock, cv_mock = await _capture_mode_result(
+    result, calls, native_mock, spawn_mock = await _capture_mode_result(
         job,
         native_result=_native_v2_adapter_result(),
     )
 
     assert calls == ["native"]
     native_mock.assert_called_once()
-    cv_mock.assert_not_called()
+    spawn_mock.assert_not_called()
     assert result["analysis_version"] == "native_flicking.v1"
 
 
@@ -2795,14 +2479,14 @@ async def test_process_one_local_dynamic_baseline_keeps_native_facts_without_sta
         "created_at": "2026-07-13 12:00:00",
     }
 
-    result, calls, native_mock, cv_mock = await _capture_mode_result(
+    result, calls, native_mock, spawn_mock = await _capture_mode_result(
         job,
         native_result=_native_v2_adapter_result(),
     )
 
     assert calls == ["native"]
     native_mock.assert_called_once()
-    cv_mock.assert_not_called()
+    spawn_mock.assert_not_called()
     assert result["analysis_version"] == "dynamic_clicking.baseline.v1"
     assert result["analysis_type"] == "dynamic_clicking"
     assert result["scenario"]["support_status"] == "partial"
@@ -2832,14 +2516,14 @@ async def test_process_one_exact_tracking_without_video_runs_baseline_kinematics
         "created_at": "2026-07-13 12:00:00",
     }
 
-    result, calls, native_mock, cv_mock = await _capture_mode_result(
+    result, calls, native_mock, spawn_mock = await _capture_mode_result(
         job,
         native_result=_native_v2_adapter_result(),
     )
 
     assert calls == ["native"]
     native_mock.assert_called_once()
-    cv_mock.assert_not_called()
+    spawn_mock.assert_not_called()
     assert result["analysis_version"] == "continuous_tracking.baseline.v1"
     assert result["analysis_type"] == "continuous_tracking"
     assert result["scenario"]["aim_family"] == "continuous_tracking"
@@ -2885,7 +2569,6 @@ def test_clicking_baseline_result_attaches_managed_video_replay_reference():
     )
 
     assert result["analysis_version"] == "continuous_tracking.baseline.v1"
-    # 回放引用沿用 exact 管线的 video 证据投影结构；不做视觉测量。
     mp4 = result["evidence"]["sources"]["mp4"]
     assert mp4["source"] == "mp4"
     assert mp4["availability"] == "available"
@@ -2902,8 +2585,6 @@ def test_clicking_baseline_result_attaches_managed_video_replay_reference():
 def test_exact_packaged_static_v3_snapshot_dispatches_native_flicking():
     snapshot = _native_v2_snapshot()
     snapshot["schema_version"] = "analysis_input_snapshot.v3"
-    # [2026-10-04] reviewed 精选档案层退役：registry hash 不再有专属快速
-    # 通道，普通 name 层 static_clicking 同样分发 native 分析。
     snapshot["scenario_resolution"] = scenario_profiles.resolve_scenario_profile(
         "7378a811f430b6072d052a75896afb98",
         display_name="1wall 6targets small",
@@ -2914,9 +2595,6 @@ def test_exact_packaged_static_v3_snapshot_dispatches_native_flicking():
         "input_native",
     ) == "native_flicking.v1"
 
-    # 门禁删除后不再存在「metric 受限但合法」的 static native 形状：
-    # 刻意削掉 outcome 的不一致快照被 frozen contract 拒绝（fail fast），
-    # 不再静默降级 outcome_only。
     metric_restricted = {
         **snapshot,
         "scenario_resolution": {
@@ -3008,9 +2686,6 @@ Category=SemiAuto
         behavior_descriptor=descriptor,
     )
 
-    # [2026-10-04] reviewed 精选档案层退役：native static 分析对全部
-    # static_clicking 场景开放——本地 .sce 结构识别的陌生静态场景直接进
-    # native（与精选场景同权），不再落 baseline。
     assert worker._scenario_dispatch(
         {"analysis_type": "flicking", "input_snapshot": snapshot},
         "input_native",
@@ -3047,7 +2722,6 @@ def test_name_heuristic_switching_without_video_dispatches_baseline_kinematics()
         {"analysis_type": "target_switching", "input_snapshot": snapshot},
         "input_native",
     ) == "target_switching.baseline.v1"
-    # Name candidates never enter the calibrated visual pipeline.
     assert worker._scenario_dispatch(
         {"analysis_type": "target_switching", "input_snapshot": snapshot},
         "multimodal",
@@ -3074,7 +2748,6 @@ def test_telemetry_switching_dispatches_full_analyzer_only_with_telemetry_source
         snapshot["scenario_resolution"]["allowed_analyzers"][-1]
         == "target_switching.v1"
     )
-    # 无遥测源：multimodal 也落 baseline。
     assert worker._scenario_dispatch(job, "multimodal") == "target_switching.baseline.v1"
 
     snapshot["sources"] = {
@@ -3085,7 +2758,6 @@ def test_telemetry_switching_dispatches_full_analyzer_only_with_telemetry_source
             "frames_path": "E:/ACData/external/ext-fixture/round.jsonl",
         },
     }
-    # 有遥测源：multimodal 放开完整分析器；低档位仍走 baseline/outcome_only。
     assert worker._scenario_dispatch(job, "multimodal") == "target_switching.v1"
     assert (
         worker._scenario_dispatch(job, "input_native")
@@ -3093,7 +2765,6 @@ def test_telemetry_switching_dispatches_full_analyzer_only_with_telemetry_source
     )
     assert worker._scenario_dispatch(job, "video_fallback") == "outcome_only"
 
-    # 遥测源不可用（availability != available）等同无源。
     unavailable = {
         **snapshot,
         "sources": {
@@ -3125,8 +2796,6 @@ def test_challenge_shape_tracking_dispatches_full_visual_pipeline_with_multimoda
         {"analysis_type": "continuous_tracking", "input_snapshot": snapshot},
         "input_native",
     ) == "continuous_tracking.baseline.v1"
-    # 1002 拍板：支持名单退役——形态候选 multimodal 档也进完整视觉管线，
-    # 遥测真值/CV 质量闸照常 fail-closed。
     assert worker._scenario_dispatch(
         {"analysis_type": "continuous_tracking", "input_snapshot": snapshot},
         "multimodal",
@@ -3492,7 +3161,6 @@ async def test_process_one_dynamic_never_falls_back_to_static_and_gates_visual_q
     ), patch(
         "webapp.backend.worker._parse_frozen_stats_for_visual", return_value=object(),
     ), patch(
-        # CV 退役（2026-10-24）：visual_result 只来自遥测 producer。
         "webapp.backend.worker._external_telemetry_visual_or_none",
         new=AsyncMock(return_value=(visual_result, None)),
     ), patch(
@@ -3598,8 +3266,6 @@ async def test_process_one_tracking_uses_only_tracking_analyzer_after_quality_ga
         return True
 
     visual_result = _tracking_visual_summary(enabled=quality_enabled)
-    tracking_result = _tracking_analysis_summary() if quality_enabled else None
-    evidence_mock = AsyncMock(side_effect=lambda _job, result, *_args: result)
     native_mock = MagicMock()
     with patch("webapp.backend.queue.recover_stale_jobs", new=AsyncMock()), patch(
         "webapp.backend.queue.claim_next", new=AsyncMock(return_value=job),
@@ -3610,7 +3276,6 @@ async def test_process_one_tracking_uses_only_tracking_analyzer_after_quality_ga
     ), patch(
         "webapp.backend.worker._parse_frozen_stats_for_visual", return_value=object(),
     ), patch(
-        # CV 退役（2026-10-24）：tracking 只走遥测 producer + 本进程 adapter。
         "webapp.backend.worker._external_telemetry_visual_or_none",
         new=AsyncMock(return_value=(visual_result, None)),
     ), patch(
@@ -3622,29 +3287,24 @@ async def test_process_one_tracking_uses_only_tracking_analyzer_after_quality_ga
         "webapp.backend.history_trends.matched_tracking_baseline_for_user",
         new=AsyncMock(return_value={"comparable": False, "reason": "no_comparable_baseline"}),
     ), patch(
-        "webapp.backend.worker.commit_continuous_tracking_evidence_isolated",
-        new=evidence_mock,
-    ), patch(
         "webapp.backend.worker._maybe_commit_analysis_evidence",
         side_effect=lambda _job, result, **_kwargs: result,
-    ):
+    ) as commit_evidence:
         assert await worker.process_one() is True
 
     result = completed[0]
     assert result["analysis_version"] == expected_version
     assert result["analysis_type"] == "continuous_tracking"
     native_mock.assert_not_called()
+    commit_evidence.assert_called_once()
+    assert commit_evidence.call_args.kwargs["visual_result"] is visual_result
     if quality_enabled:
-        # 遥测路径 telemetry_visual_used=True：证据提交走通用 evidence 提交，
-        # 不再走 CV 子进程 evidence commit。
-        evidence_mock.assert_not_awaited()
         assert result["deterministic"]["metrics"][
             "continuous_tracking.target_relative_error_px"
         ]["value"] == 8.0
         assert result["scenario"]["analyzer_refs"] == ["continuous_tracking.v1"]
         assert "processed_rows" not in json.dumps(result)
     else:
-        evidence_mock.assert_not_awaited()
         assert result["deterministic"]["metrics"] == {}
         assert result["deterministic"]["limitations"] == [
             "continuous_tracking_visual_quality_unavailable"
@@ -3671,8 +3331,6 @@ def test_switching_reviewed_dispatch_path_is_retired():
     })
     snapshot["scenario_resolution"] = reviewed_shape
 
-    # 旧 reviewed 形状快照（升级前冻结）重析时不再触发视觉管线：分发层
-    # 的 gate 路径已随精选档案层删除。
     assert worker._scenario_dispatch(
         {"analysis_type": "target_switching", "input_snapshot": snapshot},
         "multimodal",
@@ -3705,13 +3363,13 @@ async def test_process_one_rejects_forged_active_resolution_before_family_analyz
         "created_at": "2026-07-13 12:00:00",
     }
 
-    _error, native_mock, cv_mock = await _capture_mode_failure(
+    _error, native_mock, spawn_mock = await _capture_mode_failure(
         job,
         native_result=_native_v2_adapter_result(),
     )
 
     native_mock.assert_not_called()
-    cv_mock.assert_not_called()
+    spawn_mock.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -3738,13 +3396,13 @@ async def test_process_one_unknown_snapshot_version_cannot_enter_legacy_flicking
         "created_at": "2026-07-13 12:00:00",
     }
 
-    _error, native_mock, cv_mock = await _capture_mode_failure(
+    _error, native_mock, spawn_mock = await _capture_mode_failure(
         job,
         native_result=_native_v2_adapter_result(),
     )
 
     native_mock.assert_not_called()
-    cv_mock.assert_not_called()
+    spawn_mock.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -3772,7 +3430,7 @@ async def test_native_retry_reuses_the_same_frozen_canonical_window():
 
 
 @pytest.mark.asyncio
-async def test_process_one_multimodal_keeps_native_result_when_video_cv_fails(tmp_path: Path):
+async def test_process_one_legacy_multimodal_keeps_native_result_when_video_cv_retired(tmp_path: Path):
     source_video = tmp_path / "source.mp4"
     managed_video = tmp_path / "managed.mp4"
     source_video.write_bytes(b"stable-video")
@@ -3794,17 +3452,14 @@ async def test_process_one_multimodal_keeps_native_result_when_video_cv_fails(tm
 
     native_result = _native_adapter_result()
     parsed_stats = object()
-    result, calls, _native_mock, cv_mock = await _capture_mode_result(
+    result, calls, _native_mock, spawn_mock = await _capture_mode_result(
         job,
         native_result=native_result,
         parsed_stats=parsed_stats,
-        cv_error=RuntimeError("video decoder unavailable"),
     )
 
-    # CV 退役（2026-10-24）：遗留 v1 快照不再拉起 CV（cv_error 不会被触发），
-    # 视频验证直接降级，native 结果照常产出。
     assert calls == ["native"]
-    cv_mock.assert_not_called()
+    spawn_mock.assert_not_called()
     assert result["schema_version"] == "analysis_result.v2"
     assert result["analysis_version"] == "native_flicking.v1"
     assert result["owner_id"] == "u1"
@@ -3846,17 +3501,15 @@ async def test_v2_multimodal_does_not_run_visual_analyzer_without_reviewed_profi
         "created_at": "2026-07-13 12:00:00",
     }
 
-    result, calls, _native_mock, cv_mock = await _capture_mode_result(
+    result, calls, _native_mock, spawn_mock = await _capture_mode_result(
         job,
         native_result=_native_v2_adapter_result(),
         parsed_stats=object(),
     )
 
     assert calls == ["native"]
-    cv_mock.assert_not_called()
+    spawn_mock.assert_not_called()
     assert result["evidence"]["availability"]["mp4"] == "available"
-    # CV 退役（2026-10-24）：无遥测源时不再空转 CV，visual validation 以
-    # 稳定 telemetry code 诚实降级。
     assert result["deterministic"]["visual_validation"] == {
         "schema_version": "visual_signal_summary.v1",
         "status": "unavailable",
@@ -3876,306 +3529,6 @@ async def test_v2_multimodal_does_not_run_visual_analyzer_without_reviewed_profi
         "external_telemetry_unavailable:telemetry_source_unavailable",
         "legacy_static_compatibility",
     }
-
-
-def test_visual_preprocessing_uses_only_registered_run_owned_video(
-    tmp_path: Path,
-):
-    from kovaak_tracker.visual_signals import (
-        VISUAL_PRODUCER_ID,
-        VISUAL_PRODUCER_VERSION,
-        VisualPreprocessingUnavailable,
-        visual_detector_config_ref_v1,
-    )
-
-    source_video = tmp_path / "source.mp4"
-    managed_video = tmp_path / "managed.mp4"
-    source_video.write_bytes(b"stable-video")
-    managed_video.write_bytes(source_video.read_bytes())
-    snapshot = _native_v2_snapshot()
-    snapshot["schema_version"] = "analysis_input_snapshot.v3"
-    snapshot["scenario_resolution"] = _scenario_resolution(
-        manifest_status="active",
-        dispatch="allowed",
-    )
-    video = _video_source(source_video)
-    video.update({
-        "ownership": "run",
-        "artifact_ref": "run:42:video:fixturedigest",
-    })
-    snapshot["sources"]["video"] = video
-    job = {
-        "id": 113,
-        "user_id": "u1",
-        "input_mode": "multimodal",
-        "kovaak_run_id": 42,
-        "input_snapshot": snapshot,
-        "video_path": str(managed_video),
-        "fov": 55.0,
-    }
-    detector_config = {
-        "schema_version": "visual_target_detector.v2",
-        "aim_point_mode": "fixed_viewport_center",
-        "excluded_regions": [],
-        "target": {
-            "hsv_lower": [170, 180, 180],
-            "hsv_upper": [10, 255, 255],
-            "min_area": 50,
-            "max_area_ratio": 0.05,
-            "shape": "round",
-        },
-    }
-    detector_config_ref = visual_detector_config_ref_v1(detector_config)
-    producer = {
-        "detector_config_ref": detector_config_ref,
-        "visual_quality_profile": {
-            "status": "accepted",
-            "producer_id": VISUAL_PRODUCER_ID,
-            "producer_version": VISUAL_PRODUCER_VERSION,
-            "calibration_context": {
-                "detector_config_ref": detector_config_ref,
-            },
-        },
-        "detector_config": detector_config,
-    }
-    expected = {"safe_summary": {"status": "available"}}
-    parsed_stats = MagicMock()
-    parsed_stats.resolution = "1920x1080"
-    parsed_stats.fov = 103.0
-
-    with patch.dict(
-        worker._REVIEWED_VISUAL_PRODUCERS,
-        {"scenario:static.fixture@1": producer},
-        clear=True,
-    ), patch(
-        "kovaak_tracker.visual_signals.preprocess_visual_video_v1",
-        return_value=expected,
-    ) as preprocess:
-        assert worker.run_visual_preprocessing(job, parsed_stats=parsed_stats) == expected
-
-    assert preprocess.call_args.kwargs == {
-        "media_path": str(managed_video),
-        "analysis_ref": "analysis:113",
-        "canonical_time_window": snapshot["canonical_time_window"],
-        "visual_quality_profile": producer["visual_quality_profile"],
-        "visual_runtime_selector": {
-            "schema_version": "visual_runtime_selector.v1",
-            "scenario_hash": "fixture-hash",
-            "resolution": [1920, 1080],
-            "canonical_video_mapping_version": "visual_video_time_mapping.v1",
-            "fov": 103.0,
-        },
-        "video_time_mapping": {
-            "schema_version": "visual_video_time_mapping.v1",
-            "source_pts_origin_ms": 0.0,
-            "canonical_origin_ms": snapshot["canonical_time_window"]["start_ms"],
-            "mapping_method": "run_owned_exact_canonical_clip",
-            "timebase_version": "time_alignment.v2",
-        },
-        "detector_config": producer["detector_config"],
-        "source_ref": "run:42:video:fixturedigest",
-    }
-
-    snapshot["sources"]["video"]["ownership"] = "analysis"
-    with patch.dict(
-        worker._REVIEWED_VISUAL_PRODUCERS,
-        {"scenario:static.fixture@1": producer},
-        clear=True,
-    ), pytest.raises(VisualPreprocessingUnavailable) as failure:
-        worker.run_visual_preprocessing(job, parsed_stats=parsed_stats)
-
-    assert failure.value.code == "visual_quality_profile_unavailable"
-
-    snapshot["sources"]["video"]["ownership"] = "run"
-    snapshot["schema_version"] = "analysis_input_snapshot.v2"
-    with patch.dict(
-        worker._REVIEWED_VISUAL_PRODUCERS,
-        {"scenario:static.fixture@1": producer},
-        clear=True,
-    ), pytest.raises(VisualPreprocessingUnavailable):
-        worker.run_visual_preprocessing(job, parsed_stats=parsed_stats)
-    snapshot["schema_version"] = "analysis_input_snapshot.v3"
-    snapshot["scenario_resolution"]["scenario_hash"] = None
-    with patch.dict(
-        worker._REVIEWED_VISUAL_PRODUCERS,
-        {"scenario:static.fixture@1": producer},
-        clear=True,
-    ), pytest.raises(VisualPreprocessingUnavailable):
-        worker.run_visual_preprocessing(job, parsed_stats=parsed_stats)
-
-    snapshot["scenario_resolution"]["scenario_hash"] = "fixture-hash"
-    parsed_stats.resolution = "invalid"
-    with patch.dict(
-        worker._REVIEWED_VISUAL_PRODUCERS,
-        {"scenario:static.fixture@1": producer},
-        clear=True,
-    ), pytest.raises(VisualPreprocessingUnavailable):
-        worker.run_visual_preprocessing(job, parsed_stats=parsed_stats)
-
-    parsed_stats.resolution = "1920x1080"
-    producer["detector_config"]["target"]["hsv_upper"][2] = 254
-    with patch.dict(
-        worker._REVIEWED_VISUAL_PRODUCERS,
-        {"scenario:static.fixture@1": producer},
-        clear=True,
-    ), pytest.raises(VisualPreprocessingUnavailable):
-        worker.run_visual_preprocessing(job, parsed_stats=parsed_stats)
-
-    producer["detector_config"]["target"]["hsv_upper"][2] = 255
-    producer["visual_quality_profile"]["producer_version"] = (
-        "visual_round_detector.circularity_0_60.v2"
-    )
-    with patch.dict(
-        worker._REVIEWED_VISUAL_PRODUCERS,
-        {"scenario:static.fixture@1": producer},
-        clear=True,
-    ), pytest.raises(VisualPreprocessingUnavailable):
-        worker.run_visual_preprocessing(job, parsed_stats=parsed_stats)
-
-    producer["visual_quality_profile"]["producer_version"] = VISUAL_PRODUCER_VERSION
-    producer["detector_config_ref"] = "detector-config:other.v1"
-    with patch.dict(
-        worker._REVIEWED_VISUAL_PRODUCERS,
-        {"scenario:static.fixture@1": producer},
-        clear=True,
-    ), pytest.raises(VisualPreprocessingUnavailable):
-        worker.run_visual_preprocessing(job, parsed_stats=parsed_stats)
-
-
-def test_reviewed_single_target_tracking_profile_uses_reviewed_legacy_csrt_producer(
-    tmp_path: Path,
-):
-    source_video = tmp_path / "source.mp4"
-    managed_video = tmp_path / "managed.mp4"
-    source_video.write_bytes(b"stable-video")
-    managed_video.write_bytes(source_video.read_bytes())
-    snapshot = _native_v2_snapshot()
-    snapshot["schema_version"] = "analysis_input_snapshot.v3"
-    snapshot["scenario_resolution"] = _scenario_resolution(
-        manifest_status="active",
-        dispatch="allowed",
-        aim_family="continuous_tracking",
-        allowed_analyzers=["continuous_tracking.v1"],
-    )
-    snapshot["scenario_resolution"].update({
-        "scenario_hash": "b2ae4a24b710e36afc6e57c61f590ab4",
-        "display_name": "WHJ SmoothStrafeSphere Easy",
-        "scenario_profile_ref": "scenario:tracking.whj_smooth_strafe_sphere_easy@1",
-        "target_motion": {"model": "predictable", "target_count_model": "single"},
-        "allowed_metric_families": ["continuous_tracking"],
-    })
-    video = _video_source(source_video)
-    video.update({
-        "ownership": "run",
-        "artifact_ref": "run:42:video:fixturedigest",
-    })
-    snapshot["sources"]["video"] = video
-    job = {
-        "id": 114,
-        "user_id": "u1",
-        "input_mode": "multimodal",
-        "kovaak_run_id": 42,
-        "input_snapshot": snapshot,
-        "video_path": str(managed_video),
-        "fov": None,
-    }
-    parsed_stats = MagicMock()
-    parsed_stats.resolution = "1920x1080"
-    parsed_stats.fov = None
-    expected = {"safe_summary": {"status": "available"}}
-
-    with patch(
-        "kovaak_tracker.visual_signals.preprocess_visual_video_single_target_csrt_v1",
-        return_value=expected,
-    ) as single_target_csrt, patch(
-        "kovaak_tracker.visual_signals.preprocess_visual_video_temporal_v1",
-    ) as temporal, patch(
-        "kovaak_tracker.visual_signals.preprocess_visual_video_v1",
-    ) as non_temporal:
-        assert worker.run_visual_preprocessing(job, parsed_stats=parsed_stats) == expected
-
-    single_target_csrt.assert_called_once()
-    temporal.assert_not_called()
-    non_temporal.assert_not_called()
-    quality_profile = single_target_csrt.call_args.kwargs["visual_quality_profile"]
-    assert quality_profile["validation_results"] == {
-        "center_error_median_px": 3.28,
-        "center_error_p95_px": 6.03,
-        "false_positive_rate": 0.0,
-        "identity_switch_rate": 0.0,
-        "minimum_coverage": 1.0,
-        "occlusion_reentry_accuracy": None,
-        "radius_or_hitbox_error_px": 1.0,
-    }
-    assert "occlusion_reentry_accuracy" not in quality_profile[
-        "required_quality_fields_by_metric_family"
-    ]["tracking"]
-    assert any(
-        "Occlusion re-entry was not observed" in limitation
-        for limitation in quality_profile["limitations"]
-    )
-    assert single_target_csrt.call_args.kwargs["visual_runtime_selector"] == {
-        "schema_version": "visual_runtime_selector.v1",
-        "scenario_hash": "b2ae4a24b710e36afc6e57c61f590ab4",
-        "resolution": [1920, 1080],
-        "canonical_video_mapping_version": "visual_video_time_mapping.v1",
-        "fov": None,
-    }
-    assert single_target_csrt.call_args.kwargs["detector_config"]["target"] == {
-        "hsv_lower": [0, 0, 0],
-        "hsv_upper": [179, 255, 80],
-        "min_area": 50,
-        "max_area_ratio": 0.05,
-        "shape": "round",
-    }
-
-
-def test_reviewed_dynamic_profile_uses_exact_split_quality_and_hud_mask():
-    producer = worker._REVIEWED_VISUAL_PRODUCERS[
-        "scenario:dynamic.pasu_small_reload@1"
-    ]
-    assert producer["detector_config_ref"] == (
-        "detector-config:sha256:"
-        "4ab84f03e409d95af53c273253ffca6c778bd908e1a33694ec5423be27923876"
-    )
-    assert producer["detector_config"]["excluded_regions"] == [
-        [0.0, 0.0, 0.14, 0.08],
-        [0.44, 0.0, 0.56, 0.12],
-        [0.85, 0.08, 1.0, 0.17],
-        [0.385, 0.765, 0.615, 1.0],
-    ]
-    profile = producer["visual_quality_profile"]
-    assert profile["status"] == "accepted"
-    assert profile["validated_metric_families"] == ["dynamic_clicking"]
-    assert profile["validated_selectors"] == [{
-        "schema_version": "visual_runtime_selector.v1",
-        "scenario_hash": "a37d2ba4f3f33d59ae7018e37445a5e9",
-        "resolution": [1920, 1080],
-        "canonical_video_mapping_version": "visual_video_time_mapping.v1",
-        "fov": 103.0,
-    }]
-    assert profile["validation_results"] == {
-        "center_error_median_px": 1.032295,
-        "center_error_p95_px": 3.519083,
-        "false_positive_rate": 0.0,
-        "identity_switch_rate": None,
-        "minimum_coverage": 0.992,
-        "occlusion_reentry_accuracy": None,
-        "radius_or_hitbox_error_px": 0.749257,
-    }
-    assert profile["required_quality_fields_by_metric_family"] == {
-        "dynamic_clicking": [
-            "center_error_median_px",
-            "center_error_p95_px",
-            "false_positive_rate",
-            "minimum_coverage",
-            "radius_or_hitbox_error_px",
-        ],
-    }
-    assert "identity_continuity_not_observed" in profile["limitations"]
-    assert "holdout_small_target_area_99_below_min_area_100" in profile[
-        "limitations"
-    ]
 
 
 def test_profile_contribution_uses_only_supported_evidence_backed_metrics():
@@ -4254,11 +3607,6 @@ def test_profile_contribution_uses_only_supported_evidence_backed_metrics():
 async def test_v3_multimodal_commits_validated_visual_result_before_terminal_write(
     tmp_path: Path,
 ):
-    from kovaak_tracker.visual_signals import (
-        build_visual_quality_profile_v2,
-        preprocess_visual_signals_v1,
-    )
-
     source_video = tmp_path / "source.mp4"
     managed_video = tmp_path / "managed.mp4"
     source_video.write_bytes(b"stable-video")
@@ -4271,87 +3619,7 @@ async def test_v3_multimodal_commits_validated_visual_result_before_terminal_wri
     )
     snapshot["sources"]["video"] = _video_source(source_video)
     window = snapshot["canonical_time_window"]
-    selector = {
-        "schema_version": "visual_runtime_selector.v1",
-        "scenario_hash": "fixture-hash",
-        "resolution": [1920, 1080],
-        "canonical_video_mapping_version": "visual_video_time_mapping.v1",
-        "fov": 103.0,
-    }
-    profile = build_visual_quality_profile_v2(
-        producer_id="fixture_detector",
-        producer_version="fixture_detector.v1",
-        annotation_set_ref="annotation-set:fixture.v1",
-        annotation_protocol_version="visual_annotation_protocol.v1",
-        coordinate_space="capture_pixels",
-        calibration_context={
-            "detector_config_ref": "detector-config:fixture.v1",
-            "hud_mask_version": None,
-            "annotated_map_or_background_labels": ["fixture"],
-            "annotated_target_appearance_labels": ["sphere"],
-        },
-        validated_selectors=[selector],
-        required_selector_keys_by_metric_family={
-            "tracking": [
-                "scenario_hash", "resolution", "canonical_video_mapping_version",
-            ],
-        },
-        required_quality_fields_by_metric_family={
-            "tracking": [
-                "center_error_median_px", "center_error_p95_px",
-                "radius_or_hitbox_error_px", "false_positive_rate",
-                "identity_switch_rate", "occlusion_reentry_accuracy",
-                "minimum_coverage",
-            ],
-        },
-        compatibility_predicate_version="visual_runtime_compatibility.v2",
-        acceptance_thresholds={
-            "center_error_median_px": 2.0,
-            "center_error_p95_px": 4.0,
-            "radius_or_hitbox_error_px": 2.0,
-            "false_positive_rate": 0.05,
-            "identity_switch_rate": 0.01,
-            "occlusion_reentry_accuracy": 0.95,
-            "minimum_coverage": 0.9,
-        },
-        validation_results={
-            "center_error_median_px": 1.0,
-            "center_error_p95_px": 2.0,
-            "radius_or_hitbox_error_px": 1.0,
-            "false_positive_rate": 0.0,
-            "identity_switch_rate": 0.0,
-            "occlusion_reentry_accuracy": 1.0,
-            "minimum_coverage": 1.0,
-        },
-        validated_metric_families=["tracking"],
-        status="accepted",
-        limitations=[],
-    )
-    visual = preprocess_visual_signals_v1(
-        analysis_ref="analysis:112",
-        canonical_time_window=window,
-        frame_observations=[{
-            "source_pts_ms": 0,
-            "crosshair": {"x": 100.0, "y": 100.0},
-            "targets": [{
-                "detector_ref": "target-1",
-                "x": 110.0,
-                "y": 100.0,
-                "visible_radius": 12.0,
-                "confidence": 1.0,
-            }],
-            "scene": "gameplay",
-        }],
-        visual_quality_profile=profile,
-        visual_runtime_selector=selector,
-        video_time_mapping={
-            "schema_version": "visual_video_time_mapping.v1",
-            "source_pts_origin_ms": 0.0,
-            "canonical_origin_ms": window["start_ms"],
-            "mapping_method": "run_owned_exact_canonical_clip",
-            "timebase_version": window["timebase_version"],
-        },
-    )
+    visual = _telemetry_evidence(tmp_path, "analysis:112", window)
     job = {
         "id": 112,
         "user_id": "u1",
@@ -4385,7 +3653,6 @@ async def test_v3_multimodal_commits_validated_visual_result_before_terminal_wri
              return_value=(_native_v2_adapter_result(), object()),
          ), \
          patch(
-             # CV 退役（2026-10-24）：visual_result 改从遥测 producer 进入。
              "webapp.backend.worker._external_telemetry_visual_or_none",
              new=AsyncMock(return_value=(visual, None)),
          ), \
@@ -4429,7 +3696,7 @@ async def test_process_one_run_based_mode_rejects_invalid_managed_video_before_c
         "created_at": "2026-07-13 12:00:00",
     }
 
-    error, native_mock, cv_mock = await _capture_mode_failure(
+    error, native_mock, spawn_mock = await _capture_mode_failure(
         job,
         native_result=_native_adapter_result(),
     )
@@ -4444,7 +3711,7 @@ async def test_process_one_run_based_mode_rejects_invalid_managed_video_before_c
         "details": None,
     }
     native_mock.assert_not_called()
-    cv_mock.assert_not_called()
+    spawn_mock.assert_not_called()
     assert str(source_video) not in json.dumps(error, ensure_ascii=False)
     assert str(managed_video) not in json.dumps(error, ensure_ascii=False)
     assert str(source_video) not in caplog.text
@@ -4486,13 +3753,13 @@ async def test_process_one_run_based_mode_requires_frozen_video_identity(
         "created_at": "2026-07-13 12:00:00",
     }
 
-    error, native_mock, cv_mock = await _capture_mode_failure(
+    error, native_mock, spawn_mock = await _capture_mode_failure(
         job,
         native_result=_native_adapter_result(),
     )
 
     native_mock.assert_not_called()
-    cv_mock.assert_not_called()
+    spawn_mock.assert_not_called()
     assert error["category"] == "input_validation"
     assert error["code"] == "source_unavailable"
     assert error["retryable"] is False
@@ -4525,13 +3792,13 @@ async def test_video_fallback_retired_writes_outcome_only_without_input_paths(
         "created_at": "2026-07-13 12:00:00",
     }
 
-    result, calls, native_mock, cv_mock = await _capture_mode_result(
+    result, calls, native_mock, spawn_mock = await _capture_mode_result(
         job,
         native_result=_native_adapter_result(),
     )
 
     native_mock.assert_not_called()
-    cv_mock.assert_not_called()
+    spawn_mock.assert_not_called()
     assert calls == []
     assert result["deterministic"]["support_status"] == "outcome_only"
     assert result["deterministic"]["limitations"] == ["video_cv_retired"]
@@ -4570,14 +3837,12 @@ async def test_process_one_accepts_run_owned_video_without_mtime_fingerprint(
         "created_at": "2026-07-13 12:00:00",
     }
 
-    result, calls, _native_mock, _cv_mock = await _capture_mode_result(
+    result, calls, _native_mock, _spawn_mock = await _capture_mode_result(
         job,
         native_result=_native_adapter_result(),
         parsed_stats=object(),
     )
 
-    # CV 退役（2026-10-24）：run-owned 视频身份校验（无 mtime 指纹容差）
-    # 仍在分析前置基线定约时执行；CV 本体不再被拉起。
     assert calls == ["native"]
     assert result["input_mode"] == "multimodal"
     assert result["evidence"]["availability"]["mp4"] == "available"
@@ -4640,8 +3905,6 @@ async def test_managed_video_verification_does_not_block_heartbeat():
         if process_task is not None and not process_task.done():
             await process_task
 
-    # [perf P0-1 2026-10-11] 旧实现定约+收尾各调一次全量校验（=2）；改为
-    # job 起始一次基线定约（=1），后续复核走 stat 基线，不再经过本 seam。
     assert verification_calls == 1
 
 
@@ -4669,17 +3932,15 @@ async def test_process_one_multimodal_v1_degrades_retired_video_keeps_native_met
         "created_at": "2026-07-13 12:00:00",
     }
 
-    result, calls, native_mock, cv_mock = await _capture_mode_result(
+    result, calls, native_mock, spawn_mock = await _capture_mode_result(
         job,
         native_result=_native_adapter_result(),
         parsed_stats=parsed_stats,
     )
 
-    # CV 退役（2026-10-24）：multimodal 仍冻结 parsed stats（native 返回），
-    # 但视频验证直接降级，CV 子进程不再被拉起。
     assert calls == ["native"]
     assert native_mock.call_args.kwargs["return_parsed_stats"] is True
-    cv_mock.assert_not_called()
+    spawn_mock.assert_not_called()
     assert result["input_mode"] == "multimodal"
     assert result["deterministic"]["metrics"] == _native_adapter_result()["deterministic"]["metrics"]
     assert result["deterministic"]["timeline"] == _native_adapter_result()["deterministic"]["timeline"]
@@ -4990,419 +4251,3 @@ def test_raw_click_edge_requires_observed_release_before_press():
         "event_ref": "analysis:1:event:raw-shot:1",
         "time_ms": 1_010,
     }]
-
-
-def _switching_generic_ftrack(index: int, path: list[tuple[int, float, float]]) -> dict:
-    xs = [x for _, x, _ in path]
-    ys = [y for _, _, y in path]
-    return {
-        "track_ref": f"analysis:79:generic-target-track:{index}",
-        "birth_ms": path[0][0],
-        "death_ms": path[-1][0],
-        "shape": "sphere",
-        "x": sorted(xs)[len(xs) // 2],
-        "y": sorted(ys)[len(ys) // 2],
-        "end_x": xs[-1],
-        "end_y": ys[-1],
-        "half_width_px": 20.0,
-        "half_height_px": 15.0,
-        "median_area": 900.0,
-        "sample_count": len(path),
-        "real_sample_count": len(path),
-        "path": [{"t": t, "x": x, "y": y} for t, x, y in path],
-    }
-
-
-def _switching_kill_outcome_record(
-    canonical_time_ms: int, kill_index: int, source_event_index: int,
-) -> dict:
-    return {
-        "canonical_time_ms": canonical_time_ms,
-        "source_time": {
-            "clock_domain": "stats_local_time_of_day",
-            "value": 0.0,
-            "unit": "HH:MM:SS.mmm",
-            "precision": "milliseconds",
-        },
-        "source_priority": 10,
-        "source_event_index": source_event_index,
-        "values": [{
-            "metric_key": "stats.kill.kill_index",
-            "value": kill_index,
-            "value_semantics": "aggregate_within_kill_row",
-            "unit": "count",
-        }],
-        "source_refs": ["run:79:stats"],
-    }
-
-
-def test_generic_visual_switching_runs_with_production_target_switching_family():
-    """Production scenario_resolution says "target_switching", not "switching"."""
-    from types import SimpleNamespace
-
-    from kovaak_tracker.analysis_evidence import (
-        build_analysis_evidence_artifact_v1,
-    )
-
-    window = {
-        "schema_version": "canonical_time_window.v1",
-        "start_ms": 1_000,
-        "end_ms": 2_000,
-        "duration_ms": 1_000,
-        "window_semantics": "half_open",
-        "timebase_version": "test.v1",
-        "start_source": "fixture",
-        "end_source": "fixture",
-        "warnings": [],
-    }
-    artifact = build_analysis_evidence_artifact_v1(
-        analysis_ref="analysis:79",
-        canonical_time_window=window,
-        scenario_profile_ref=None,
-        stats=None,
-        performance=None,
-        stats_source_ref="run:79:stats",
-        performance_source_ref="run:79:performance",
-    )
-    artifact["normalized_outcome_records"] = [
-        _switching_kill_outcome_record(1_090, 1, 0),
-        _switching_kill_outcome_record(1_600, 2, 1),
-    ]
-    job = {
-        "id": 79,
-        "input_snapshot": {
-            "canonical_time_window": window,
-            "scenario_resolution": {"aim_family": "target_switching"},
-            "sources": {
-                "video": {"artifact_ref": "run:79:video:abcdef0123456789"},
-            },
-        },
-    }
-    generic_visual_result = {
-        "tracks": [
-            _switching_generic_ftrack(1, [(1_000, 955.0, 543.0), (1_100, 955.0, 543.0)]),
-            _switching_generic_ftrack(2, [(1_560, 700.0, 540.0), (1_700, 700.0, 540.0)]),
-        ],
-        "frame_coverage": 0.9,
-    }
-    native_result = {
-        "deterministic": {
-            "trajectory": {
-                "points": [
-                    {"timestamp_ms": 1_050, "buttons": 1},
-                    {"timestamp_ms": 1_060, "buttons": 0},
-                    {"timestamp_ms": 1_120, "buttons": 1},
-                    {"timestamp_ms": 1_130, "buttons": 0},
-                    {"timestamp_ms": 1_620, "buttons": 1},
-                ],
-            },
-        },
-    }
-    extended, result = worker._extend_with_generic_visual(
-        artifact,
-        {},
-        generic_visual_result,
-        job=job,
-        parsed_stats=SimpleNamespace(resolution="1920x1080", fov=103.0),
-        native_result=native_result,
-    )
-    assert result["analysis_version"] == "switching.generic_visual.v2"
-    assert result["scenario"]["analyzer_refs"] == ["switching.generic_visual.v2"]
-    assert result["generic_visual_summary"]["gate_passed"] is True
-    keys = {record["metric_key"] for record in extended["metric_records"]}
-    assert "switching.generic.episode_count" in keys
-    assert "switching.generic.transition_time_ms" in keys
-    assert not any(key.startswith("target_switching.generic.") for key in keys)
-    kinds = {
-        event["event_kind"]
-        for bundle in extended["event_bundles"]
-        for event in bundle["events"]
-    }
-    assert "generic_switch_episode" in kinds
-    # 投影到 metrics 面：指标值 + 指向知识条目 metric_refs 的显式桥。
-    metrics = result["deterministic"]["metrics"]
-    assert metrics["switching.generic.transition_time_ms"]["knowledge_refs"] == [
-        "metric:target_switching.transition_time_ms",
-    ]
-    # comparison_only 语义下未命中距离可挂点击误差条目（目标尺寸同条件恒定）。
-    assert metrics["switching.generic.miss_distance_deg"]["knowledge_refs"] == [
-        "metric:normalized_click_error",
-    ]
-
-
-def test_generic_visual_upgrade_projects_tracking_metrics_with_knowledge_refs():
-    association = {
-        "coverage": 1.0,
-        "error_median_deg": 1.23,
-        "error_p90_deg": 2.34,
-        "in_target_ratio": 0.56,
-        "loss_count": 3,
-        "gate": {"passed": True, "frame_coverage": 1.0},
-    }
-    result = worker._upgrade_result_with_generic_visual(
-        {
-            "deterministic": {
-                "metrics": {"path_length": {"value": 1.0, "unit": "raw_counts"}},
-                "limitations": ["target_relative_facts_unavailable"],
-            },
-        },
-        association,
-        version="tracking.generic_visual.v1",
-        aim_family="continuous_tracking",
-        source_ref="run:1:video:abcdef0123456789",
-    )
-    metrics = result["deterministic"]["metrics"]
-    # 原有 native 指标不被覆盖。
-    assert metrics["path_length"]["value"] == 1.0
-    assert metrics["tracking.generic.error_median_deg"]["value"] == 1.23
-    assert metrics["tracking.generic.error_median_deg"]["knowledge_refs"] == [
-        "metric:tracking_error",
-    ]
-    assert metrics["tracking.generic.in_target_ratio"]["knowledge_refs"] == [
-        "metric:time_in_radius",
-    ]
-    assert metrics["tracking.generic.loss_count"]["knowledge_refs"] == [
-        "metric:loss_count",
-    ]
-    # coverage 是质量前置，不配知识桥。
-    assert "knowledge_refs" not in metrics["tracking.generic.coverage"]
-    assert "target_relative_facts_unavailable" not in (
-        result["deterministic"]["limitations"]
-    )
-
-
-def test_generic_visual_metric_entries_dispatch_the_static_builder():
-    """static 家族走 static 版指标 builder，其余键形态与 v2 合同一致。"""
-    association = {
-        "gate": {"passed": True, "frame_coverage": 0.95, "kill_pairing_rate": 1.0},
-        "limitations": ["generic_visual_limited_validation"],
-        "click_count": 8,
-        "hit_count": 6,
-        "miss_count": 1,
-        "no_target_count": 1,
-        "deg_per_px": 0.05,
-        "click_outcomes": [
-            {"outcome": "miss", "miss_vector_deg": {"x": 1.0, "y": 0.6, "distance": 1.2}},
-        ],
-        "kill_pairing_rate": 1.0,
-        "kill_residuals": [
-            {"residual_deg": {"x": 0.3, "y": 0.2, "distance": 0.4}},
-        ],
-    }
-    entries = worker._generic_visual_metric_entries(
-        association, "static_clicking", "run:1:video:abcdef0123456789",
-    )
-    assert "static_clicking.generic.click_count" in entries
-    assert "static_clicking.generic.hit_clicks" in entries
-    click_entry = entries["static_clicking.generic.click_count"]
-    assert click_entry["key"] == "static_clicking.generic.click_count"
-    assert click_entry["classification"] == "deterministic"
-    assert click_entry["provenance"]["sources"] == ["run:1:video:abcdef0123456789"]
-    # static 家族的知识桥刻意不配（条目声明 not target-relative）。
-    assert all("knowledge_refs" not in entry for entry in entries.values())
-
-
-def test_generic_visual_summary_counts_prefer_kovaak_stats_authority():
-    association = {
-        "click_count": 128,
-        "hit_count": 125,
-        "miss_count": 2,
-        "no_target_count": 1,
-        "kills_total": 118,
-        "kills_paired": 118,
-        "kill_pairing_rate": 1.0,
-        "coverage": 0.99,
-        "gate": {"passed": True, "frame_coverage": 0.99, "reasons": []},
-    }
-    stats_counts = {"click_count": 127, "hit_count": 118, "miss_count": 9}
-    summary = worker._generic_visual_summary_fields(association, stats_counts)
-
-    # 头部计数以 KVK stats 为准（内测实测 128/125 vs 127/118）。
-    assert summary["click_count"] == 127
-    assert summary["hit_count"] == 118
-    assert summary["miss_count"] == 9
-    # no_target 是纯 CV 分类概念，无 stats 对应，保留估计值。
-    assert summary["no_target_count"] == 1
-    assert summary["count_source"] == "kovaak_stats"
-    assert summary["cv_estimates"] == {
-        "click_count": 128,
-        "hit_count": 125,
-        "miss_count": 2,
-        "no_target_count": 1,
-    }
-
-    # 无 stats 权威值（旧 CSV/合成 mock）→ 回退 CV 口径，不加口径标注块。
-    fallback = worker._generic_visual_summary_fields(association)
-    assert fallback["click_count"] == 128
-    assert "cv_estimates" not in fallback
-    assert "count_source" not in fallback
-
-
-def test_generic_visual_metric_count_entries_use_stats_authority():
-    association = {
-        "gate": {"passed": True, "frame_coverage": 0.95, "kill_pairing_rate": 1.0},
-        "limitations": ["generic_visual_limited_validation"],
-        "click_count": 8,
-        "hit_count": 6,
-        "miss_count": 1,
-        "no_target_count": 1,
-        "deg_per_px": 0.05,
-        "click_outcomes": [
-            {"outcome": "miss", "miss_vector_deg": {"x": 1.0, "y": 0.6, "distance": 1.2}},
-        ],
-        "kill_pairing_rate": 1.0,
-        "kill_residuals": [
-            {"residual_deg": {"x": 0.3, "y": 0.2, "distance": 0.4}},
-        ],
-    }
-    stats_counts = {"click_count": 7, "hit_count": 5, "miss_count": 2}
-    entries = worker._generic_visual_metric_entries(
-        association,
-        "static_clicking",
-        "run:1:video:abcdef0123456789",
-        stats_counts=stats_counts,
-        stats_source_ref="run:1:stats:aabbccddeeff0011",
-    )
-
-    assert entries["static_clicking.generic.click_count"]["value"] == 7.0
-    assert entries["static_clicking.generic.hit_clicks"]["value"] == 5.0
-    assert entries["static_clicking.generic.miss_clicks"]["value"] == 2.0
-    for key in (
-        "static_clicking.generic.click_count",
-        "static_clicking.generic.hit_clicks",
-        "static_clicking.generic.miss_clicks",
-    ):
-        assert entries[key]["provenance"]["sources"] == [
-            "run:1:stats:aabbccddeeff0011",
-        ]
-    # no_target 无 stats 对应：保留 CV 值与视频溯源。
-    assert entries["static_clicking.generic.no_target_clicks"]["value"] == 1.0
-    assert entries["static_clicking.generic.no_target_clicks"]["provenance"][
-        "sources"
-    ] == ["run:1:video:abcdef0123456789"]
-
-
-def test_kovaak_stats_authoritative_counts_reads_weapon_aggregates():
-    from types import SimpleNamespace
-
-    stats = SimpleNamespace(
-        weapon_aggregates=({"Weapon": "BB Gun", "Shots": 121, "Hits": 114},),
-        kills=pd.DataFrame({"Kill #": range(114)}),
-    )
-    assert worker._kovaak_stats_authoritative_counts(stats) == {
-        "click_count": 121,
-        "hit_count": 114,
-        "miss_count": 7,
-    }
-
-    # 无 weapon 汇总（旧版 CSV / 合成 mock）→ None → 头部计数回退 CV。
-    assert worker._kovaak_stats_authoritative_counts(
-        SimpleNamespace(
-            weapon_aggregates=(),
-            kills=pd.DataFrame({"Kill #": range(3)}),
-        ),
-    ) is None
-    # shots < kills 的矛盾数据不可信 → None。
-    assert worker._kovaak_stats_authoritative_counts(
-        SimpleNamespace(
-            weapon_aggregates=({"Weapon": "BB Gun", "Shots": 2, "Hits": 1},),
-            kills=pd.DataFrame({"Kill #": range(5)}),
-        ),
-    ) is None
-    # 无 kills 表的对象（如测试 SimpleNamespace）→ None。
-    assert worker._kovaak_stats_authoritative_counts(object()) is None
-
-
-def test_generic_visual_static_counts_use_kovaak_stats_authority_end_to_end():
-    from types import SimpleNamespace
-
-    from kovaak_tracker.analysis_evidence import (
-        build_analysis_evidence_artifact_v1,
-    )
-
-    window = {
-        "schema_version": "canonical_time_window.v1",
-        "start_ms": 1_000,
-        "end_ms": 2_000,
-        "duration_ms": 1_000,
-        "window_semantics": "half_open",
-        "timebase_version": "test.v1",
-        "start_source": "fixture",
-        "end_source": "fixture",
-        "warnings": [],
-    }
-    artifact = build_analysis_evidence_artifact_v1(
-        analysis_ref="analysis:80",
-        canonical_time_window=window,
-        scenario_profile_ref=None,
-        stats=None,
-        performance=None,
-        stats_source_ref="run:80:stats:aabbccddeeff0011",
-        performance_source_ref="run:80:performance:aabbccddeeff0011",
-    )
-    artifact["normalized_outcome_records"] = [
-        _switching_kill_outcome_record(1_090, 1, 0),
-        _switching_kill_outcome_record(1_600, 2, 1),
-    ]
-    job = {
-        "id": 80,
-        "input_snapshot": {
-            "canonical_time_window": window,
-            "scenario_resolution": {"aim_family": "static_clicking"},
-            "sources": {
-                "video": {"artifact_ref": "run:80:video:abcdef0123456789"},
-                "stats": {"artifact_ref": "run:80:stats:aabbccddeeff0011"},
-            },
-        },
-    }
-    generic_visual_result = {
-        "tracks": [
-            _switching_generic_ftrack(1, [(1_000, 955.0, 543.0), (1_100, 955.0, 543.0)]),
-            _switching_generic_ftrack(2, [(1_560, 700.0, 540.0), (1_700, 700.0, 540.0)]),
-        ],
-        "frame_coverage": 0.9,
-    }
-    native_result = {
-        "deterministic": {
-            "trajectory": {
-                "points": [
-                    {"timestamp_ms": 1_050, "buttons": 1},
-                    {"timestamp_ms": 1_060, "buttons": 0},
-                    {"timestamp_ms": 1_620, "buttons": 1},
-                ],
-            },
-        },
-    }
-    parsed_stats = SimpleNamespace(
-        resolution="1920x1080",
-        fov=103.0,
-        weapon_aggregates=(
-            {"Weapon": "BB Gun", "Shots": 3, "Hits": 2,
-             "Damage Done": 2.0, "Damage Possible": 3.0},
-        ),
-        kills=pd.DataFrame({"Kill #": [1, 2]}),
-    )
-    extended, result = worker._extend_with_generic_visual(
-        artifact,
-        {},
-        generic_visual_result,
-        job=job,
-        parsed_stats=parsed_stats,
-        native_result=native_result,
-    )
-
-    assert result["analysis_version"] == "static_clicking.generic_visual.v2"
-    summary = result["generic_visual_summary"]
-    assert summary["count_source"] == "kovaak_stats"
-    assert summary["click_count"] == 3
-    assert summary["hit_count"] == 2
-    assert summary["miss_count"] == 1
-    # CV 估计值保留：本例 CV 只识别到 2 次点击，与 stats 的 3 可对比。
-    assert summary["cv_estimates"]["click_count"] == 2
-    metrics = result["deterministic"]["metrics"]
-    assert metrics["static_clicking.generic.click_count"]["value"] == 3.0
-    assert metrics["static_clicking.generic.hit_clicks"]["value"] == 2.0
-    assert metrics["static_clicking.generic.miss_clicks"]["value"] == 1.0
-    assert metrics["static_clicking.generic.click_count"]["provenance"][
-        "sources"
-    ] == ["run:80:stats:aabbccddeeff0011"]

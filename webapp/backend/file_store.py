@@ -7,9 +7,13 @@ import json
 import math
 import os
 import tempfile
+import threading
 from pathlib import Path
 
 from . import config
+
+
+_replace_lock = threading.Lock()
 
 
 def _data_root() -> Path:
@@ -89,7 +93,9 @@ def write_json(relative_path: str, data) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
             tmp_file.write(payload)
-        os.replace(tmp_path, path)
+        # Windows can deny concurrent replacements of the same destination.
+        with _replace_lock:
+            os.replace(tmp_path, path)
     except BaseException:
         with contextlib.suppress(OSError):
             tmp_path.unlink()

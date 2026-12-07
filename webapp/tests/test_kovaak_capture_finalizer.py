@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import time
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -454,10 +455,6 @@ async def test_stats_and_performance_orders_converge_on_one_idempotent_video_run
         performance_path=performance if first_kind == "stats" else None,
     )
 
-    # 2026-10-08 CSV-only 兼容：stats-only 不再 waiting_for_sources（.perf 永不
-    # 出现的机器曾因此永久 pending）。CSV 信息不足（stub 无 Challenge Start）时
-    # 诚实落终态 alignment unavailable；.perf 到场后同一 run 收敛到完整终局。
-    # performance-only 仍是 waiting_for_sources（没有任何 stats 源可重建）。
     if first_kind == "stats":
         partial = await finalizer.finalize(first)
         assert partial["finalization_state"] == "finalized"
@@ -515,9 +512,6 @@ async def test_watcher_consumes_missing_source_once_then_finalizes_counterpart_o
     assert len(watcher.scan_once()) == 1
     first_result = await asyncio.gather(tasks[-1], return_exceptions=True)
     await asyncio.sleep(0)
-    # 2026-10-08 CSV-only：stats-only 首次发现落劣质终局（stub 无 Challenge
-    # Start → alignment unavailable）而非 waiting 异常；performance-only 仍
-    # waiting。两种首源 watcher 都不重发。
     if first_kind == "stats":
         assert not isinstance(first_result[0], NonRetryableIngestionError)
     else:
@@ -570,8 +564,6 @@ async def test_desktop_ingestion_slice_persists_a_run_for_history(
     )
     watcher = service._watchers[0]
 
-    # First scan observes the files; second scan confirms stability and emits
-    # the pair. Grab the bridge's async future so we can await it deterministically.
     assert watcher.scan_once() == []
     discovery = watcher.scan_once()[0]
     future = watcher.callback(discovery)
@@ -583,6 +575,66 @@ async def test_desktop_ingestion_slice_persists_a_run_for_history(
     assert runs[0]["finalization_state"] == "finalized"
     assert len(client.export_calls) == 1
 
+
+
+@pytest.mark.asyncio
+async def test_stats_first_fixed_timer_exports_the_full_window_before_performance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from webapp.backend import config
+
+    monkeypatch.setattr(config, "DATA_ROOT", tmp_path / "data")
+    start_epoch_ms = int(time.time() * 1000) - 60_000
+    _configure_parsers(
+        monkeypatch,
+        start_epoch_ms=start_epoch_ms,
+        time_limit=60.0,
+        stats_event_times=(8.554,),
+    )
+    stats = tmp_path / "Scenario Stats.csv"
+    performance = tmp_path / "Scenario Performance.perf"
+    stats.write_bytes(b"stats")
+    performance.write_bytes(b"performance")
+    stats_data = kovaak_run_store.parse_stats_csv(stats)
+    local_start = datetime.fromtimestamp(start_epoch_ms / 1000)
+    stats_data.summary["Challenge Start"] = local_start.strftime("%H:%M:%S.%f")
+    stem = f"Scenario - Challenge - {datetime.fromtimestamp((start_epoch_ms + 60_000) / 1000):%Y.%m.%d-%H.%M.%S}"
+    monkeypatch.setattr(
+        kovaak_run_store, "_csv_only_scenario_timer",
+        lambda _: kovaak_run_store._ScenarioTimer(60.0, 1.0, True),
+    )
+    raw = tmp_path / "raw.bin"
+    kovaak_run_store.write_mouse_snapshot(raw, [
+        {"timestamp_ms": start_epoch_ms + 1_000, "dx": 2, "dy": 3, "buttons": 0},
+        {"timestamp_ms": start_epoch_ms + 59_000, "dx": -1, "dy": 4, "buttons": 1},
+    ])
+    client = FakeNativeCaptureClient(tmp_path / "data")
+    cut_windows: list[tuple[int, int]] = []
+    finalizer = KovaaKCaptureFinalizer(
+        native_client=client,
+        data_root=tmp_path / "data",
+        raw_input_snapshot_path=raw,
+        user_id="u1",
+        telemetry_cut_hook=lambda _run_id, start, end: cut_windows.append((start, end)),
+    )
+
+    first = await finalizer.finalize(KovaaKFileDiscovery(stem=stem, stats_path=stats))
+    assert first["alignment_summary"]["end_source"] == "csv_timer_profile"
+    assert first["video_receipt"]["endEpochMs"] - first["video_receipt"]["startEpochMs"] == 60_000
+
+    run = await finalizer.finalize(KovaaKFileDiscovery(
+        stem=stem,
+        performance_path=performance,
+    ))
+
+    assert run["alignment_summary"]["duration_ms"] == 60_000
+    assert run["alignment_summary"]["end_source"] == "timer_profile"
+    assert run["trace_state"] == "attached"
+    assert run["video_state"] == "attached"
+    assert [call["end_epoch_ms"] - call["start_epoch_ms"] for call in client.export_calls] == [60_000]
+    assert run["video_receipt"]["endEpochMs"] == run["window_end_epoch_ms"]
+    assert set(cut_windows) == {(run["window_start_epoch_ms"], run["window_end_epoch_ms"])}
 
 
 @pytest.mark.asyncio
@@ -658,7 +710,6 @@ async def test_complete_pair_waits_for_native_raw_snapshot_barrier_without_reexp
     stats.write_bytes(b"stats")
     performance.write_bytes(b"performance")
     raw = tmp_path / "raw.bin"
-    # The player can be stationary for nearly the entire canonical tail.
     kovaak_run_store.write_mouse_snapshot(raw, [
         {"timestamp_ms": 1_100, "dx": 2, "dy": 3, "buttons": 0},
     ])
@@ -773,17 +824,14 @@ async def test_raw_completeness_receipt_never_attaches_incomplete_native_trace(
             "input_native": True,
             "video_fallback": False,
         }
-        # 回显只挂在 receipt 判死路径；正常 attach 的 run 不携带。
         assert "trace_receipt_echo" not in run
     else:
-        # CV 退役（2026-10-24）：trace 判死后只余 Stats+视频，无档可选。
         assert readiness == {
             "ready": False,
             "state": "incomplete_evidence",
             "input_native": False,
             "video_fallback": False,
         }
-        # receipt 判死必须回显时钟锚/覆盖值/窗口（区分元数据误报与真缺数据）。
         echo = run["trace_receipt_echo"]
         assert echo["receiptVersion"] == "raw_snapshot_receipt.v2"
         assert echo["window_start_epoch_ms"] == 1_000
@@ -800,7 +848,6 @@ async def test_raw_completeness_receipt_never_attaches_incomplete_native_trace(
         assert echo["ringExpiredPoints"] == getattr(
             client, "raw_snapshot_ring_expired_points",
         )
-        # 回显随 meta.json 持久化（诊断包 recent_runs 从磁盘读）。
         persisted = (await kovaak_run_store.list_kovaak_runs("u1"))[0]
         assert persisted["trace_receipt_echo"] == echo
 
@@ -822,8 +869,6 @@ async def test_raw_snapshot_barrier_skips_missing_pause_and_attached_duplicate(
     client = FakeNativeCaptureClient(tmp_path / "data")
     finalizer = _finalizer(tmp_path, client, raw_snapshot=raw)
 
-    # 2026-10-08 CSV-only：stats-only 不再 waiting，因 stub 无 Challenge Start
-    # 诚实落终态（alignment unavailable），且不触发 raw barrier flush。
     orphan = await finalizer.finalize(KovaaKFileDiscovery(stem="missing", stats_path=stats))
     assert orphan["alignment_state"] == "unavailable"
     assert client.flush_calls == []
@@ -1225,9 +1270,6 @@ async def test_conflicting_same_path_source_revision_remains_pairing_conflict(
     client = FakeNativeCaptureClient(tmp_path / "data")
     finalizer = _finalizer(tmp_path, client)
 
-    # 2026-10-08 CSV-only：stats-only 首次 finalize 落劣质终局（stub 无
-    # Challenge Start）；随后 performance-only 收尾经 merge 合并双源，stats
-    # revision 已被替换 → source identity 冲突继续 fail-closed。
     await finalizer.finalize(KovaaKFileDiscovery(
         stem="revision-conflict",
         stats_path=stats,
@@ -1547,7 +1589,6 @@ async def test_finalize_fires_telemetry_cut_hook_with_challenge_window(
     )
     cuts: list[tuple[object, object, object]] = []
 
-    # 钩子抛异常必须被吞掉（记日志），收尾照常完成。
     def _boom_hook(run_id, start_ms, end_ms):
         raise RuntimeError("hook must be isolated from finalization")
 
@@ -1561,11 +1602,6 @@ async def test_finalize_fires_telemetry_cut_hook_with_challenge_window(
     run = await boom_finalizer.finalize(discovery)
     assert run["finalization_state"] == "finalized"
 
-    # 源不齐的收尾重试不触发（2026-10-08 CSV-only：stats-only 走 CSV 对齐，
-    # stub 无 Challenge Start → alignment unavailable，仍不触发钩子）；
-    # 窗口校验通过后带着挑战窗触发一次（跨多次 finalize 的幂等去重由服务侧
-    # 负责，finalizer 只负责派发）。换独立 stem：boom 阶段已把同 stem 的 run
-    # 收尾完成，重试路径需要一个未成形的 run。
     stats2 = tmp_path / "Scenario2 Stats.csv"
     performance2 = tmp_path / "Scenario2 Performance.perf"
     stats2.write_bytes(b"stable-stats")
@@ -1591,7 +1627,7 @@ async def test_finalize_fires_telemetry_cut_hook_with_challenge_window(
     run_id, start_ms, end_ms = cuts[0]
     assert run_id == run["id"]
     assert start_ms == 1_000
-    assert end_ms == 61_000  # challenge_start + time_limit(60s)
+    assert end_ms == 61_000
 
 
 @pytest.mark.asyncio
@@ -1621,9 +1657,6 @@ async def test_finalize_skips_reimport_of_user_deleted_source(
 
 
 def test_transport_corruption_codes_are_not_terminal_video_errors() -> None:
-    # 0930 提案 D 回归锁：传输层被腐蚀的症状（control_read_failed /
-    # control_message_invalid）在客户端侧已归可重试码，finalizer 不得再把
-    # 它们映射成终态 video 错误；鉴权失败仍是终态。
     from webapp.backend.kovaak_capture_finalizer import _TERMINAL_VIDEO_ERRORS
 
     assert "control_message_invalid" not in _TERMINAL_VIDEO_ERRORS
@@ -1638,7 +1671,7 @@ async def test_stale_window_replay_rebuild_skips_export_and_trace(
 ) -> None:
     """[fix 2026-10-07 W7] 窗口终点早于 replay 覆盖下界（重启后全量补跑旧局）
     直接终态新 cause 码：不发起 export、不触发切窗、不进 trace 重试循环。"""
-    stale_start = int(time.time() * 1000) - 600_000  # 窗口 [now-10min, now-9min]
+    stale_start = int(time.time() * 1000) - 600_000
     _configure_parsers(monkeypatch, start_epoch_ms=stale_start, time_limit=60.0)
     stats = tmp_path / "Scenario Stats.csv"
     performance = tmp_path / "Scenario Performance.perf"
@@ -1658,6 +1691,43 @@ async def test_stale_window_replay_rebuild_skips_export_and_trace(
     assert run["trace_state"] == "unavailable"
     assert run["trace_error"] == "trace_snapshot_out_of_coverage"
     assert run["finalization_state"] == "finalized"
+
+
+@pytest.mark.asyncio
+async def test_expired_video_does_not_block_raw_trace_within_its_retention(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stale_start = int(time.time() * 1000) - 590_000
+    _configure_parsers(monkeypatch, start_epoch_ms=stale_start, time_limit=60.0)
+    stats = tmp_path / "Scenario Stats.csv"
+    performance = tmp_path / "Scenario Performance.perf"
+    stats.write_bytes(b"stats")
+    performance.write_bytes(b"performance")
+    raw = tmp_path / "raw.bin"
+    points = [
+        {"timestamp_ms": stale_start + 1_000, "dx": 2, "dy": 3, "buttons": 0},
+        {"timestamp_ms": stale_start + 59_000, "dx": -1, "dy": 4, "buttons": 1},
+    ]
+    kovaak_run_store.write_mouse_snapshot(raw, points)
+    client = FakeNativeCaptureClient(tmp_path / "data")
+
+    run = await _finalizer(tmp_path, client, raw_snapshot=raw).finalize(
+        KovaaKFileDiscovery(
+            stem="expired-video-recent-raw",
+            stats_path=stats,
+            performance_path=performance,
+        ),
+    )
+
+    assert client.export_calls == []
+    assert run["video_state"] == "unavailable"
+    assert run["video_error"] == "video_replay_expired"
+    assert run["trace_state"] == "attached"
+    assert run["trace_error"] is None
+    assert run["finalization_error"] == "video_replay_expired"
+    attached_points = kovaak_run_store.read_mouse_snapshot(run["mouse_trace_path"])
+    assert [point for point in attached_points if point["dx"] or point["dy"]] == points
 
 
 @pytest.mark.asyncio
@@ -1694,7 +1764,6 @@ async def test_stale_rebuild_reenqueue_keeps_attached_trace(
     assert run["video_state"] == "attached"
     assert run["finalization_state"] == "finalized"
 
-    # 次日重启：watcher 重发同一 stem，窗口相对 now 已超 replay 覆盖（W7 触发）。
     stale_start = fresh_start - 24 * 60 * 60 * 1000
     _configure_parsers(monkeypatch, start_epoch_ms=stale_start, time_limit=60.0)
     rerun = await finalizer.finalize(KovaaKFileDiscovery(
@@ -1704,9 +1773,6 @@ async def test_stale_rebuild_reenqueue_keeps_attached_trace(
     ))
 
     assert rerun["id"] == run["id"]
-    # [2026-10-27] 已终态且源 revision 未变的局在补跑里直接早退：证据不再重走
-    # 一遍解析，也不写 video_replay_expired——视频与轨迹都已 attached，这条
-    # "回放窗过期"的判词与事实相反。trace 自愈仍走未 attached 的分支。
     assert rerun["finalization_error"] is None
     assert rerun["video_state"] == "attached"
     assert rerun["trace_state"] == "attached"
@@ -1789,7 +1855,6 @@ async def test_stale_rebuild_heals_clobbered_trace_from_disk_artifact(
     ))
     assert run["trace_state"] == "attached"
 
-    # 复刻 v1.4.5~v1.4.9 的历史伤害：只清指针，窗口切片文件留在磁盘。
     damaged = await kovaak_run_store.mark_mouse_trace_unavailable(
         run["id"], "u1", "trace_snapshot_out_of_coverage",
     )
@@ -1847,7 +1912,6 @@ async def test_stale_rebuild_heals_trace_quarantined_to_orphans(
     ))
     assert run["trace_state"] == "attached"
 
-    # 复刻野外伤害全链：W7 清指针后，reconcile 把无引用切片收进孤儿仓。
     damaged = await kovaak_run_store.mark_mouse_trace_unavailable(
         run["id"], "u1", "trace_snapshot_out_of_coverage",
     )
@@ -1860,7 +1924,6 @@ async def test_stale_rebuild_heals_trace_quarantined_to_orphans(
     assert len(artifacts) == 1
     artifacts[0].rename(orphans / artifacts[0].name)
 
-    # 次日重启（文件与窗口不动，时钟前进=生产形态）：W7 触发 → 孤儿按窗口回配。
     real_time = finalizer_module.time
     monkeypatch.setattr(
         finalizer_module, "time",
@@ -1888,7 +1951,7 @@ async def test_stale_rebuild_preserves_fine_trace_verdict(
 ) -> None:
     """补跑预判 sweep 只补粗判词：已有细分终态（trace_no_points_in_window）
     不被 trace_snapshot_out_of_coverage 覆盖；video_replay_expired 照常落盘。"""
-    stale_start = int(time.time() * 1000) - 600_000  # 窗口 [now-10min, now-9min]
+    stale_start = int(time.time() * 1000) - 600_000
     _configure_parsers(monkeypatch, start_epoch_ms=stale_start, time_limit=60.0)
     stats = tmp_path / "Scenario Stats.csv"
     performance = tmp_path / "Scenario Performance.perf"
@@ -1904,7 +1967,6 @@ async def test_stale_rebuild_preserves_fine_trace_verdict(
     run = await _finalizer(tmp_path, client).finalize(discovery)
     assert run["trace_error"] == "trace_snapshot_out_of_coverage"
 
-    # 支持侧细判：窗口内从未有过输入事件（细分终态判词）。
     fine = await kovaak_run_store.mark_mouse_trace_unavailable(
         run["id"], "u1", "trace_no_points_in_window",
     )

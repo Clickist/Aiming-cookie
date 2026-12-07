@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { StrictMode } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 
 import { CoachPresentationText } from "../components/task7/CoachPresentationText";
@@ -44,6 +45,31 @@ test("挂载和流式更新后的解析结果不被父级 effect 清掉，完成
   assert.equal(actions.length, 1);
   assert.equal((actions[0] as { message: string }).message, "继续看");
   await act(async () => renderer.unmount());
+});
+
+test("a reply with two timestamps opens each mounted analysis video", () => {
+  const opened: Array<{ analysisRef: string; timeMs: number }> = [];
+  let renderer!: ReactTestRenderer;
+  act(() => {
+    renderer = create(
+      <StrictMode>
+        <CoachPresentationText
+          analysisRef="analysis:999"
+          analysisRefsByAnchor={["analysis:101", "analysis:202"]}
+          onOpenVideo={(analysisRef, timeMs = 0) => opened.push({ analysisRef, timeMs })}
+          text={"- Review @10s\n  - Compare @24s"}
+        />
+      </StrictMode>,
+    );
+  });
+  const links = renderer.root.findAll((node) => node.type === "button" && node.props.className === "task6-time-link");
+  assert.equal(links.length, 2);
+  act(() => links.forEach((link) => link.props.onClick()));
+  assert.deepEqual(opened, [
+    { analysisRef: "analysis:101", timeMs: 10_000 },
+    { analysisRef: "analysis:202", timeMs: 24_000 },
+  ]);
+  act(() => renderer.unmount());
 });
 
 test("无 root 的真实失败不会永远卡在 rendering，后续新 revision 可以恢复", async () => {

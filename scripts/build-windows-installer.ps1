@@ -43,8 +43,6 @@ if ($CertificateThumbprint) {
 
 Push-Location $frontend
 try {
-    # 更新签名（minisign）：给了密钥路径才生成 .sig 与 latest.json 所需的签名文件；
-    # 私钥不入仓库，由发版人放在本机用户目录。
     if ($UpdaterSigningKeyPath) {
         $env:TAURI_SIGNING_PRIVATE_KEY = (Get-Content -LiteralPath $UpdaterSigningKeyPath -Raw).Trim()
         $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $UpdaterSigningKeyPassword
@@ -63,15 +61,40 @@ try {
         Set-Content -LiteralPath $signingOverlay -Value $overlay -Encoding utf8
         $tauriArgs += @("--config", $signingOverlay)
     }
-    npm.cmd @tauriArgs
-    if ($LASTEXITCODE -ne 0) { throw "Tauri NSIS build failed with exit code $LASTEXITCODE" }
+    $buildStartedAt = Get-Date
+    try {
+        $ErrorActionPreference = "Continue"
+        npm.cmd @tauriArgs 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -Variable tauriOutput
+        $tauriExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = "Stop"
+    }
 } finally {
     if (Test-Path -LiteralPath $signingOverlay) { Remove-Item -LiteralPath $signingOverlay -Force }
     Pop-Location
 }
 
-$installer = Get-ChildItem (Join-Path $tauriRoot "target\release\bundle\nsis") -Filter *.exe | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-if (-not $installer) { throw "NSIS installer was not generated" }
+$installer = Get-ChildItem (Join-Path $tauriRoot "target\release\bundle\nsis") -Filter *.exe -ErrorAction SilentlyContinue |
+    Where-Object { $_.LastWriteTime -ge $buildStartedAt } |
+    Sort-Object LastWriteTime -Descending |
+    Select-Object -First 1
+if (-not $installer) {
+    if ($tauriExitCode -ne 0) {
+        $tauriDetails = ($tauriOutput | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
+        throw "Tauri NSIS build failed with exit code $tauriExitCode. $tauriDetails"
+    }
+    throw "Tauri NSIS build returned 0 but did not generate a fresh installer"
+}
+if ($tauriExitCode -ne 0) {
+    $tauriDetails = ($tauriOutput | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
+    $missingUpdaterKey = 'A public key has been found, but no private key. Make sure to set `TAURI_SIGNING_PRIVATE_KEY` environment variable.'
+    $lastLine = ($tauriDetails -replace '\x1b\[[0-9;]*m', '').TrimEnd() -split '\r?\n' | Select-Object -Last 1
+    $signingFailure = $lastLine -and $lastLine.TrimEnd().EndsWith($missingUpdaterKey, [StringComparison]::Ordinal)
+    if (-not $Unsigned -or -not $signingFailure -or $installer.Length -le 20MB) {
+        throw "Tauri NSIS build failed with exit code $tauriExitCode. $tauriDetails"
+    }
+    Write-Warning "Tauri exited $tauriExitCode after producing an unsigned installer during the signing step."
+}
 if ($CertificateThumbprint) { Sign-File $installer.FullName }
 $hash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
 Set-Content -LiteralPath ($installer.FullName + ".sha256") -Value "$hash  $($installer.Name)" -Encoding ascii

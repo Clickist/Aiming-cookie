@@ -30,20 +30,16 @@ from kovaak_tracker.telemetry_signals import (
 )
 
 # 真实数据只读，位于另一仓库；不能进本仓库 git。
-DATA_ROOT = Path(
-    r"C:\Users\袜子\Desktop\FPSAimTrainer\analysis\external\cleaned"
-)
+DATA_ROOT = Path.home() / "Desktop/FPSAimTrainer/analysis/external/cleaned"
 SESSIONS = (
     DATA_ROOT / "final_0831" / "target_poll_out_0831_003140",
     DATA_ROOT / "verify0831" / "target_poll_out_0831_192538",
 )
 
 
-# ---------- 纯几何单测（不依赖外部数据，永远运行） ----------
 
 
 def test_projection_center_and_axes():
-    # 相机在原点、yaw=0 朝 +x；正前方目标必须落在视口中心。
     px_x, px_y, radius = project_world_to_viewport(
         target=(4000.0, 0.0, 0.0),
         camera_pos=(0.0, 0.0, 0.0),
@@ -52,15 +48,12 @@ def test_projection_center_and_axes():
         target_radius_cm=60.0,
     )
     assert (px_x, px_y) == (VIEWPORT_WIDTH_PX / 2.0, VIEWPORT_HEIGHT_PX / 2.0)
-    # 像素半径 = atan(r/d) * f（针孔焦距，横竖轴共用）。
     focal_px = (VIEWPORT_WIDTH_PX / 2.0) / math.tan(math.radians(103.0 / 2.0))
     expected_radius = math.atan2(60.0, 4000.0) * focal_px
     assert radius == pytest.approx(expected_radius)
 
 
 def test_projection_follows_pinhole_model():
-    # rectilinear 针孔投影：px = f*tan(θ)，f = (W/2)/tan(hfov/2)。
-    # 103° 时 f≈763.6（5° 偏轴 ≈66.8px；线性角度投影会给出 ~76.5px）。
     focal_px = (VIEWPORT_WIDTH_PX / 2.0) / math.tan(math.radians(103.0 / 2.0))
     px_x, px_y, _ = project_world_to_viewport(
         target=(4000.0, 4000.0 * math.tan(math.radians(5.0)), 0.0),
@@ -85,7 +78,6 @@ def test_projection_follows_pinhole_model():
 
 
 def test_projection_pitch_yaw_directions():
-    # UE4 约定：pitch 向上为正 -> 目标偏上时 py 减小；yaw 增大 -> px 增大。
     _ , up_y, _ = project_world_to_viewport(
         target=(4000.0, 0.0, 500.0),
         camera_pos=(0.0, 0.0, 0.0),
@@ -102,7 +94,6 @@ def test_projection_pitch_yaw_directions():
         target_radius_cm=60.0,
     )
     assert right_x > VIEWPORT_WIDTH_PX / 2.0
-    # 相机自身俯仰抬高后，同一目标回到接近中心。
     pitch_deg = math.degrees(math.atan2(500.0, 4000.0))
     centered_x, centered_y, _ = project_world_to_viewport(
         target=(4000.0, 0.0, 500.0),
@@ -125,13 +116,6 @@ def test_projection_rejects_targets_behind_camera():
         )
 
 
-# ---------- 视锥门（producer 循环）：画外丢弃 / 包围圆擦边保留（纯本地，永远运行） ----------
-#
-# [P0 fix] 前方但出视锥的样本原先直接进入 px=f·tan(θ) 投影：|θ|→90° 时 px
-# 爆炸到百万像素级且无任何 degraded 标记，污染误差指标与 time_in_radius
-# （run 54102 target.0 实测 x ∈ [-1.99M, +2.74M]px）。修法：角度域双轴判定
-# 放 producer 循环（与 behind-camera 跳过同型），画外样本丢弃不产样本，
-# run 级记 target_outside_frustum_skipped。
 
 _RETIRED_CV_LIMITATIONS = (
     "geometry_projected_from_external_world_telemetry",
@@ -203,7 +187,6 @@ def test_frustum_keeps_in_view_target_and_drops_retired_cv_codes(tmp_path):
     round_dir = tmp_path / "ext-frustum-inview"
     _write_single_target_sidecars(round_dir, (4000.0, 10.0, 0.0))
     result = _frustum_build(round_dir)
-    # 32 个 view 帧中 t>0.5s 的 2 帧落在生命窗外（与既有 fixture 同口径）。
     assert len(result["local_samples"]["target.0.position"]) == 30
     assert "target_outside_frustum_skipped" not in result["limitations"]
     assert result["quality"]["status"] == "accepted"
@@ -217,7 +200,6 @@ def test_frustum_keeps_in_view_target_and_drops_retired_cv_codes(tmp_path):
 def test_frustum_drops_yaw_outside_target(tmp_path):
     """前方但超出水平视锥：样本丢弃 + run 级 target_outside_frustum_skipped，
     runtime quality 转为 limited（与 family 门禁 {accepted, limited} 兼容）。"""
-    # yaw = atan2(2000, 1000) ≈ 63.4°，hfov/2 = 51.5°，角半径 ≈1.5° → 出界。
     round_dir = tmp_path / "ext-frustum-yaw"
     _write_single_target_sidecars(round_dir, (1000.0, 2000.0, 0.0))
     result = _frustum_build(round_dir)
@@ -232,15 +214,12 @@ def test_frustum_drops_yaw_outside_target(tmp_path):
 def test_frustum_drops_pitch_outside_target_with_extreme_dpitch(tmp_path):
     """超出竖直视锥的样本丢弃；dpitch 无 wrap，极端俯仰（≈88.6°，tan 爆炸区）
     同样被角度域阈值拦下，不再产出百万像素级样本。"""
-    # 极端：pitch = atan2(4000, 100) ≈ 88.6° ≫ vfov/2 ≈ 35.3°（103° 水平 fov）。
-    # 修复前该样本会投影出 px_y ≈ 540 - f·tan(88.6°) ≈ -30k px。
     round_dir = tmp_path / "ext-frustum-pitch-extreme"
     _write_single_target_sidecars(round_dir, (100.0, 0.0, 4000.0))
     result = _frustum_build(round_dir)
     assert result["local_samples"]["target.0.position"] == []
     assert "target_outside_frustum_skipped" in result["limitations"]
 
-    # 温和超界：pitch = atan2(4000, 2000) ≈ 63.4° > 35.3° + 角半径，同样丢弃。
     round_dir_mild = tmp_path / "ext-frustum-pitch-mild"
     _write_single_target_sidecars(round_dir_mild, (2000.0, 0.0, 4000.0))
     result_mild = _frustum_build(round_dir_mild)
@@ -250,20 +229,16 @@ def test_frustum_drops_pitch_outside_target_with_extreme_dpitch(tmp_path):
 
 def test_frustum_keeps_target_grazing_frustum_edge(tmp_path):
     """包围球-视锥相交：中心出界但圆盘与视口相交 = 部分可见 = 保留。"""
-    # 距离 200cm、半径 60cm → 角半径 ≈16.7°；中心 yaw 55° > hfov/2 = 51.5°
-    # 但 55° < 51.5° + 16.7° → 擦边保留（px 中心已出画布但有限）。
     yaw = math.radians(55.0)
     round_dir = tmp_path / "ext-frustum-graze"
     _write_single_target_sidecars(round_dir, (200.0 * math.cos(yaw), 200.0 * math.sin(yaw), 0.0))
     result = _frustum_build(round_dir)
     samples = result["local_samples"]["target.0.position"]
-    # 生命窗外丢 2 帧，视锥内 30 帧全保留。
     assert len(samples) == 30
     assert "target_outside_frustum_skipped" not in result["limitations"]
     assert all(math.isfinite(sample["x"]) and math.isfinite(sample["y"]) for sample in samples)
     assert all(sample["x"] > VIEWPORT_WIDTH_PX for sample in samples)
 
-    # 对照：中心 yaw 69° > 51.5° + 16.7° → 整圆盘出界，丢弃。
     yaw_out = math.radians(69.0)
     round_dir_out = tmp_path / "ext-frustum-graze-out"
     _write_single_target_sidecars(
@@ -274,12 +249,6 @@ def test_frustum_keeps_target_grazing_frustum_edge(tmp_path):
     assert "target_outside_frustum_skipped" in result_out["limitations"]
 
 
-# ---------- 靶半径测量域/通道域分离：bb 兜底常数不可作几何依据（纯本地，永远运行） ----------
-#
-# bb.json 缺失或 bb 窗未覆盖帧时，producer 原先把 30cm 兜底常数当成测量值写进
-# local_samples 的 visible_radius，静默流进 tracking on_target 与 dynamic_clicking
-# 归一误差（AGENTS.md 禁止静默降级）。两域分离后：测量域样本记 None（分析器随行
-# 降级），通道域（sample_sets 点值必须有限数）仍发兜底常数并显式标注。
 
 
 def _radius_sample_set(result: dict) -> dict:
@@ -303,16 +272,12 @@ def test_missing_bb_keeps_measurement_none_and_channel_fallback(tmp_path):
     _write_single_target_sidecars(round_dir, (4000.0, 10.0, 0.0), with_bb=False)
     result = _frustum_build(round_dir)
 
-    # 测量域：样本半径全部 None（不可作几何依据），绝不冒充测量值。
     samples = result["local_samples"]["target.0.position"]
     assert len(samples) == 30
     assert all(sample["visible_radius"] is None for sample in samples)
-    # run 级：既有 bb_missing_default_radius + 新 target_radius_measurement_unavailable。
     assert "bb_missing_default_radius" in result["limitations"]
     assert "target_radius_measurement_unavailable" in result["limitations"]
     assert result["quality"]["status"] == "limited"
-    # 通道域：点值有限正数（兜底常数 30cm 的投影半径），通道与 track summary
-    # 都带 fallback 标注；signal_bundle 校验通过（_finite_number 不拒）。
     radius_points = _radius_sample_set(result)["points"]
     assert len(radius_points) == 30
     assert all(
@@ -350,17 +315,21 @@ def test_bb_window_covering_keeps_measured_radius_without_new_limitations(tmp_pa
     )
 
 
-def test_telemetry_profile_has_no_retired_cv_disclosure():
-    """profile 口径与实际 limitation 一致：两条退役 CV limitation 不再出现，
-    status=accepted 且各 family 全 accepted（schema 硬校验 status 必须与
-    validation_results 推导一致，投影为 px 真值定义源故误差按构造为零）。"""
-    profile = build_telemetry_quality_profile_v2(selector={
+def _telemetry_profile():
+    return build_telemetry_quality_profile_v2(selector={
         "schema_version": "visual_runtime_selector.v1",
         "scenario_hash": "external-telemetry:test",
         "resolution": [VIEWPORT_WIDTH_PX, VIEWPORT_HEIGHT_PX],
         "canonical_video_mapping_version": "telemetry_time_mapping.v1",
         "fov": 103.0,
     })
+
+
+def test_telemetry_profile_has_no_retired_cv_disclosure():
+    """profile 口径与实际 limitation 一致：两条退役 CV limitation 不再出现，
+    status=accepted 且各 family 全 accepted（schema 硬校验 status 必须与
+    validation_results 推导一致，投影为 px 真值定义源故误差按构造为零）。"""
+    profile = _telemetry_profile()
     assert profile["status"] == "accepted"
     assert profile["limitations"] == []
     assert set(profile["quality_status_by_metric_family"].values()) == {"accepted"}
@@ -368,7 +337,23 @@ def test_telemetry_profile_has_no_retired_cv_disclosure():
         assert retired not in profile["limitations"]
 
 
-# ---------- 真实旁车端到端（目录缺失则 SKIP） ----------
+def test_quality_profile_reports_only_families_with_missing_identity_evidence():
+    from kovaak_tracker.visual_signal_contract import build_visual_quality_profile_v2
+
+    profile = _telemetry_profile()
+    for derived in ("schema_version", "profile_ref", "quality_status_by_metric_family"):
+        del profile[derived]
+    for family in ("tracking", "switching"):
+        profile["required_quality_fields_by_metric_family"][family].append("identity_switch_rate")
+    profile["validation_results"]["identity_switch_rate"] = None
+    with pytest.raises(ValueError, match="status disagrees"):
+        build_visual_quality_profile_v2(**profile)
+    profile["status"] = "limited"
+    assert build_visual_quality_profile_v2(**profile)["quality_status_by_metric_family"] == {
+        "dynamic_clicking": "accepted",
+        "tracking": "limited",
+        "switching": "limited",
+    }
 
 
 def _load_json(path: Path):
@@ -454,7 +439,6 @@ def test_visual_result_shape_and_evidence_validation(built_results):
         assert result["schema_version"] == "visual_signal_artifact.v1"
         window = result["canonical_time_window"]
         assert window["duration_ms"] == window["end_ms"] - window["start_ms"]
-        # local_samples：准心恒视口中心，target track 样本字段齐全且有限。
         crosshair = result["local_samples"]["crosshair.position"]
         assert crosshair
         for sample in crosshair:
@@ -465,17 +449,13 @@ def test_visual_result_shape_and_evidence_validation(built_results):
         for key, samples in result["local_samples"].items():
             if not key.startswith("target."):
                 continue
-            # 视锥门后整轨画外的 target 允许为空（run 级有对应 limitation）。
             assert samples or "target_outside_frustum_skipped" in result["limitations"]
             for sample in samples:
                 assert {
                     "canonical_time_ms", "x", "y", "visible_radius", "confidence",
                 } <= set(sample)
                 assert math.isfinite(sample["x"]) and math.isfinite(sample["y"])
-                # bb 缺失/窗外时测量域半径为 None（兜底常数只进通道域）。
                 assert sample["visible_radius"] is None or sample["visible_radius"] > 0.0
-        # quality 合同：status / enabled_metric_families / limitations。
-        # CV 降级披露退役后 limitation 只剩单局数据问题，允许为空。
         quality = result["quality"]
         assert quality["status"] in {"accepted", "limited"}
         assert quality["status"] == ("limited" if quality["limitations"] else "accepted")
@@ -486,7 +466,6 @@ def test_visual_result_shape_and_evidence_validation(built_results):
         assert result["safe_summary"]["track_count"] == len([
             key for key in result["local_samples"] if key.startswith("target.")
         ])
-        # 事件时间全部落在 canonical window 内且 id 唯一。
         start_ms, end_ms = window["start_ms"], window["end_ms"]
         event_ids = [event["event_id"] for event in result["event_bundle"]["events"]]
         assert len(event_ids) == len(set(event_ids))
@@ -553,7 +532,6 @@ def test_geometry_self_check_kill_click_median_below_one_degree(built_results):
                 if click_index < 0 or death_ms - clicks[click_index] > 250:
                     continue
                 click_ms = clicks[click_index]
-                # 只在该生命窗内取样本（生命窗外目标不存在）。
                 life_start_ms = int(round(float(life["t_start"]) * 1000.0)) + origin
                 lo = bisect.bisect_left(times, life_start_ms)
                 hi = bisect.bisect_right(times, death_ms)
@@ -570,7 +548,6 @@ def test_geometry_self_check_kill_click_median_below_one_degree(built_results):
     assert session_errors, "no kill-click pairs found in any session"
     for round_dir, errors in session_errors.items():
         assert errors, f"no kill-click pairs for session {round_dir.name}"
-        # 与 SIDECARS §5/§7 的几何回执同口径：池化中位 <1.0°。
         assert statistics.median(errors) < 1.0, (
             f"{round_dir.name}: pooled median {statistics.median(errors):.3f} deg"
         )
@@ -583,7 +560,6 @@ def test_geometry_self_check_kill_click_median_below_one_degree(built_results):
     assert sum(len(errors) for errors in session_errors.values()) >= 100
 
 
-# ---------- _interpolate_in_life：切片 oracle 等价 + 性能防回归（纯本地，永远运行） ----------
 
 
 def test_interpolate_in_life_matches_slicing_oracle():
@@ -632,17 +608,13 @@ def test_interpolate_in_life_matches_slicing_oracle():
         assert actual[1] == expected[1], (life_start, life_end, t)
         assert actual[2] == expected[2], (life_start, life_end, t)
 
-    # 确定性边界样本：单点序列（t 在窗前/点上/窗后）。
     singleton = [(1.0, 10.0, 20.0, 30.0)]
     for t in (0.0, 1.0, 2.0):
         assert_same(singleton, 0.0, 2.0, t)
-    # 单点序列 + 空窗（窗完全在点之后）。
     assert_same(singleton, 5.0, 9.0, 6.0)
-    # 重复时间戳（同刻多点，t 恰好落在该刻）。
     duplicated = [(1.0, 5.0, 0.0, 0.0), (1.0, 7.0, 0.0, 0.0), (2.0, 9.0, 0.0, 0.0)]
     for t in (1.0, 1.5, 2.0, 3.0):
         assert_same(duplicated, 0.0, 3.0, t)
-    # 空窗 life_start > life_end。
     assert_same(duplicated, 2.5, 0.5, 1.0)
 
     rng = random.Random(0x5EED2026)
@@ -653,7 +625,7 @@ def test_interpolate_in_life_matches_slicing_oracle():
         times = sorted(rng.uniform(0.0, 60.0) for _ in range(n))
         for i in range(1, n):
             if rng.random() < 0.25:
-                times[i] = times[i - 1]  # 重复时间戳
+                times[i] = times[i - 1]
         points_c = [
             (
                 times[i],
@@ -664,34 +636,34 @@ def test_interpolate_in_life_matches_slicing_oracle():
             for i in range(n)
         ]
         rng.shuffle(points_c)
-        points_c.sort()  # 乱序后排序，满足 bisect 输入合同
+        points_c.sort()
 
         if case_index % 50 == 1:
-            life_start, life_end = 30.0, 10.0  # 空窗：life_start > life_end
+            life_start, life_end = 30.0, 10.0
         else:
             life_start = rng.uniform(0.0, 60.0)
             life_end = life_start + rng.uniform(0.0, 60.0)
 
         query_ts = [
-            life_start - 1.0,  # t 在窗外（窗下侧）
-            life_end + 1.0,  # t 在窗外（窗上侧）
+            life_start - 1.0,
+            life_end + 1.0,
             life_start,
             life_end,
-            points_c[0][0],  # t 恰好等于序列首点时间
-            points_c[-1][0],  # t 恰好等于序列尾点时间
+            points_c[0][0],
+            points_c[-1][0],
             rng.uniform(life_start, life_end),
         ]
         lo = bisect.bisect_left(points_c, (life_start - _LIFE_FRAME_EPSILON_S,))
         hi = bisect.bisect_right(points_c, (life_end + _LIFE_FRAME_EPSILON_S, math.inf))
         if lo < hi:
-            query_ts.append(points_c[lo][0])  # t 恰好等于窗内首点时间
-            query_ts.append(points_c[hi - 1][0])  # t 恰好等于窗内尾点时间
+            query_ts.append(points_c[lo][0])
+            query_ts.append(points_c[hi - 1][0])
             if hi - lo >= 2:
                 inside = rng.randrange(lo, hi - 1)
                 if points_c[inside + 1][0] > points_c[inside][0]:
                     query_ts.append(
                         (points_c[inside][0] + points_c[inside + 1][0]) / 2.0
-                    )  # 段内插值路径
+                    )
         for t in query_ts:
             assert_same(points_c, life_start, life_end, t)
             comparisons += 1
@@ -723,12 +695,6 @@ def test_interpolate_in_life_large_series_performance():
     print(f"interpolate perf: 200 queries over 300000 points in {elapsed * 1000:.1f}ms")
 
 
-# ---------- 冻结路径身份透传（纯本地 fixture，永远运行） ----------
-#
-# 跨局污染事故根因：冻结副本的 merge_manifest 指向所有局共享的、活的
-# rounds_index.json（新局导入会覆盖它），旧局重放按 (round, file) 兜底"唯一
-# 命中"把新局索引误认成旧局身份 -> 轨道错认 + 时间起点错位。冻结路径只认
-# 本局 meta（frozen_round_meta 透传），绝不读任何共享索引。
 
 
 def _polluted_shared_index() -> dict:
@@ -867,23 +833,17 @@ def test_frozen_meta_ignores_overwritten_shared_rounds_index(tmp_path):
 
     polluted = _frozen_build(round_dir, _frozen_meta())
 
-    # 身份来自 meta：2 条轨道（tid 0/1），不是污染索引的 tid 7 / addr 0xFFFFFFFF。
     assert _track_keys(polluted) == {"target.0.position", "target.1.position"}
-    # origin 取 meta t_start（0.0），不是污染索引的 55.5。
     assert polluted["video_time_mapping"]["source_pts_origin_ms"] == 0.0
-    # 生命窗语义保持：tid0 全窗 30 样本；tid1 只在 [0.25, 0.5] 内 16 样本
-    #（首样本 0.256s -> canonical 1256ms）。
     tid0 = polluted["local_samples"]["target.0.position"]
     tid1 = polluted["local_samples"]["target.1.position"]
     assert len(tid0) == 30 and len(tid1) == 16
     assert min(sample["canonical_time_ms"] for sample in tid1) == 1256
-    # 事件：两条生命的出生 + 死亡 + 1 发 shot。
     kinds = polluted["safe_summary"]["event_counts"]
     assert kinds["kill"] == 2
     assert kinds["target_change_point"] == 2
     assert kinds["shot"] == 1
 
-    # 共享索引文件不存在（重放时上游 cleaned 目录已演化/被清理）：输出逐位一致。
     shared.unlink()
     clean = _frozen_build(round_dir, _frozen_meta())
     assert json.dumps(clean, sort_keys=True) == json.dumps(polluted, sort_keys=True)
@@ -908,7 +868,6 @@ def test_frozen_meta_empty_targets_walks_whole_round_fallback(tmp_path):
     assert not [
         code for code in result["limitations"] if code.startswith("rounds_index_")
     ]
-    # 整轮兜底：按地址首次出现顺序编号（addr 0/100 -> tid 0/1），各一条整轮生命。
     assert _track_keys(result) == {"target.0.position", "target.1.position"}
     for key in _track_keys(result):
         samples = result["local_samples"][key]
@@ -945,14 +904,11 @@ def test_frozen_meta_origin_t_anchor_corrected_padded_round(tmp_path):
     局末真实击杀丢窗外）。"""
     round_dir = tmp_path / "ext-padded"
     round_dir.mkdir(parents=True)
-    # 旁车 t 域 [8.0, 16.1]：A=局前残留（自然收尾 9.99）、B=局内目标两条命
-    # （真实击杀 11.3 / 12.0）、C=局内目标（局末真实击杀 15.9）、D=局末存活段
-    # （16.05 自然收尾）。
     lives = {
-        0: (8.1, 9.99),        # addr 0：局前残留，无死亡收尾
-        100: (10.5, 12.0),     # addr 100：两条命，真实击杀 11.3 / 12.0
-        200: (12.0, 15.9),     # addr 200：局末真实击杀
-        300: (15.9, 16.05),    # addr 300：局末存活段
+        0: (8.1, 9.99),
+        100: (10.5, 12.0),
+        200: (12.0, 15.9),
+        300: (15.9, 16.05),
     }
     grid = [round(8.0 + i * 0.032, 3) for i in range(int(8.1 / 0.032) + 1)]
     views = b"".join(
@@ -976,7 +932,7 @@ def test_frozen_meta_origin_t_anchor_corrected_padded_round(tmp_path):
         "round_dir": str(round_dir),
         "alignment": {
             "method": "index_t0_epoch+xcorr_verify", "accepted": True,
-            "t0_epoch_from_index": 0.0,   # 锚=0 → 帧域即 epoch 秒
+            "t0_epoch_from_index": 0.0,
         },
     }), encoding="utf-8")
 
@@ -1003,23 +959,16 @@ def test_frozen_meta_origin_t_anchor_corrected_padded_round(tmp_path):
 
     corrected = build({
         "targets": meta_targets,
-        "t_start": 8.0,        # rounds_index 轮起点（带 2s 局前垫）
-        "origin_t": 10.0,      # 锚校正：canonical 10000ms − 锚 0s
+        "t_start": 8.0,
+        "origin_t": 10.0,
     })
-    # origin_t 被消费（不是 t_start=8.0）
     assert corrected["video_time_mapping"]["source_pts_origin_ms"] == 10000.0
     kills = sorted(
         event["start_ms"] for event in corrected["event_bundle"]["events"]
         if event["event_kind"] == "kill")
-    # 窗内 kill = 真实击杀：11.3 / 12.0 / 15.9 → 11300/12000/15900ms；
-    # 局前残留自然收尾 9.99（→9990，窗外）与局末存活段 16.05（→16050，窗外）
-    # 不混入。
     assert kills == [11300, 12000, 15900]
     assert corrected["safe_summary"]["event_counts"]["kill"] == 3
 
-    # origin_t 缺失（旧 cleaner/worker 产物）→ 回退 t_start=8.0：窗整体偏早
-    # 2s——残留自然收尾 9.99 误判 kill（→11990），局末真实击杀 15.9 丢窗外
-    # （→17900）。
     legacy = build({"targets": meta_targets, "t_start": 8.0})
     assert legacy["video_time_mapping"]["source_pts_origin_ms"] == 8000.0
     kills_legacy = sorted(
@@ -1039,7 +988,7 @@ def test_index_round_file_fallback_retired_fail_closed(tmp_path):
     assert "frozen_round_meta" in parameters
 
     shared = tmp_path / "shared" / "rounds_index.json"
-    round_dir = tmp_path / "renamed-frozen-copy"  # basename 必然不匹配索引 sources
+    round_dir = tmp_path / "renamed-frozen-copy"
     _write_local_sidecars(
         round_dir,
         frames_name="round_01.jsonl",
@@ -1054,13 +1003,10 @@ def test_index_round_file_fallback_retired_fail_closed(tmp_path):
     limitations = result["limitations"]
     assert "rounds_index_missing_addr_dedup_identity" in limitations
     assert "lives_unavailable_whole_round_window" in limitations
-    # 身份来自整轮兜底（addr 0/100 -> tid 0/1），不是索引条目的 tid 7；
-    # origin 回落轮帧首帧 t（0.032s），不是索引条目的 55.5s。
     assert _track_keys(result) == {"target.0.position", "target.1.position"}
     assert result["video_time_mapping"]["source_pts_origin_ms"] == pytest.approx(32.0)
 
 
-# ---------- [rb P1-5 2026-10-11] JSONL 坏行不再静默丢（记 limitation） ----------
 
 
 def test_malformed_jsonl_lines_surface_as_limitations(tmp_path):
@@ -1068,7 +1014,6 @@ def test_malformed_jsonl_lines_surface_as_limitations(tmp_path):
     limitations 必须出现对应 cause 码——坏行时段与真死亡间隙可区分。"""
     round_dir = tmp_path / "ext-malformed-jsonl"
     _write_single_target_sidecars(round_dir, (4000.0, 10.0, 0.0))
-    # 各注入一行坏 JSON（不影响其余行解析）。
     frames_path = round_dir / "round.jsonl"
     frames_path.write_bytes(
         b'{"ev": "frame", "t": 0.001, "targets": []}\n{BROKEN\n'
@@ -1100,7 +1045,6 @@ def test_clean_jsonl_produces_no_malformed_limitations(tmp_path):
 
 
 
-# ---------- [perf P0-2 2026-10-11] 投影内循环优化与旧实现逐位等价 ----------
 
 
 def _write_randomized_sidecars(round_dir: Path, seed: int = 20261011) -> dict:
@@ -1113,14 +1057,12 @@ def _write_randomized_sidecars(round_dir: Path, seed: int = 20261011) -> dict:
     dt = 1.0 / 60.0
     frame_count = 240
     view_t = [round(i * dt, 6) for i in range(frame_count)]
-    # 注入一个重复 t（非单调帧）与一个窗外帧。
     view_t.insert(50, view_t[50])
     view_t.append(999.0)
 
     target_count = 5
     lives_meta = []
     for tid in range(target_count):
-        # 每目标 3 条生命，含生命间死亡间隙。
         lives = []
         seg = (frame_count * dt) / 5.0
         for k in range(3):
@@ -1148,7 +1090,6 @@ def _write_randomized_sidecars(round_dir: Path, seed: int = 20261011) -> dict:
                 x, y, z = world_at(tid, t)
                 targets.append([tid * 16, x, y, z])
         frames_lines.append(json.dumps({"ev": "frame", "t": t, "targets": targets}))
-    # 随机相机：yaw/pitch 变化（覆盖 wrap/pitch 门）。
     views_lines = []
     for i, t in enumerate(view_t):
         yaw = math.degrees(-0.6 + (i % 97) / 97.0 * 1.2)
@@ -1167,7 +1108,6 @@ def _write_randomized_sidecars(round_dir: Path, seed: int = 20261011) -> dict:
         "\n".join(views_lines) + "\n", encoding="utf-8")
     (round_dir / "inputs_01.jsonl").write_text(
         "\n".join(inputs_lines) + "\n", encoding="utf-8")
-    # bb 只覆盖前半窗 → 后半窗走兜底半径（target_radius_measurement_unavailable）。
     (round_dir / "bb.json").write_text(json.dumps({
         "challenges": [{"window_t": [0.0, frame_count * dt / 2.0], "bots": [
             {"character": {"bb": {"radius": 45.0}}}
@@ -1220,7 +1160,6 @@ def test_projection_loop_matches_pre_optimization_reference(tmp_path):
         frozen_round_meta=frozen,
     )
 
-    # ---- 参考实现 = 优化前循环逐字同构 ----
     positions, first_frame_t = _load_round_target_positions(
         round_dir, 1, "round.jsonl",
     )
@@ -1322,7 +1261,6 @@ def test_projection_loop_matches_pre_optimization_reference(tmp_path):
         got = result["local_samples"].get(f"target.{tid}.position")
         assert got == track[tid], f"target {tid} samples diverged"
     assert result["limitations"] == dedup_first_occurrence(limitations)
-    # 覆盖率哨兵：随机夹具必须真的踩到视锥/兜底/非单调 limitation。
     assert "target_outside_frustum_skipped" in result["limitations"]
     assert "target_radius_measurement_unavailable" in result["limitations"]
     assert "non_monotonic_frame_pts" in result["limitations"]

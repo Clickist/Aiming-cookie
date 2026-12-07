@@ -11,23 +11,10 @@ from .worker_source_validation import (
 )
 
 
-# ---- 纵深防御：无效几何样本过滤（第二道防线）----
-# producer（kovaak_tracker.telemetry_signals.project_world_to_viewport）对贴近
-# 视锥边界的靶子会投影出爆炸像素坐标（tan(dyaw) 无界，实测 x 百万级）且无标记
-# 进入下游；源头修复（视锥门 + 丢弃）在 producer。这里保证即使爆炸/非法坐标
-# 漏过源头，也在装进分析器 payload 前被剔除并计数：tracking_analysis._points
-# 对非有限值 raise，会让整场分析 fail-closed 而不是降级。
-# 合理界 = 画布 1920x1080 外扩固定保守余量 _OFFSCREEN_MARGIN_PX：游戏内可见
-# 靶半径最大数百 px，1000px 外扩不会误伤任何合法样本；爆炸投影（百万级）
-# 相对几千 px 的界必然全拦。
 _CANVAS_WIDTH_PX = 1920
 _CANVAS_HEIGHT_PX = 1080
 _OFFSCREEN_MARGIN_PX = 1000
 NONFINITE_OR_OFFSCREEN_SAMPLES_FILTERED = "nonfinite_or_offscreen_samples_filtered"
-# bb.json 缺失时 producer 的兜底采样帧记 visible_radius=None（缺测；通道域半径
-# 仍是有限常数）。switching 分析器以 require_radius=True 解析目标轨道，对非
-# 有限半径 raise——装样侧先剔除缺测样本并计数（可观测），避免从「兜底假数」
-# 恶化成「解析报错拖垮整场」。
 MISSING_RADIUS_SAMPLES_FILTERED = "missing_radius_samples_filtered"
 
 
@@ -135,109 +122,6 @@ def _raw_left_button_rising_edges(
             })
         previous_pressed = pressed
     return click_events
-
-
-def _target_switching_episode_tracks(
-    visual_result: Mapping[str, object],
-    episode_result: Mapping[str, object],
-    *,
-    analysis_ref: str,
-) -> list[dict]:
-    """Expose only child-projected local target episodes to the composer."""
-    if (
-        episode_result.get("schema_version") != "visual_target_episode_artifact.v1"
-        or episode_result.get("status") not in {"available", "partial"}
-    ):
-        raise ValueError("target switching episodes are unavailable")
-    summaries = visual_result.get("track_summaries")
-    local_samples = visual_result.get("local_samples")
-    if not isinstance(summaries, list) or not isinstance(local_samples, Mapping):
-        raise ValueError("target switching episode samples are unavailable")
-    tracks = []
-    for summary in summaries:
-        if not isinstance(summary, Mapping):
-            raise ValueError("target switching episode summary is invalid")
-        track_ref = summary.get("track_ref")
-        match = re.fullmatch(
-            re.escape(f"{analysis_ref}:target-track:") + r"([1-9][0-9]*)",
-            track_ref,
-        ) if isinstance(track_ref, str) else None
-        samples = local_samples.get(f"target.{match.group(1)}.position") if match else None
-        if (
-            match is None
-            or not isinstance(samples, list)
-            or not samples
-            or summary.get("observation_source") != "event_local_target_episode"
-        ):
-            raise ValueError("target switching episode is invalid")
-        normalized_samples = []
-        for sample in samples:
-            if not isinstance(sample, Mapping):
-                raise ValueError("target switching episode sample is invalid")
-            canonical_time = sample.get("canonical_time_ms")
-            if (
-                isinstance(canonical_time, bool)
-                or not isinstance(canonical_time, int)
-            ):
-                raise ValueError("target switching episode sample time is invalid")
-            normalized_samples.append({
-                "canonical_time_ms": canonical_time,
-                "x": sample.get("x"),
-                "y": sample.get("y"),
-                "visible_radius": sample.get("visible_radius"),
-                "confidence": sample.get("confidence"),
-            })
-        tracks.append({
-            "track_ref": f"{analysis_ref}:target-track:{match.group(1)}",
-            "episode_observable": True,
-            "samples": normalized_samples,
-        })
-    return tracks
-
-
-def _target_switching_stats_kills(
-    *,
-    analysis_ref: str,
-    snapshot: Mapping[str, object],
-    parsed_stats: object,
-) -> list[dict]:
-    """Project parsed Stats kills without any target association."""
-    window = snapshot.get("canonical_time_window")
-    sources = snapshot.get("sources")
-    stats_source = sources.get("stats") if isinstance(sources, Mapping) else None
-    if not isinstance(window, Mapping) or not isinstance(stats_source, Mapping):
-        raise ValueError("target switching Stats source context is unavailable")
-    start_ms = window.get("start_ms")
-    end_ms = window.get("end_ms")
-    source_ref = stats_source.get("artifact_ref")
-    if (
-        isinstance(start_ms, bool)
-        or not isinstance(start_ms, int)
-        or isinstance(end_ms, bool)
-        or not isinstance(end_ms, int)
-        or end_ms <= start_ms
-        or not isinstance(source_ref, str)
-        or not source_ref
-    ):
-        raise ValueError("target switching Stats source context is invalid")
-    kills = getattr(parsed_stats, "kills", None)
-    if kills is None or not hasattr(kills, "iterrows"):
-        raise ValueError("target switching Stats kill rows are unavailable")
-    projected = []
-    for row_index, (_, row) in enumerate(kills.iterrows(), 1):
-        try:
-            time_ms = start_ms + int(round(float(row["time_s"]) * 1000))
-            kill_index = int(row["Kill #"])
-        except (KeyError, TypeError, ValueError, OverflowError):
-            continue
-        if start_ms <= time_ms < end_ms and kill_index > 0:
-            projected.append({
-                "event_ref": f"{analysis_ref}:event:stats-kill:{row_index}",
-                "time_ms": time_ms,
-                "kill_index": kill_index,
-                "source_ref": source_ref,
-            })
-    return projected
 
 
 def _build_validated_outcome_association(
@@ -412,9 +296,6 @@ def run_dynamic_clicking_analysis(
             worker._read_frozen_source_bytes("raw_input", trace),
         )
     else:
-        # 遥测-only 运行（无 raw input trace）：从冻结的外部遥测 inputs 旁车
-        # 合成等价点击锚输入；不可用时落 unavailable 语义的 ValueError，由
-        # worker 分支降级 outcome_only（受控），不让整场分析 crash。
         from .telemetry_input_adapter import telemetry_mouse_trace_points
 
         trace_points, telemetry_limitations = telemetry_mouse_trace_points(snapshot)
@@ -452,13 +333,8 @@ def run_dynamic_clicking_analysis(
         match = re.fullmatch(r"target\.([A-Za-z0-9_-]+)\.position", str(sample_key))
         if match is None or not isinstance(samples, list):
             continue
-        # 纵深防御：爆炸/非法坐标样本在进入分析器前剔除并计数（见模块头注释）。
         valid_samples, track_filtered = _partition_valid_geometry_samples(samples)
         filtered_invalid_samples += track_filtered
-        # 空样本轨道（遥测旁车对窗外生命期声明的 tid 保持 0 样本，或样本全被
-        # 几何过滤）无几何可分析；跳过以对齐 switching 家族先例，避免分析器
-        # 对空 samples 抛错导致整族 unavailable。全空时 tracks=[]，分析器仍
-        # 照常产出 outcome 类结果。
         if not valid_samples:
             continue
         track_ref = f"{analysis_ref}:target-track:{match.group(1)}"
@@ -480,8 +356,6 @@ def run_dynamic_clicking_analysis(
     visual_quality = dict(visual_result.get("quality") or {})
     if filtered_invalid_samples:
         _mark_samples_filtered(visual_quality)
-    # 遥测合成轨迹的来源/坏行跳过标注是 provenance：合进质量输入再调分析器，
-    # 下游 result/metric/overview 才能继承；绝不与原生 Raw Input 轨迹无声混同。
     for limitation in telemetry_limitations:
         _mark_quality_limitation(visual_quality, limitation)
     signal_bundle = visual_result.get("signal_bundle")
@@ -508,8 +382,6 @@ def run_dynamic_clicking_analysis(
 
 
 _MULTI_TARGET_MIN_TRACK_SAMPLES = 200
-# 样本数低于该阈值的轨道是路过/半遮挡噪声片段（如 34/65/128 样本轨），
-# 多目标场景下不进入分析；单轨道输入不受影响（保持 v1 行为）。
 
 
 def _tracking_identity_limitations(
@@ -704,8 +576,6 @@ def _tracking_player_motion_inputs(
             "x": focal_px * math.tan(math.radians(yaw_deg)),
             "y": focal_px * math.tan(math.radians(pitch_deg)),
         }
-        # codec 只校验时间戳非递减（按钮沿可与移动同毫秒），而分析器要求严格
-        # 递增；角位置是窗内累计量，同毫秒保留最后一个点（含该毫秒全部位移）。
         if samples and samples[-1]["canonical_time_ms"] == time_ms:
             samples[-1] = entry
         else:
@@ -729,7 +599,6 @@ def _continuous_tracking_track_payload(
     player_motion_samples: list | None,
 ) -> dict:
     """Build the unchanged single-track analyzer input for one target track."""
-    # 纵深防御：爆炸/非法坐标样本在进入分析器前剔除并计数（见模块头注释）。
     valid_target_samples, filtered_invalid_samples = (
         _partition_valid_geometry_samples(target_samples)
     )
@@ -776,10 +645,6 @@ def _continuous_tracking_track_payload(
         "comparison": None,
     }
     if player_motion_samples is not None:
-        # S3 装样缝：fused raw input trace 的 px 域准星运动样本（可选增强，
-        # 供分析器的 crosshair_velocity/频谱/修正线性插值）。键缺席时分析器
-        # 行为与既有逐字节不变；player_motion_status 保持既有 unavailable
-        # 语义（error/on_target 几何仍钉死中心）。
         payload["player_motion_samples"] = player_motion_samples
     return payload
 
@@ -1070,9 +935,6 @@ def run_continuous_tracking_analysis(
     if not isinstance(local_samples, Mapping):
         raise ValueError("continuous tracking visual samples are unavailable")
     crosshair_samples = local_samples.get("crosshair.position")
-    # 空样本轨道（窗外生命期声明的 tid 保持 0 样本）先滤除：全空时落到下方
-    # "requires one unambiguous target track" 的受控 ValueError（outcome_only
-    # 降级），而不是在分析器内 crash。语义对齐 switching 家族先例。
     target_tracks = [
         (match.group(1), samples)
         for sample_key, samples in local_samples.items()
@@ -1102,13 +964,9 @@ def run_continuous_tracking_analysis(
         else None
     )
     quality = visual_result.get("quality") or {}
-    # S3 装样缝：一次性取准星运动样本（缺件 {} → payload 键缺席，行为不变）。
     player_motion_inputs = _tracking_player_motion_inputs(job, visual_result, window)
 
     if len(target_tracks) > 1:
-        # 多目标路径：噪声过滤（样本数阈值见常量注释），逐轨校验后独立分析。
-        # 汇总语义（union 时间占比 / 时长加权误差 / 逐轨事实不合并）见
-        # aggregate_continuous_tracking_multi_target_v1 的 docstring。
         candidates = [
             (track_id, samples)
             for track_id, samples in sorted(target_tracks, key=lambda item: str(item[0]))
@@ -1119,9 +977,9 @@ def run_continuous_tracking_analysis(
             track_ref = f"{analysis_ref}:target-track:{track_id}"
             summary = summaries.get(track_ref)
             if not isinstance(summary, Mapping):
-                continue  # 未验证轨道不进入多目标分析
+                continue
             if _tracking_identity_limitations(visual_result, summary):
-                continue  # 身份歧义轨道剔除，保留干净轨道
+                continue
             analyzable.append((track_ref, target_samples, summary))
         if not analyzable:
             raise ValueError("continuous tracking requires one unambiguous target track")
@@ -1191,78 +1049,6 @@ def run_continuous_tracking_analysis(
     return result
 
 
-def run_target_switching_analysis(
-    job: dict,
-    visual_result: Mapping[str, object],
-    episode_result: Mapping[str, object],
-    parsed_stats: object,
-) -> dict:
-    """Adapt reviewed local episodes into a target-switching analysis."""
-    from kovaak_tracker.target_switching_analysis import (
-        analyze_target_switching_v1,
-        build_switching_chains_from_stats_kills_v1,
-    )
-
-    snapshot = job.get("input_snapshot")
-    if not isinstance(snapshot, Mapping):
-        raise ValueError("target switching input snapshot is unavailable")
-    analysis_ref = f"analysis:{job['id']}"
-    window = snapshot.get("canonical_time_window")
-    resolution = snapshot.get("scenario_resolution")
-    if (
-        visual_result.get("analysis_ref") != analysis_ref
-        or visual_result.get("canonical_time_window") != window
-        or not isinstance(window, Mapping)
-        or not isinstance(resolution, Mapping)
-    ):
-        raise ValueError("target switching visual result is bound to another analysis")
-    local_samples = visual_result.get("local_samples")
-    if not isinstance(local_samples, Mapping):
-        raise ValueError("target switching visual samples are unavailable")
-    crosshair_samples = local_samples.get("crosshair.position")
-    if not isinstance(crosshair_samples, list) or not crosshair_samples:
-        raise ValueError("target switching crosshair samples are unavailable")
-    target_tracks = _target_switching_episode_tracks(
-        visual_result,
-        episode_result,
-        analysis_ref=analysis_ref,
-    )
-    stats_kills = _target_switching_stats_kills(
-        analysis_ref=analysis_ref,
-        snapshot=snapshot,
-        parsed_stats=parsed_stats,
-    )
-    episodes = build_switching_chains_from_stats_kills_v1(
-        analysis_ref=analysis_ref,
-        canonical_time_window=window,
-        crosshair_samples=crosshair_samples,
-        target_tracks=target_tracks,
-        stats_kills=stats_kills,
-    )
-    quality = dict(visual_result.get("quality") or {})
-    enabled_families = [
-        "target_switching" if family == "switching" else family
-        for family in quality.get("enabled_metric_families") or []
-    ]
-    quality["enabled_metric_families"] = sorted(set(enabled_families))
-    return analyze_target_switching_v1({
-        "schema_version": "target_switching_input.v1",
-        "analysis_ref": analysis_ref,
-        "canonical_time_window": dict(window),
-        "scenario_resolution": dict(resolution),
-        "visual_quality": quality,
-        "target_tracks": target_tracks,
-        "crosshair_samples": crosshair_samples,
-        "source_signal_bundle": visual_result.get("signal_bundle"),
-        "source_sample_sets": visual_result.get("sample_sets"),
-        "stats_kills": stats_kills,
-        "episodes": episodes,
-        "comparison": None,
-    })
-
-
-# producer 的 canonical 映射（to_canonical_ms）经 source_pts_origin_ms 反推会带
-# 浮点 ulp 误差；权威击杀 ↔ 生命窗终点配对允许的量化容差。
 _TELEMETRY_LIFE_MATCH_TOLERANCE_MS = 2
 
 
@@ -1379,7 +1165,6 @@ def _telemetry_switching_inputs(
     def to_ms(source_t: float) -> int:
         return start_ms + int(round((source_t - origin_t) * 1000.0))
 
-    # 冻结 meta 的生命窗（producer 的身份来源，同源不回读共享索引）。
     lives_by_tid: dict[int, list[tuple[float, float]]] = {}
     for item in meta.get("targets") or []:
         if not isinstance(item, Mapping):
@@ -1426,7 +1211,6 @@ def _telemetry_switching_inputs(
             if abs(to_ms(life_end) - death_ms) <= _TELEMETRY_LIFE_MATCH_TOLERANCE_MS
         ]
         if len(matches) != 1:
-            # 权威击杀必须唯一对齐一条生命窗（同源身份 + 时间双键）。
             raise ValueError("target switching kill has no unique life window")
         birth_ms, _ = matches[0]
         authoritative_kills.append({
@@ -1438,7 +1222,6 @@ def _telemetry_switching_inputs(
         })
     if not authoritative_kills:
         raise ValueError("target switching has no authoritative kills")
-    # 交叉验证：窗口内生命窗终点与 kill 事件 1:1（超时/截断/篡改 fail-closed）。
     expected_deaths = sorted(
         to_ms(life_end)
         for windows in lives_by_tid.values()
@@ -1468,17 +1251,12 @@ def _telemetry_switching_inputs(
     filtered_invalid_samples = 0
     filtered_radius_samples = 0
     for track_id, samples in sorted(target_tracks, key=lambda item: str(item[0])):
-        # 纵深防御：爆炸/非法坐标样本在进入分析器前剔除并计数（见模块头注释）。
         valid_samples, track_filtered = _partition_valid_geometry_samples(samples)
         filtered_invalid_samples += track_filtered
-        # 纵深防御：bb 缺失兜底帧的 visible_radius=None（缺测）在 require_radius
-        # 解析前剔除并计数，避免解析 raise 拖垮整场（见 MISSING_RADIUS_SAMPLES_FILTERED 注释）。
         measured_samples, track_radius_filtered = (
             _partition_measured_radius_samples(valid_samples)
         )
         filtered_radius_samples += track_radius_filtered
-        # 空样本轨道（窗内从不可见，如始终在相机后方，或样本全被几何过滤）
-        # 无几何可分析；它的生命窗仍参与候选可见性（target_lives）。
         if measured_samples:
             tracks.append({
                 "track_ref": f"{analysis_ref}:target-track:{track_id}",
@@ -1524,8 +1302,6 @@ def _telemetry_switching_inputs(
         "source_signal_bundle": visual_result.get("signal_bundle"),
         "source_sample_sets": visual_result.get("sample_sets"),
         "viewport_fov_deg": viewport_fov_deg,
-        # P1-B 已知缺陷：inputs 沿（L_down 上升沿）丢失 ~90%，首发相关指标
-        # 只做占位 + 数据质量标注（registry: metric:first_shot_error 不承诺数值）。
         "click_anchor_status": "unreliable",
         "comparison": None,
     }

@@ -27,7 +27,6 @@ from webapp.backend import config, external_telemetry_ingest as ingest
 from webapp.backend import external_telemetry_store as store, file_store
 from webapp.backend.app import app
 
-# ---------------------------------------------------------------- frozen set
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_FROZEN_ROOT = _REPO_ROOT.parent / "FPSAimTrainer" / "analysis" / "external" / "cleaned"
@@ -46,8 +45,6 @@ requires_frozen = pytest.mark.skipif(
     reason="frozen cleaned/ tree not available (set EXTERNAL_TELEMETRY_FROZEN_ROOT)",
 )
 
-# D4 pins: session_quant_0830.md 逐局表（官方 .perf 六局）与当前冻结 cleaned/
-# 独立重算值（numpy 线性插值口径）。|imported − pin| ≤ 0.001s。
 T2K_P50_PINS = {
     1: 0.8776,
     2: 0.5256,
@@ -57,7 +54,6 @@ T2K_P50_PINS = {
     9: 2.1577,
 }
 SESSION_QUANT_MD_P50 = {1: 0.877, 2: 0.526, 3: 0.565, 4: 0.558, 5: 0.563, 9: 2.158}
-# D5 pins: crosscheck_0830_report.json 六局的 .perf start_unix（挑战窗起点）。
 CROSSCHECK_START_UNIX = {
     1: 1788030324.0,
     2: 1788030863.0,
@@ -105,7 +101,6 @@ def _tree_snapshot(root: Path) -> dict[str, tuple[int, int]]:
     return snapshot
 
 
-# ----------------------------------------------------------------- synthetic
 
 def _frame_line(t: float, tr: float, targets: str = "[]") -> str:
     return json.dumps({"ev": "frame", "t": t, "tr": tr, "targets": json.loads(targets)})
@@ -223,7 +218,6 @@ def cleaned_tree(tmp_path: Path) -> Path:
     return make_cleaned_tree(tmp_path)
 
 
-# ------------------------------------------------------------ D1/D2/D3 core
 
 def test_full_backfill_imports_every_round_once_and_keeps_watch_root_read_only(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
@@ -235,7 +229,6 @@ def test_full_backfill_imports_every_round_once_and_keeps_watch_root_read_only(
     watcher = _watcher(root)
     summary = watcher.scan_once()
 
-    # 2 个可导入轮（batch index 覆盖 + late orphan）；v2 假 index 同 scan 被 fail-closed。
     assert summary["imported"] == 2 and summary["failed"] == 0
     assert summary["rejected"] == 1 and summary["skipped"] == 0
     runs = _ledger_runs()
@@ -244,7 +237,6 @@ def test_full_backfill_imports_every_round_once_and_keeps_watch_root_read_only(
         meta = store.load_meta(str(entry["external_run_id"]))
         assert meta is not None
         assert (config.DATA_ROOT / meta["frames_path"]).is_file()
-    # watch root untouched (read-only upstream contract).
     assert _tree_snapshot(root) == before
 
 
@@ -266,7 +258,7 @@ def test_rescan_is_fully_idempotent_and_byte_flip_creates_content_revision(
 
     round_file = root / "batch" / "target_poll_out_0101_010203" / "round_01.jsonl"
     payload = round_file.read_bytes()
-    round_file.write_bytes(payload[:-2] + b'\n')  # 重洗同轮：内容变化，身份不变
+    round_file.write_bytes(payload[:-2] + b'\n')
     revised = watcher.scan_once()
     assert revised["revised"] == 1 and revised["imported"] == 0
 
@@ -294,13 +286,11 @@ def test_mapping_fields_and_tid_identity_survive_import(
     target = meta["targets"][0]
     assert target["tid"] == 0 and target["addr_hex"] == "0x280629220e0"
     assert target["n_lives"] == 2 and len(target["lives"]) == 2
-    assert target["target_path_length_cm"] == 0.0  # 目标路径 *_cm 命名，与输入侧 path_length 区分
+    assert target["target_path_length_cm"] == 0.0
     assert meta["time"]["epoch_anchor"]["method"] == "filename_wallclock"
     assert meta["time"]["epoch_anchor"]["epoch_start_est"] > 0
-    # tid 在轮内唯一；身份三元组 = (source_file, round, tid)。
     tids = [target["tid"] for target in meta["targets"]]
     assert len(tids) == len(set(tids))
-    # anchor: 0101_010203 → 本地 1 月 1 日 01:02:03（当年）。
     import datetime
     expected = datetime.datetime(datetime.datetime.now().year, 1, 1, 1, 2, 3).timestamp()
     assert abs(meta["time"]["epoch_anchor"]["epoch_start_est"] - expected) < 1.0
@@ -314,11 +304,10 @@ def test_t2k_rollup_matches_independent_computation(
     source_dir = root / "s" / "target_poll_out_0101_010203"
     source_dir.mkdir(parents=True)
     (source_dir / "round_01.jsonl").write_bytes(_round_payload())
-    # T2K 口径（session_quant 对拍）：窗内出生且 death < 窗末的 life；窗末存活=timeout。
     lives = [
         {"t_start": 900.0, "t_end": 900.4, "n": 5, "path": 0.0},
-        {"t_start": 900.4, "t_end": 901.1, "n": 5, "path": 0.0},  # >0.5s
-        {"t_start": 901.1, "t_end": 901.201, "n": 5, "path": 0.0},  # 窗末存活 → timeout
+        {"t_start": 900.4, "t_end": 901.1, "n": 5, "path": 0.0},
+        {"t_start": 901.1, "t_end": 901.201, "n": 5, "path": 0.0},
     ]
     targets = [{
         "tid": 0, "addr_hex": "0x1", "motion": "static",
@@ -331,13 +320,12 @@ def test_t2k_rollup_matches_independent_computation(
 
     meta = _meta_for("target_poll_out_0101_010203.jsonl|1|s")
     t2k = meta["rollups"]["t2k"]
-    assert t2k["n"] == 2  # 第三个 life 仍在窗末存活 → timeout，不入分布
+    assert t2k["n"] == 2
     assert abs(t2k["p50"] - 0.55) <= 0.001
     assert meta["counts"]["timeouts"] == 1 and meta["counts"]["deaths"] == 2
     assert abs(meta["counts"]["timeout_rate"] - 1 / 3) <= 1e-6
 
 
-# ------------------------------------------------- integration (frozen set)
 
 def expected_frozen_round_count(root: Path) -> int:
     """Index-covered rounds + index-less orphan round files, per upstream layout."""
@@ -365,7 +353,6 @@ def test_d1_full_backfill_of_frozen_cleaned_tree(
 ) -> None:
     monkeypatch.setattr(config, "DATA_ROOT", tmp_path / "data")
     expected = expected_frozen_round_count(FROZEN_ROOT)
-    # 冻结集钉死：69 个 index 覆盖轮 + 5 个无 index 验证轮（再演进需重钉）。
     assert expected == 93, "frozen cleaned/ tree changed; re-pin DoD expectations"
     before = _tree_snapshot(FROZEN_ROOT)
     watcher = _watcher(FROZEN_ROOT)
@@ -378,7 +365,7 @@ def test_d1_full_backfill_of_frozen_cleaned_tree(
     for key, entry in runs.items():
         meta = store.load_meta(str(entry["external_run_id"]))
         assert meta is not None and (config.DATA_ROOT / meta["frames_path"]).is_file()
-    assert _tree_snapshot(FROZEN_ROOT) == before  # watch 根零变化
+    assert _tree_snapshot(FROZEN_ROOT) == before
 
 
 @requires_frozen
@@ -409,7 +396,6 @@ def test_d3_mapping_spot_checks_on_frozen_tree(
     assert top["targets"][0]["n_lives"] == 83
     night = _meta_for("target_poll_out_0830_030352.jsonl|3|night_0830_fixed")
     assert night["targets"][0]["n_lives"] == 84
-    # 同 (source, round) 双 index 目录 → 身份不同、内容各自成立。
     assert night["external_run_id"] != top["external_run_id"]
 
     morning = _meta_for("target_poll_out_0830_094655.jsonl|1|morning_0830")
@@ -430,7 +416,6 @@ def test_d4_t2k_rollups_match_session_quant_pins(
         meta = _meta_for(f"target_poll_out_0830_030352.jsonl|{round_number}|cleaned")
         p50 = meta["rollups"]["t2k"]["p50"]
         assert p50 == pytest.approx(pin, abs=0.001), f"round {round_number}"
-        # 与 session_quant_0830.md 逐局表对拍（±0.001s 舍入容差）。
         assert p50 == pytest.approx(SESSION_QUANT_MD_P50[round_number], abs=0.001)
     round9 = _meta_for("target_poll_out_0830_030352.jsonl|9|cleaned")
     assert round9["counts"]["timeouts"] == 6
@@ -441,7 +426,6 @@ def test_d5_coarse_pairing_matches_perf_rounds_and_leaves_others_unpaired(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     monkeypatch.setattr(config, "DATA_ROOT", tmp_path / "data")
-    # 官方 .perf 六局的 KovaaK run 窗（挑战窗起点=文件名锚 ±1s 求交的期望值）。
     for offset, (round_number, start_unix) in enumerate(CROSSCHECK_START_UNIX.items()):
         start_ms = start_unix * 1000.0
         file_store.write_json(f"runs/{901 + offset}/meta.json", {
@@ -464,7 +448,6 @@ def test_d5_coarse_pairing_matches_perf_rounds_and_leaves_others_unpaired(
         assert pairing["pair_confidence"] == "coarse", f"round {round_number}"
         assert expected_run_id in pairing["matched_run_ids"]
         assert pairing["perf_official"]["scenario_name"] == PERF_ROUND_SCENARIOS[round_number]
-    # 无官方 .perf 的轮（6/7/8）与 validation 轮保持未配对，不报错。
     for key in (
         "target_poll_out_0830_030352.jsonl|6|cleaned",
         "target_poll_out_0830_030352.jsonl|7|cleaned",
@@ -472,65 +455,67 @@ def test_d5_coarse_pairing_matches_perf_rounds_and_leaves_others_unpaired(
         "round_01.jsonl|0|validation_static_1wall6targets_001352",
     ):
         assert _meta_for(key)["pairing"]["matched_run_ids"] == []
-    # 官方名 vs auto-label：round1 agree（beanClick），round2 disagree（top-1 可错）。
     agree = _meta_for("target_poll_out_0830_030352.jsonl|1|cleaned")["pairing"]["label_agreement"]
     disagree = _meta_for("target_poll_out_0830_030352.jsonl|2|cleaned")["pairing"]["label_agreement"]
     assert agree == "agree" and disagree == "disagree"
 
 
-@requires_frozen
 def test_d6_label_passthrough_is_field_exact_and_never_touches_overrides(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     monkeypatch.setattr(config, "DATA_ROOT", tmp_path / "data")
     overrides_path = config.DATA_ROOT / "config" / "scenario-overrides.json"
-    _watcher(FROZEN_ROOT).scan_once()
+    root = tmp_path / "cleaned"
+    indexed_dir = root / "batch" / "target_poll_out_0101_010203"
+    indexed_dir.mkdir(parents=True)
+    (indexed_dir / "round_01.jsonl").write_bytes(_round_payload(t0=900.0))
+    (indexed_dir / "round_02.jsonl").write_bytes(_round_payload(t0=905.0))
+    _write_index(
+        root / "batch" / "rounds_index.json",
+        rounds=[
+            _index_entry(round_number=1, file="round_01.jsonl"),
+            _index_entry(
+                round_number=2, file="round_02.jsonl", t_start=905.0, t_end=906.2,
+            ),
+        ],
+    )
+    scenario = {
+        "status": "uncertain",
+        "label": "1w2ts reload",
+        "score": 0.573,
+        "coverage": 0.74,
+        "score_parts": {"count": 0.82},
+        "candidates": [],
+    }
+    _write_scenario(indexed_dir / "scenario.json", [{
+        "round": 1,
+        "round_file": "round_01.jsonl",
+        "scenario": scenario,
+    }])
 
-    passthrough = 0
-    pending = 0
-    saw_tie_group_missing = False
-    saw_tie_group_list = False
-    saw_uncertain = False
-    for key, entry in _ledger_runs().items():
-        meta = store.load_meta(str(entry["external_run_id"]))
-        assert meta is not None
-        proposal = meta["scenario_proposal"]
-        round_file = FROZEN_ROOT / str(meta["origin"]["round_file"])
-        scenario_path = round_file.parent / "scenario.json"
-        if not scenario_path.is_file():
-            # 0901 起导入器对无 scenario.json 的轮也会生成行为提案
-            # （label/score/margin/coverage/score_parts）；旧冻结 meta 保持裸
-            # pending。两者均合法——本用例核心不变量是「不触碰 override」。
-            assert proposal == {"source": "pending"} or (
-                "label" in proposal and "score" in proposal
-            )
-            pending += 1
-            continue
-        source = json.loads(scenario_path.read_text(encoding="utf-8"))
-        # orphan 轮的 origin.round 是合成值：round_file 名优先，round 号仅兜底。
-        file_name = Path(round_file).name
-        round_entry = next(
-            (item for item in source["rounds"] if item.get("round_file") == file_name),
-            None,
-        )
-        if round_entry is None:
-            round_entry = next(
-                item for item in source["rounds"] if item.get("round") == meta["origin"]["round"]
-            )
-        for field, value in round_entry["scenario"].items():
-            assert proposal[field] == value, f"{key}: field {field}"
-        assert proposal["generator"] == source["generator"]
-        assert proposal["generated_at"] == source["generated_at"]
-        assert proposal["source"] == "scenario.json"
-        passthrough += 1
-        saw_uncertain = saw_uncertain or proposal.get("status") == "uncertain"
-        # tie_group 各态（当前冻结集：缺失 12 + 非空列表 50；历史数据另有 null/[]）。
-        saw_tie_group_missing = saw_tie_group_missing or "tie_group" not in proposal
-        saw_tie_group_list = saw_tie_group_list or isinstance(proposal.get("tie_group"), list)
-    assert passthrough + pending == 93
-    assert pending == 31  # 030352 9 + verify0831 3 + 0901 四个会话（2021/2132/2156/2359）共 19 轮无 scenario.json（每次录制会话都会增长，长期应改为固定夹具）
-    assert saw_uncertain and saw_tie_group_missing and saw_tie_group_list
-    assert not overrides_path.exists()  # proposal-only：绝不写 scenario-overrides.json
+    no_sidecar_dir = root / "without_scenario_sidecar"
+    no_sidecar_dir.mkdir()
+    (no_sidecar_dir / "round_01.jsonl").write_bytes(_round_payload(t0=910.0))
+
+    summary = _watcher(root).scan_once()
+
+    assert summary["imported"] == 3 and summary["failed"] == 0
+    proposal = _meta_for("target_poll_out_0101_010203.jsonl|1|batch")["scenario_proposal"]
+    assert proposal == {
+        **scenario,
+        "generator": "scenario_meta.py label",
+        "generated_at": "2026-08-30T04:26:27",
+        "source": "scenario.json",
+    }
+    assert "tie_group" not in proposal
+    assert _meta_for(
+        "target_poll_out_0101_010203.jsonl|2|batch",
+    )["scenario_proposal"] == {"source": "pending"}
+    assert _meta_for("round_01.jsonl|0|without_scenario_sidecar")[
+        "scenario_proposal"
+    ] == {"source": "pending"}
+    assert not (no_sidecar_dir / "scenario.json").exists()
+    assert not overrides_path.exists()
 
 
 @requires_frozen
@@ -556,7 +541,6 @@ def test_orphan_round_files_import_with_missing_index_issue(
     assert "missing_rounds_index" in meta["quality"]["known_issues"]
     assert meta["targets"] == [] and meta["rollups"]["t2k"]["n"] == 0
     assert meta["time"]["n_frames"] > 0 and meta["time"]["duration"] > 0
-    # 有场景旁车：proposal 照常透传。
     assert meta["scenario_proposal"]["label"] == "1wall 6targets small"
 
 
@@ -584,7 +568,6 @@ def test_orphan_rescan_does_not_duplicate_content_already_imported_via_index(
     index_meta = _meta_for("target_poll_out_0101_010203.jsonl|1|batch")
     assert index_meta["targets"], "index 路径必须带完整 target 元数据"
 
-    # 覆写式 index：下一次 finalize 只含别的会话 → 本轮失去索引覆盖，变孤儿。
     (root / "batch" / "rounds_index.json").unlink()
     second = watcher.scan_once()
 
@@ -595,7 +578,6 @@ def test_orphan_rescan_does_not_duplicate_content_already_imported_via_index(
     assert next(iter(runs.values()))["external_run_id"] == index_meta["external_run_id"]
 
 
-# ------------------------------------------------------------- D7 quality gates
 
 def _write_reorg_index(index_path: Path, reorg_audit: object,
                        survivor_check: object = None) -> None:
@@ -656,7 +638,7 @@ def test_short_respawn_merge_issue_follows_reorg_audit(
     assert "cleaner_short_respawn_merge" in _meta_for(key)["quality"]["known_issues"]
 
     monkeypatch.setattr(config, "DATA_ROOT", tmp_path / "data_legacy")
-    root = _reorg_tree(tmp_path, None)   # 旧 cleaner 产的 index：无 reorg_audit
+    root = _reorg_tree(tmp_path, None)
     assert _watcher(root).scan_once()["imported"] == 1
     assert "cleaner_short_respawn_merge" in _meta_for(key)["quality"]["known_issues"]
 
@@ -696,13 +678,11 @@ def test_unsupported_format_version_is_fail_closed(
     monkeypatch.setattr(config, "DATA_ROOT", tmp_path / "data")
     root = make_cleaned_tree(tmp_path)
     summary = _watcher(root).scan_once()
-    # 健全 index（batch+late orphan）正常导入；v2 index 整体 fail-closed。
     assert summary["imported"] == 2 and summary["rejected"] == 1
 
     rejected = [entry for entry in store.read_ledger().values()
                 if isinstance(entry, dict) and entry.get("status") == "rejected"]
     assert len(rejected) == 1 and rejected[0]["code"] == "unsupported_version"
-    # 不产 meta：badver 的轮没有任何 external 产物。
     runs = _ledger_runs()
     assert "target_poll_out_0102_010405.jsonl|1|badver" not in runs
     assert not any(
@@ -718,7 +698,6 @@ def test_degraded_frames_and_target_count_conflict_set_gate_flags(
     root = tmp_path / "cleaned"
     source_dir = root / "g" / "target_poll_out_0101_010203"
     source_dir.mkdir(parents=True)
-    # 89 好行 + 1 坏行 → 解析率 98.9% < 99% → degraded（继续导入，不丢弃）。
     (source_dir / "round_01.jsonl").write_bytes(_round_payload(n_frames=90, bad_last=True)[:-1] + b"{bad\n")
     _write_scenario(source_dir / "scenario.json", [{
         "round": 1, "round_file": "round_01.jsonl",
@@ -741,7 +720,6 @@ def test_degraded_frames_and_target_count_conflict_set_gate_flags(
     _watcher(root).scan_once()
     meta = _meta_for("target_poll_out_0101_010203.jsonl|1|g")
     assert meta["quality"]["gates"]["frames_readable"] == "degraded"
-    # 标签宣称 6 靶，index 只有 2 个 target → warn（暴露而非掩盖）。
     assert meta["quality"]["gates"]["target_count"] == "warn"
 
 
@@ -750,11 +728,10 @@ def test_unknown_target_count_knowledge_stays_unchecked(
 ) -> None:
     assert ingest.known_target_count("1wall 6targets small") == 6
     assert ingest.known_target_count("1wall5targets_pasu") == 5
-    assert ingest.known_target_count("1w2ts reload") is None  # 无官方数知识 → 不检查
+    assert ingest.known_target_count("1w2ts reload") is None
     assert ingest.known_target_count(None) is None
 
 
-# ----------------------------------------------------- proposal patch (late sidecar)
 
 def test_late_scenario_sidecar_patches_pending_proposal(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
@@ -766,7 +743,6 @@ def test_late_scenario_sidecar_patches_pending_proposal(
     meta = _meta_for("round_01.jsonl|0|late")
     assert meta["scenario_proposal"] == {"source": "pending"}
 
-    # scenario.json 后到（morning 实测滞后场景）→ 单字段 patch，身份不变。
     (root / "late" / "scenario.json").write_text(json.dumps({
         "generator": "scenario_meta.py label",
         "generated_at": "2026-08-30T09:57:57",
@@ -784,7 +760,6 @@ def test_late_scenario_sidecar_patches_pending_proposal(
     assert patched["scenario_proposal"]["label"] == "1w2ts reload"
     assert patched["scenario_proposal"]["score"] == 0.573
     assert patched["scenario_proposal"]["tie_group"] == []
-    # 再扫一遍不重复 patch。
     assert watcher.scan_once()["proposal_patches"] == 0
 
 
@@ -800,7 +775,6 @@ def test_import_never_writes_scenario_overrides(
     assert not (config.DATA_ROOT / "config" / "scenario-overrides.json").exists()
 
 
-# ------------------------------------------------- sidecars (SIDECARS.md v1)
 
 _ABSENT_SIDECAR = {"present": False, "sha256": None, "size": None}
 
@@ -871,9 +845,8 @@ def test_sidecar_import_freezes_copies_and_records_fingerprints(
             "size": len(payloads[name]),
         }
         frozen = config.DATA_ROOT / store.sidecar_path(meta1["external_run_id"], name)
-        assert frozen.read_bytes() == payloads[name]  # 原名冻结、字节一致
+        assert frozen.read_bytes() == payloads[name]
 
-    # round_02 无 views_02/inputs_02 → present=False；目录级共享件照记同一指纹。
     meta2 = _meta_for("target_poll_out_0101_010203.jsonl|2|batch")
     assert meta2["sidecars"]["views"] == _ABSENT_SIDECAR
     assert meta2["sidecars"]["inputs"] == _ABSENT_SIDECAR
@@ -891,7 +864,6 @@ def test_late_sidecars_freeze_without_content_revision(
     meta = _meta_for("target_poll_out_0101_010203.jsonl|1|batch")
     assert all(fp["present"] is False for fp in meta["sidecars"].values())
 
-    # 旁车后到（merge_channels 滞后于 cleaner）→ skip 轻路径补冻结，身份不变。
     source_dir = root / "batch" / "target_poll_out_0101_010203"
     payloads = _sidecar_payloads(1)
     for name, payload in payloads.items():
@@ -905,7 +877,6 @@ def test_late_sidecars_freeze_without_content_revision(
     frozen = config.DATA_ROOT / store.sidecar_path(refreshed["external_run_id"], "views_01.jsonl")
     assert frozen.read_bytes() == payloads["views_01.jsonl"]
 
-    # merge 重跑（bb.json 变化）→ 刷指纹+副本，仍不触发 content revision。
     new_bb = payloads["bb.json"] + b"\n"
     (source_dir / "bb.json").write_bytes(new_bb)
     summary = watcher.scan_once()
@@ -934,7 +905,6 @@ def test_sidecar_rescan_is_idempotent(
     frozen_mtimes = {name: path.stat().st_mtime_ns for name, path in frozen.items()}
 
     assert watcher.scan_once()["imported"] == 0
-    # 换新 watcher（无内存快路径，走 hash-equal 路径）重扫：同样不重写。
     assert _watcher(root).scan_once()["imported"] == 0
 
     after = _meta_for("target_poll_out_0101_010203.jsonl|1|batch")
@@ -969,7 +939,6 @@ def test_sidecar_freeze_write_failure_is_isolated_and_retried(
         real_write(external_run_id, name, payload)
 
     monkeypatch.setattr(store, "write_frozen_sidecar", locked_write)
-    # 写失败被隔离：skip 刷新照常完成，failed 计数可观测，指纹保持 recorded。
     summary = watcher.scan_once()
     assert summary["imported"] == 0 and summary["failed"] == 1
     meta = _meta_for("target_poll_out_0101_010203.jsonl|1|batch")
@@ -978,7 +947,6 @@ def test_sidecar_freeze_write_failure_is_isolated_and_retried(
         "sha256": hashlib.sha256(v1["views_01.jsonl"]).hexdigest(),
         "size": len(v1["views_01.jsonl"]),
     }
-    # 缓存不滞留：连续失败 scan 每轮都重试写（快路径不得沿用旧指纹）。
     assert watcher.scan_once()["failed"] == 1
 
     monkeypatch.setattr(store, "write_frozen_sidecar", real_write)
@@ -1010,7 +978,6 @@ def test_dirs_without_sidecars_are_unaffected(
         assert sorted(path.name for path in ext_dir.iterdir()) == ["meta.json", "round.jsonl"]
 
 
-# ------------------------------------------------------------------- D8 API
 
 def _desktop_headers() -> dict[str, str]:
     return {"X-Aiming-Cookie-Desktop-Token": "test-launch-token"}
@@ -1114,7 +1081,6 @@ def test_external_and_kovaak_diagnostics_are_independent(
     assert snapshot.diagnostics()["directory_state"] == "directory_missing"
 
 
-# --------------------------------------------------------------- D9 isolation
 
 def test_missing_watch_root_is_observable_and_half_written_index_never_imports(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
@@ -1129,15 +1095,14 @@ def test_missing_watch_root_is_observable_and_half_written_index_never_imports(
 
     watcher = _watcher(root, stable_scans=2)
     first = watcher.scan_once()
-    assert first["failed"] == 0  # 第一眼：尚未稳定，不解析
+    assert first["failed"] == 0
     second = watcher.scan_once()
-    assert second["failed"] == 1  # 稳定后半成品 → 重试预算，不产 meta
+    assert second["failed"] == 1
     assert watcher.scan_once()["imported"] == 0
     assert _ledger_runs() == {}
 
-    # cleaner 补写完成 → 同一路径自然恢复导入。
     _write_index(index_path)
-    assert watcher.scan_once()["imported"] == 0  # 重新计稳定
+    assert watcher.scan_once()["imported"] == 0
     assert watcher.scan_once()["imported"] == 1
     assert len(_ledger_runs()) == 1
 
@@ -1161,7 +1126,6 @@ def test_service_reconfiguration_swaps_watchers(
     assert service.watch_root is None
 
 
-# ---------------------------------------------------------------- D10 docs
 
 def test_docs_page_documents_schema_and_pins_upstream_format() -> None:
     docs_page = _REPO_ROOT / "docs" / "EXTERNAL_TELEMETRY_IMPORT.md"
@@ -1169,5 +1133,5 @@ def test_docs_page_documents_schema_and_pins_upstream_format() -> None:
     text = docs_page.read_text(encoding="utf-8")
     assert "external_run.v1" in text
     assert "FORMAT.md" in text
-    assert "v2" in text  # 上游格式版本钉死
-    assert "scenario-overrides" in text  # proposal-only 语义必须写明
+    assert "v2" in text
+    assert "scenario-overrides" in text

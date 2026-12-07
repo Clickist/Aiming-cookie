@@ -18,9 +18,11 @@ import {
   getAnalysisVideoBlob,
   getCoachSession,
   createCoachAgentRun,
+  createIntroSession,
   followUpCoachAgentRun,
   steerCoachAgentRun,
   getSession,
+  getIntroSession,
   importKnowledgePack,
   KnowledgePackImportError,
   listCoachSessions,
@@ -58,7 +60,6 @@ afterEach(() => {
   resetDesktopRuntimeConnection();
   restoreGlobal("window", originalWindow);
   restoreGlobal("isTauri", originalIsTauri);
-  // B0/B1 管道测试会切 locale；恢复默认，避免泄漏到其他用例。
   setLocale("zh-CN");
 });
 
@@ -112,6 +113,39 @@ test("browser API requests stay relative and do not add a desktop token", async 
   assert.equal(requests[0]?.input, "/api/sessions");
   const headers = new Headers(requests[0]?.init?.headers);
   assert.equal(headers.get("X-Aiming-Cookie-Desktop-Token"), null);
+});
+
+test("intro-session API uses the sidecar contract without sending a client title", async () => {
+  const requests: Array<{ url: string; method: string; body: BodyInit | null | undefined }> = [];
+  Reflect.set(globalThis, "isTauri", false);
+  Reflect.set(globalThis, "window", {});
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const method = init?.method ?? "GET";
+    requests.push({ url: String(input), method, body: init?.body });
+    const payload = method === "GET"
+      ? { created: false, session_id: null, has_messages: false }
+      : { created: true, session_id: 42, run_ref: "agent_run:42", provider_ready: true };
+    return new Response(JSON.stringify(payload), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+
+  const status = await getIntroSession();
+  const created = await createIntroSession();
+
+  assert.deepEqual(status, { created: false, session_id: null, has_messages: false });
+  assert.deepEqual(created, {
+    created: true,
+    session_id: 42,
+    run_ref: "agent_run:42",
+    provider_ready: true,
+  });
+  assert.deepEqual(requests, [
+    { url: "/api/coach/intro-session", method: "GET", body: undefined },
+    { url: "/api/coach/intro-session", method: "POST", body: undefined },
+  ]);
+  assert.equal(Object.hasOwn(created, "title"), false);
 });
 
 test("product readiness uses the single bounded guidance bootstrap API", async () => {
@@ -384,7 +418,6 @@ test("Composer steer adapters forward queue requests to the sidecar queue verbs"
   const steered = await steerCoachAgentRun("agent_run:r1", "转向：重点讲准度", { drainMode: "all" });
   const followUp = await followUpCoachAgentRun("agent_run:r1", "追问：下一段练什么");
 
-  // Route refs keep the sidecar verb contract; the colon stays percent-encoded.
   assert.equal(requests[0]?.input, "/api/coach/agent-runs/agent_run%3Ar1/steer");
   assert.equal(requests[0]?.init?.method, "POST");
   assert.deepEqual(JSON.parse(String(requests[0]?.init?.body)), {
@@ -453,8 +486,6 @@ test("sidecar API requests carry the current locale in X-Locale", async () => {
 });
 
 test("coded API errors localize through the dictionary with args interpolation", async () => {
-  // analyzeKovaakRun 是 desktop-only API（原 uploadVideo 浏览器路径已退役）：
-  // 按同文件「analysis write requests」用例的 desktop 桩模式搭环境。
   Reflect.set(globalThis, "isTauri", true);
   Reflect.set(globalThis, "window", {
     __TAURI_INTERNALS__: {
@@ -493,13 +524,11 @@ test("coded API errors localize to zh by default and fall back to the message fo
     headers: { "Content-Type": "application/json" },
   })) as typeof fetch;
 
-  // zh 默认：字典 zh 与后端原文一致。
   await assert.rejects(
     () => getSession(999),
     (error: unknown) => error instanceof Error && error.message === "session 不存在",
   );
 
-  // 缺码：字典无该键 → 回落后端 message（过渡期兜底不破）。
   body = { detail: { code: "totally_unknown_code", message: "后端原文兜底" } };
   await assert.rejects(
     () => getSession(999),
@@ -672,7 +701,6 @@ test("KovaaK directory adapters are desktop-token protected and return path-free
   });
 
   assert.equal(initial.stats.source, "automatic");
-  // watcher 健康字段原样透传，供 History 空态区分引导卡片。
   assert.equal(initial.watcher_status, "not_exporting");
   assert.equal(saved.activation, "not_requested");
   assert.deepEqual(requests.map(({ input, init }) => ({ input, method: init?.method })), [
@@ -1170,27 +1198,22 @@ test("presentErrorV1Message maps error.v1 codes to dictionary copy with message 
   const { presentErrorV1Message } = await import("../lib/api");
   setLocale("en-US");
   try {
-    // 已映射码：按字典出（api.error.<code 驼峰>）。
     assert.equal(
       presentErrorV1Message({ code: "source_unavailable", message: "分析输入源已不可用或已变更，请重新提交分析。" }),
       translate("en-US", "api.error.sourceUnavailable"),
     );
-    // Coach 会话文件锁（1008 报障包）：local_storage_busy → localStorageBusy。
     assert.equal(
       presentErrorV1Message({ code: "local_storage_busy", message: "raw backend copy" }),
       translate("en-US", "api.error.localStorageBusy"),
     );
-    // BYOK 服务商余额不足（2026-10-20 新用户报障案）：402 → 专属充值引导。
     assert.equal(
       presentErrorV1Message({ code: "provider_insufficient_balance", message: "HTTP 402 Insufficient Balance" }),
       translate("en-US", "api.error.providerInsufficientBalance"),
     );
-    // 缺码：回落后端 message 原文（过渡期双保险）。
     assert.equal(
       presentErrorV1Message({ code: "unmapped_code", message: "raw backend copy" }),
       "raw backend copy",
     );
-    // 无码：message 原文；空错误：null。
     assert.equal(presentErrorV1Message({ code: null, message: "plain" }), "plain");
     assert.equal(presentErrorV1Message(null), null);
   } finally {

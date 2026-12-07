@@ -1,9 +1,82 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { installProxyFetch, resolveProxyForUrl } from "../src/proxy-fetch.ts";
+import { installProxyFetch, resolveProxyForUrl as resolve } from "../src/proxy-fetch.ts";
+import { createWindowsProxyReader } from "../src/windows-proxy.ts";
+import { createResilientFetch } from "../src/net-resilience.ts";
 
 const PROXY = "http://proxy.internal:7897";
+const resolveProxyForUrl = (url: string, env: Record<string, string>) => resolve(url, env, () => null);
+
+function registry(server: string, bypass = "", enabled = 1) {
+  return [
+    `    ProxyEnable    REG_DWORD    0x${enabled}`,
+    `    ProxyServer    REG_SZ    ${server}`,
+    `    ProxyOverride    REG_SZ    ${bypass}`,
+  ].join("\r\n");
+}
+
+test("Windows single and per-scheme proxy addresses are used when that scheme has no environment proxy", () => {
+  const single = createWindowsProxyReader(() => registry("127.0.0.1:7897"));
+  for (const scheme of ["http", "https"]) {
+    assert.equal(resolve(scheme + "://api.example", {}, single), "http://127.0.0.1:7897");
+    assert.equal(resolve(scheme + "://api.example", { ALL_PROXY: PROXY }, single), PROXY);
+  }
+  const split = createWindowsProxyReader(() => registry("http=one:81;https=https://two:82"));
+  assert.equal(resolve("https://api.example", { HTTP_PROXY: PROXY }, split), "https://two:82");
+  assert.equal(resolve("http://api.example", {}, split), "http://one:81");
+  const httpOnly = createWindowsProxyReader(() => registry("http=one:81"));
+  assert.equal(resolve("https://api.example", {}, httpOnly), null);
+  assert.equal(resolve("https://api.example", {}, createWindowsProxyReader(() => registry("old:90", "", 0))), null);
+});
+
+test("Windows exceptions combine with NO_PROXY, including local names, ports, wildcards and loopback", () => {
+  const read = createWindowsProxyReader(() => registry("proxy:81", "<local>;*.corp.test;192.168.*;only.test:8443"));
+  const env = { ALL_PROXY: PROXY, NO_PROXY: ".env.test" };
+  for (const host of ["printer", "a.corp.test", "192.168.8.9", "only.test:8443", "a.env.test", "127.0.0.1", "localhost", "[::1]"]) {
+    assert.equal(resolve("https://" + host, env, read), null, host);
+  }
+  for (const host of ["only.test:443", "notcorp.test", "192x168x8.test"]) {
+    assert.equal(resolve("https://" + host, env, read), PROXY, host);
+  }
+});
+
+test("registry changes take effect after 30 seconds, and a PAC-only configuration logs without exposing its URL", () => {
+  let clock = 0;
+  let content = registry("first:81");
+  const warnings: string[] = [];
+  const read = createWindowsProxyReader(() => content, () => clock, (line) => warnings.push(line));
+  const route = () => resolve("https://outside.test", {}, read);
+  assert.equal(route(), "http://first:81");
+  content = registry("second:82");
+  clock = 29_999;
+  assert.equal(route(), "http://first:81");
+  clock++;
+  assert.equal(route(), "http://second:82");
+  content = "    AutoConfigURL    REG_SZ    https://private.test/pac";
+  clock += 30_000;
+  assert.equal(route(), null);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0]!, /PAC/);
+  assert.ok(!warnings[0]!.includes("private.test"));
+});
+
+test("a failed system proxy never triggers direct IPv4 rescue, even with a previous sticky rescue", async () => {
+  let directCalls = 0;
+  const refused = Object.assign(new Error("connection refused"), { code: "ECONNREFUSED" });
+  const read = createWindowsProxyReader(() => registry("proxy:81", "direct.example"));
+  const request = createResilientFetch({
+    primary: async () => { throw refused; },
+    usesProxy: (url) => resolve(url, {}, read) !== null,
+    forced4: async () => { directCalls++; return new Response("direct"); },
+    dns4: async () => [], dns6: async () => [], writeLog: () => {},
+  });
+  await assert.rejects(request("https://external.example"), (error) => error === refused);
+  assert.equal(directCalls, 0);
+  assert.equal(await (await request("https://direct.example")).text(), "direct");
+  await assert.rejects(request("https://external.example"), (error) => error === refused);
+  assert.equal(directCalls, 1);
+});
 
 test("resolveProxyForUrl honors per-scheme proxy env (curl semantics)", () => {
   const env = { HTTPS_PROXY: PROXY, HTTP_PROXY: "http://http-only:8080" };
@@ -44,16 +117,13 @@ test("NO_PROXY entries: wildcard, exact host, dot suffix", () => {
   assert.equal(resolveProxyForUrl("https://x.ai", { HTTPS_PROXY: PROXY, NO_PROXY: "x.ai" }), null);
   assert.equal(resolveProxyForUrl("https://api.x.ai", { HTTPS_PROXY: PROXY, NO_PROXY: ".x.ai" }), null);
   assert.equal(resolveProxyForUrl("https://api.x.ai", { HTTPS_PROXY: PROXY, NO_PROXY: "*.x.ai" }), null);
-  // 后缀匹配不吞不同域
   assert.equal(resolveProxyForUrl("https://notx.ai", { HTTPS_PROXY: PROXY, NO_PROXY: "x.ai" }), PROXY);
-  // 大小写不敏感
   assert.equal(resolveProxyForUrl("https://API.X.AI", { HTTPS_PROXY: PROXY, NO_PROXY: "x.ai" }), null);
 });
 
 test("no proxy env means direct connection", () => {
   assert.equal(resolveProxyForUrl("https://auth.x.ai", {}), null);
   assert.equal(resolveProxyForUrl("not a url", { HTTPS_PROXY: PROXY }), null);
-  // 非 http(s) 协议不走代理
   assert.equal(resolveProxyForUrl("ftp://example.com", { HTTPS_PROXY: PROXY }), null);
 });
 
@@ -75,9 +145,6 @@ test("installed wrapper passes init through verbatim on node runtime (proxy inje
   await fetch(new URL("https://outbound.test/via-url-object"));
 
   assert.equal(calls.length, 3);
-  // node 运行时透传：不出网（fetchImpl 是 spy）、init 无 proxy 键。
-  // https 出站的 proxy 注入行为由 proxy-fetch.bun.e2e.ts 在 Bun 下用
-  // 假代理 CONNECT 断言覆盖。
   for (const call of calls) {
     assert.equal((call.init as RequestInit & { proxy?: string })?.proxy, undefined);
   }

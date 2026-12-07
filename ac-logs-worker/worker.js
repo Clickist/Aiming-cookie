@@ -1,11 +1,6 @@
-// Aiming Cookie 诊断包接收 Worker（logs.aimingcookie.com）。
-// 取代部署在洛杉矶机的 ac_logs_server.py（该版本保留在 ../ac-logs-server/ 作退役备份）。
-// 存储：R2 桶 ac-logs（桶上配了 14 天自动删除生命周期）；台账/去重/限频：D1 库 ac-logs。
-// 响应形状与服务器版逐字节兼容（{id, bytes} / {id, duplicate:true} / 429 / 503），客户端零感知。
-// 防滥用语义：去重、单 IP 限次、日配额（常量见下方代码）；CF 边缘另有 20 次/10 秒兜底。
 
-const MAX_BODY = 10 * 1024 * 1024; // 单包上限：诊断包正常 <2MB
-const RATE_LIMIT_PER_HOUR = 10;    // 真实用户每天 1-2 次
+const MAX_BODY = 10 * 1024 * 1024;
+const RATE_LIMIT_PER_HOUR = 10;
 const DAILY_BYTE_CAP = 200 * 1024 * 1024;
 
 const CORS = {
@@ -20,7 +15,6 @@ async function sha256Hex(buffer) {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// 北京时间的 YYYYMMDD / HHMMSS / 当日零点（ms），与服务器版编号口径一致。
 function beijingParts(nowMs) {
   const shifted = new Date(nowMs + 8 * 3600e3).toISOString();
   const day = shifted.slice(0, 10).replaceAll("-", "");
@@ -61,7 +55,6 @@ export default {
       return reply({ error: "invalid or oversized body" }, 413);
     }
 
-    // 校验包体：Tauri 结构体 serde 序列化为 camelCase（schemaVersion / appVersion）
     let appVersion = "unknown";
     try {
       const bundle = JSON.parse(new TextDecoder().decode(body));
@@ -76,13 +69,11 @@ export default {
     const now = Date.now();
     const { day, time, dayStartMs } = beijingParts(now);
 
-    // 幂等去重：同字节内容返回原编号，不重复占存储
     const dup = await env.DB.prepare("SELECT id FROM uploads WHERE hash = ?1").bind(hash).first();
     if (dup) {
       return reply({ id: dup.id, duplicate: true });
     }
 
-    // 单 IP 限频：滑动窗口按台账计数
     const recent = await env.DB
       .prepare("SELECT COUNT(*) AS n FROM uploads WHERE ip = ?1 AND created_at > ?2")
       .bind(ip, now - 3600e3)
@@ -91,7 +82,6 @@ export default {
       return reply({ error: "rate limited", retry_after: 600 }, 429, { "Retry-After": "600" });
     }
 
-    // 全局日额度：当日已收字节数 + 本包 超过 200MB 则拒绝，次日自恢复
     const today = await env.DB
       .prepare("SELECT COALESCE(SUM(bytes), 0) AS s FROM uploads WHERE created_at > ?1")
       .bind(dayStartMs)
@@ -100,7 +90,6 @@ export default {
       return reply({ error: "daily quota exceeded, try tomorrow" }, 503);
     }
 
-    // 落 R2 + 记台账（R2 同 key 写幂等，并发重复无害；台账 hash UNIQUE 兜底并发同内容）
     const id = `${day}-${time}-${hash.slice(0, 8)}`;
     const r2Key = `bundles/${day}/${id}.json`;
     await env.LOGS.put(r2Key, body);
@@ -112,8 +101,14 @@ export default {
         .bind(id, hash, ip, body.byteLength, appVersion, r2Key, now)
         .run();
     } catch (error) {
-      const raced = await env.DB.prepare("SELECT id FROM uploads WHERE hash = ?1").bind(hash).first();
-      if (raced) return reply({ id: raced.id, duplicate: true });
+      const raced = await env.DB
+        .prepare("SELECT id, r2_key FROM uploads WHERE hash = ?1")
+        .bind(hash)
+        .first();
+      if (raced) {
+        if (raced.r2_key !== r2Key) await env.LOGS.delete(r2Key);
+        return reply({ id: raced.id, duplicate: true });
+      }
       throw error;
     }
 

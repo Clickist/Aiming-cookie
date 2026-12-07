@@ -6,6 +6,7 @@ mod runtime;
 mod scenario_launch;
 mod storage_location;
 mod thread_priority;
+mod tray;
 mod webview_cleanup;
 mod window_capture;
 
@@ -29,10 +30,8 @@ use storage_location::{StorageLocationError, StorageLocationState, StorageLocati
 use tauri::{Manager, State};
 use window_capture::{WindowCaptureState, WindowCaptureStatus, DEFAULT_FRAME_QUEUE_CAPACITY};
 
-// GUI 进程没有控制台；spawn 控制台程序（cmd/powershell）时若不加此标志，
-// Windows 会为子进程新建控制台窗口——安装版导出诊断包时黑窗一闪，引发用户恐慌。
 #[cfg(windows)]
-pub(crate) const NO_CHILD_WINDOW: u32 = 0x0800_0000; // CREATE_NO_WINDOW
+pub(crate) const NO_CHILD_WINDOW: u32 = 0x0800_0000;
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,41 +50,21 @@ struct CaptureDiagnosticsBundle {
     raw_input: RawInputStatus,
     window_capture: WindowCaptureStatus,
     events: Vec<capture_coordinator::CaptureDiagnosticEvent>,
-    // v2：一次导出要能定位「局结束后视频/轨迹/分析怎么样了」，
-    // 这些事实只存在于磁盘（日志、run meta、导出回执），实时状态里没有。
     native_log_tail: Option<String>,
     backend_log_tail: Option<String>,
     recent_runs: Vec<serde_json::Value>,
     export_receipts: Vec<serde_json::Value>,
-    // v3：内测诊断包定位出判死现场缺上下文——日志健康度（最后一条
-    // 时间戳距今多久，判断采集/后端是否还活着）、coach-error.log 尾部、
-    // backend 轮转日志尾部、分析会话现场（状态/事件尾部/文件年龄——卡住
-    // 的会话无 overview 且文件不更新，一眼可见）、最近 Coach 回合的
-    // stopReason/errorMessage（resolve 形态半句话不写 coach-error.log，
-    // 只存在会话 jsonl 里）。缺失/解析失败给 None/空，不阻塞导出。
     log_health: LogHealth,
     coach_error_log_tail: Option<String>,
     backend_log_rotated_tail: Option<String>,
     recent_analyses: Vec<RecentAnalysis>,
     recent_coach_turns: Vec<RecentCoachTurn>,
-    // v4：watcher 是独立进程，快照只在其正常落盘时可用；读取失败不能阻塞导出。
     watcher_snapshot: Option<serde_json::Value>,
-    // v5：一键上传远程排障补齐（点点 0912）——目标真值采集链与外部遥测源
-    // 的状态机现场（后端已落盘快照，v4 没收），以及最新 telemetry 会话的
-    // finalize.log 尾部（cleaner/merge 失败的第一现场）。
     telemetry_capture_snapshot: Option<serde_json::Value>,
     external_telemetry_snapshot: Option<serde_json::Value>,
     finalize_log_tail: Option<String>,
-    // v5：WebView/React 侧错误（打包版 console 不可见）经前端环形日志落盘，
-    // 与 native/backend 日志同在包内，打通前端失败现场。
     frontend_log_tail: Option<String>,
-    // v7：28000 预览版 WGC 排障——启动失败快照里的 DXGI 适配器清单（枚举
-    // 环已拿到的 GetDesc1：名称/LUID/vendor/VRAM/软件标志；成功路径零额外
-    // DXGI 调用，无启动失败时为 null）。
     dxgi_adapters: Option<Vec<window_capture::WgcAdapterDescriptor>>,
-    // v11（2026-10-08 报障分诊盲区修复）：external-capture/cleaned/rounds_index.json
-    // 的逐源摘要（frames_total/frames_with_targets/discarded 各门计数/时钟锚）——
-    // 0 轮空采的区分性证据此前只存在于用户磁盘，远程分诊只能靠猜。
     external_rounds_index_summary: Option<serde_json::Value>,
 }
 
@@ -128,7 +107,6 @@ const DIAG_RECENT_COACH_TURNS_LIMIT: usize = 3;
 const DIAG_COACH_TURN_TAIL_BYTES: usize = 8 * 1024;
 const DIAG_EVENTS_TAIL_BYTES: usize = 4 * 1024;
 const DIAG_FINALIZE_LOG_TAIL_BYTES: usize = 16 * 1024;
-// 前端错误落盘的单文件上限；超过即轮转为 frontend.log.1（覆盖旧 .1）。
 const FRONTEND_LOG_MAX_BYTES: usize = 256 * 1024;
 static ATOMIC_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -141,9 +119,6 @@ fn log_tail(path: &PathBuf, max_bytes: usize) -> Option<String> {
     let text = String::from_utf8_lossy(&bytes[start..]);
     let text: String = if start > 0 {
         match text.find('\n') {
-            // 只有当换行后仍有内容才丢弃截断首行；窗口本身是
-            // 「超长行尾巴 + 行尾换行」（Coach jsonl 单条消息超窗口）时
-            // 整窗返回——尾部字段（stopReason 等）的诊断价值优先。
             Some(newline) if newline + 1 < text.len() => text[newline + 1..].to_string(),
             _ => text.into_owned(),
         }
@@ -252,7 +227,6 @@ fn last_native_log_epoch_ms(tail: &str) -> Option<i64> {
 }
 
 fn parse_native_log_line_epoch_ms(line: &str) -> Option<i64> {
-    // diag_log 行格式：`{epoch_ms} {message}`；阈值排除行首小数字（非时间戳）。
     let token = line.split_whitespace().next()?;
     let value: i64 = token.parse().ok()?;
     (value > 1_000_000_000_000).then_some(value)
@@ -342,7 +316,6 @@ fn collect_rounds_index_summary(data_root: &Path) -> Option<serde_json::Value> {
                 }
                 for (gate, value) in discarded.iter() {
                     if let serde_json::Value::Object(entries) = value {
-                        // 幽灵门（phantom/origin/static/low_valid）计数字段
                         counts.insert(
                             gate.to_string(),
                             serde_json::json!({ "tracks": entries.len() }),
@@ -392,10 +365,6 @@ fn collect_recent_runs(data_root: &Path, limit: usize) -> Vec<serde_json::Value>
                 summary.insert((*field).to_string(), value.clone());
             }
         }
-        // v11 黑匣子：从 stats_summary 提取两个标量诊断键（KovaaK 版本号、
-        // 场景 Hash——后者与 .perf scenario_hash 同源），用于远程定罪
-        // 「KovaaK 版本差异 vs 目录被删」与判型链核查。stats_summary 本体
-        // 含路径，不整块带出。
         if let Some(serde_json::Value::Object(stats_summary)) = meta.get("stats_summary") {
             if let Some(serde_json::Value::Object(kv)) = stats_summary.get("summary") {
                 for key in ["Game Version", "Hash"] {
@@ -745,9 +714,6 @@ fn host_version() -> Option<String> {
             .creation_flags(NO_CHILD_WINDOW)
             .output()
             .ok()?;
-        // `ver` 的输出跟随 OEM 代码页（中文系统是 GBK），整串 from_utf8_lossy
-        // 会把"[版本"解成乱码。版本号本身是纯 ASCII 数字与点，直接按字节
-        // 扫出最长的一段 "<major>.<minor>.<build>"，与系统语言无关。
         let version = ascii_version_run(&output.stdout)?;
         Some(bounded_diagnostic_text(&format!("Windows {version}")))
     }
@@ -791,9 +757,6 @@ fn ascii_version_run(bytes: &[u8]) -> Option<String> {
     String::from_utf8(best).ok()
 }
 
-// WGC 视频采集失败的常见根因是显卡/驱动，诊断包需要 GPU 型号。
-// wmic 在 Win11 24H2 起被移除，走 PowerShell CIM（Win10/11 通用）；
-// 双卡（核显+独显）机型每个适配器一行，全列。
 fn gpu_names() -> Vec<String> {
     #[cfg(windows)]
     {
@@ -846,8 +809,6 @@ fn desktop_capture_coordinator_status(
     state.status()
 }
 
-// 存储位置：状态查询只回结构化事实（路径 / 是否需要重启 / 迁移现场），
-// 文案与格式化在前端（与 diag.* 错误码同一条「Rust 不持自然语言」约定）。
 #[tauri::command]
 fn desktop_storage_location_status(
     state: State<'_, Arc<StorageLocationState>>,
@@ -865,9 +826,11 @@ fn desktop_set_storage_location(
     state.set_location(path)
 }
 
-// 桌面命令错误合同：invoke 的 Err(String) 只回稳定错误码（diag.* /
-// frontend_log.*），不带自然语言句子——中英文案的单一事实源在前端字典
-// （lib/desktop.ts 的码表），未知码由前端原样抛出。
+#[tauri::command]
+fn desktop_set_close_to_tray(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    tray::set_close_to_tray(&app, enabled).map_err(str::to_string)
+}
+
 #[tauri::command]
 fn desktop_export_capture_diagnostics(
     app: tauri::AppHandle,
@@ -906,7 +869,6 @@ fn build_capture_diagnostics_bundle(
     window_capture: &Arc<Mutex<WindowCaptureState>>,
 ) -> Result<CaptureDiagnosticsBundle, String> {
     let mut coordinator_status = coordinator.status();
-    // The session id is an internal correlation secret and is not needed by support.
     coordinator_status.capture_session_id = None;
     let data_root = PathBuf::from(coordinator.diagnostic_data_root());
     let (window_status, last_start_failure) = window_capture
@@ -915,8 +877,6 @@ fn build_capture_diagnostics_bundle(
         .map(|state| (state.status(), state.last_start_failure_snapshot()))?;
     let now_ms = diagnostic_now_ms();
     let gpu_names = gpu_names();
-    // gpuDriverSuspect 双源派生：WMI 适配器名（中英两形态的无驱动标志）+
-    // 启动失败快照的逐适配器证据；status() 只投快照侧，WMI 侧在此补齐。
     let mut window_status = window_status;
     window_status.gpu_driver_suspect =
         window_capture::gpu_driver_suspect(&gpu_names, last_start_failure.as_ref());
@@ -997,8 +957,6 @@ fn append_frontend_log(data_root: &Path, entry: &str) -> Result<(), String> {
         atomic_replace(&path, &logs_dir.join("frontend.log.1"))
             .map_err(|_| "frontend_log.rotate_failed".to_string())?;
     }
-    // 一行一条：bounded_diagnostic_text 过滤控制字符（保留 \n/\t），再把
-    // 换行/制表折成空格，避免多行错误文本破坏行结构。
     let line = bounded_diagnostic_text(entry).replace(['\r', '\n', '\t'], " ");
     let mut file = fs::OpenOptions::new()
         .create(true)
@@ -1049,22 +1007,12 @@ fn log_deep_link_receipt(source: &str, args: impl Iterator<Item = impl AsRef<str
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // 孤儿 WebView2 清理：必须先于任何 WebView2 环境创建执行——tauri 2 的
-    // setup 钩子是在 config 窗口（含 WebView2 环境）创建之后才运行的，这里
-    // 是唯一够早的位置。异常退出残留的 msedgewebview2 浏览器进程池会让新
-    // 实例并入旧池，WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS（自动化验收的
-    // --remote-debugging-port）随之失效。失败静默，绝不挡启动；计数等
-    // setup 里 diag_log 初始化后再补记日志（此处日志目录尚未就绪）。
     let cleaned_webview_orphans = webview_cleanup::cleanup_orphans();
     let managed_media = Arc::new(media_protocol::ManagedMediaProtocol::default());
     let media_handler = Arc::clone(&managed_media);
     let mut builder = tauri::Builder::default();
     #[cfg(desktop)]
     {
-        // 会员 deep-link（aimingcookie://，契约 accounts/INTERFACE.md §3）：
-        // Windows/Linux 由协议注册表以 argv 拉起新实例，插件本身不监听——
-        // single-instance 的 deep-link feature 会把二次实例的 argv 转交本插件
-        // 并广播 deep-link://new-url 事件；首启实例的 URL 由前端 get_current 读回。
         builder = builder.plugin(tauri_plugin_deep_link::init());
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             log_deep_link_receipt("secondary-instance", args.iter().map(String::as_str));
@@ -1083,13 +1031,6 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
-            // 数据根的唯一权威在这里：先解析「生效数据根」（指针合法且自定义根
-            // 可用时用它，否则默认根），壳自身所有写入与子进程的 DATA_ROOT 一律
-            // 用生效根；指针与迁移记录始终留在默认根。
-            // [rb P1-7] 默认根解析失败（已知文件夹解析故障族）不在 setup 主
-            // 线程 panic（那会经 tauri「Failed to setup app」exit 101 闪退）：
-            // 降级到进程临时目录下的回退根继续启动，回退事实在 diag_log 就绪
-            // 后落 native.log，生效根变化在设置页可见——绝不闪退。
             let (default_app_data_dir, data_root_fallback_reason) =
                 match app.path().app_data_dir() {
                     Ok(path) => (path, None),
@@ -1102,34 +1043,24 @@ pub fn run() {
                 Arc::new(StorageLocationState::initialize(default_app_data_dir.clone()));
             let app_data_dir = storage_location.effective_root().to_path_buf();
             diag_log::init(app_data_dir.join("logs"));
+            if let Err(error) = tray::install(app) {
+                crate::dlog!("tray: system tray unavailable: {error}");
+            }
             if let Some(reason) = &data_root_fallback_reason {
                 diag_log::write_line(&format!(
                     "data-root: default app data dir resolution failed: {reason} —— session runs on the fallback root; see storage settings"
                 ));
             }
-            // 补记 run() 顶部的孤儿 WebView2 清理计数（执行时日志尚未初始化）；
-            // 0 不记，避免每次启动都产生一行噪音。
             if cleaned_webview_orphans > 0 {
                 diag_log::write_line(&format!(
                     "webview-cleanup: killed {cleaned_webview_orphans} orphaned msedgewebview2 process(es)"
                 ));
             }
-            // 迁移触发点尽量前移：必须在后端子进程启动之前。后端一启动就会在
-            // 生效根创建并持有 .runtime.lock、打开数据库等文件，迁移引擎若在其
-            // 之后才动身，只能靠排除清单躲开自家句柄（0929 真机 P0 的冲突窗口
-            // 就在这里）。这里只起后台线程，不阻塞主线程：数据条目可能几十 GB，
-            // 绝不等它搬完再放行启动。
             storage_location.start_pending_migration();
             #[cfg(desktop)]
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
-                // 协议注册自愈：安装版由 NSIS 写注册表（tauri.conf.json 的
-                // plugins.deep-link.desktop.schemes 也是打包器读的那份），
-                // 但 tauri dev 与手工搬移过安装目录的场景没有安装器代劳。
-                // 未注册才写一次，失败只落日志——协议唤起失败是常态，
-                // 不能拖垮启动（契约 §3.3-7）。
                 let deep_link = app.deep_link();
-                // scheme 与 tauri.conf.json 的 plugins.deep-link.desktop.schemes 必须一致。
                 for scheme in ["aimingcookie"] {
                     match deep_link.is_registered(scheme) {
                         Ok(true) => {}
@@ -1144,7 +1075,6 @@ pub fn run() {
                         }
                     }
                 }
-                // 冷启动由协议唤起时，插件的 current 里已有 argv 读到的 URL。
                 if let Ok(Some(urls)) = deep_link.get_current() {
                     log_deep_link_receipt("cold-start", urls.iter().map(|url| url.as_str()));
                 }
@@ -1157,26 +1087,12 @@ pub fn run() {
             let window_capture = Arc::new(Mutex::new(
                 WindowCaptureState::new(DEFAULT_FRAME_QUEUE_CAPACITY).map_err(io::Error::other)?,
             ));
-            // [rb P1-7] 协调器构造已去 Result 化：数据根建目录失败、bind 失败、
-            // 槽位中毒全部就地降级（dlog + cause 码），setup 主线程不再有
-            // panic 入口（同 0f6a0362 修D 原则）。
             let coordinator = CaptureCoordinatorState::new(
                 app_data_dir.clone(),
                 Arc::clone(&raw_input),
                 Arc::clone(&window_capture),
             );
-            // 窗口展示之前恢复持久化的捕获总开关：setup 完成前 WebView 不能
-            // 发起任何命令，前端首次查询见到的就是恢复后的状态；失败只落日志。
             coordinator.restore_persisted_enabled();
-            // 采集面降级原则：控制通道建服失败（bind 失败族=杀软拦 socket /
-            // Winsock 损坏，生产先例）在 capture_coordinator 内部降级为
-            // 「采集禁用 + cause 码 + dlog」，这里拿不到连接句柄只透 None，
-            // 绝不拖垮启动。
-            // [rb P1-7] resource_dir 解析失败（已知文件夹故障族）同样不在
-            // setup 主线程 panic：dlog 后用占位空根——打包版布局在该路径上
-            // 由后台拉起 spawn 失败接管 → runtime.failed → 前端失败卡；
-            // dev 布局不依赖 resource_dir，行为不变。布局构造本身已去
-            // Result 化（资源缺失按修D降级），不再有 Err 形态。
             let resource_dir = app.path().resource_dir().unwrap_or_else(|error| {
                 diag_log::write_line(&format!(
                     "desktop-runtime: resource dir resolution failed: {error} —— continuing with placeholder layout, background spawn failure takes over"
@@ -1184,8 +1100,6 @@ pub fn run() {
                 PathBuf::new()
             });
             let runtime_layout = runtime_layout(&resource_dir);
-            // 控制通道缺席时不注入 capture env：后端对 env 空缺的既有合同是
-            // native_status=None，壳侧传 None 即复用，后端零改动。
             let capture_control = match coordinator.control_connection() {
                 Ok(connection) => Some(connection),
                 Err(error) => {
@@ -1195,10 +1109,6 @@ pub fn run() {
                     None
                 }
             };
-            // 启动即返回：窗口立刻可交互，runtime 在后台线程拉起；起不来时经
-            // desktop_runtime_connection 以 runtime.starting / runtime.failed
-            // 稳定码透给前端启动闸门呈现——绝不在 setup 里同步等 45s×2 后
-            // panic 退出（那是「未响应一段时间→闪退」案的根结构，2026-10-06）。
             app.manage(RuntimeState::launch(
                 runtime_layout,
                 app_data_dir,
@@ -1213,11 +1123,7 @@ pub fn run() {
             app.manage(raw_input);
             app.manage(window_capture);
             app.manage(coordinator);
-            // 迁移已在 setup 早期触发（见上方 start_pending_migration）。
             app.manage(Arc::clone(&storage_location));
-            // 无边框窗口（decorations:false）在 Windows 上默认是直角；显式请求
-            // DWM 画圆角（Win11+，dwmapi.dll）。失败（如 Win10 不支持该属性）
-            // 静默忽略——圆角是渐进增强，不能阻塞启动。
             #[cfg(target_os = "windows")]
             {
                 use windows::Win32::Graphics::Dwm::{
@@ -1238,12 +1144,6 @@ pub fn run() {
                     }
                 }
             }
-            // [1012 黑屏修复兜底] 窗口以 visible:false 创建（WebView2 首帧前
-            // 不显示，消除启动期 0~700ms 黑窗空窗，拓帧实证）；前端启动闸
-            // 首帧渲染后经 window.show() 显窗。若前端因任何原因没走到（脚本
-            // 崩溃 / 权限缺失 / 渲染失败），这里 5s 后补 show，窗口绝不失踪。
-            // 已可见或已进入关窗收尾（用户 5s 内就关了）时不动作——绝不复活
-            // 用户刚关掉的窗口。
             {
                 let app_handle = app.handle().clone();
                 std::thread::spawn(move || {
@@ -1276,6 +1176,7 @@ pub fn run() {
             desktop_capture_coordinator_status,
             desktop_storage_location_status,
             desktop_set_storage_location,
+            desktop_set_close_to_tray,
             desktop_export_capture_diagnostics,
             desktop_collect_capture_diagnostics,
             desktop_append_frontend_log,
@@ -1283,16 +1184,17 @@ pub fn run() {
             scenario_open,
         ])
         .on_window_event(|window, event| {
-            // [rb P1-9 UX 半边 2026-10-11 点点拍板方案 B] 关窗 = 窗口立刻消失，
-            // 收尾在不可见的后台跑完：CloseRequested 一到先 hide（Win32
-            // ShowWindow 同步生效，不依赖主线程消息循环继续泵消息），随后本
-            // handler 在主线程上照旧跑完整条同步收尾链（各腿 deadline join：
-            // coordinator monitor 80s / 控制连接 65s / WGC stop 65s，超时放弃
-            // 各腿已 dlog 留痕），handler 返回后窗口才真正销毁、进程退出。
-            // 用户可见行为变化只有一条：关窗后窗口立即消失，进程可能还在后台
-            // 收尾最多 ~80s。Destroyed 分支不 hide（窗口已经没了）。
-            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                let _ = window.hide();
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if tray::close_to_tray_enabled(window.app_handle()) {
+                    if let Err(error) = window.hide() {
+                        crate::dlog!("tray: failed to hide main window: {error}");
+                    } else {
+                        api.prevent_close();
+                        return;
+                    }
+                } else {
+                    let _ = window.hide();
+                }
             }
             if matches!(
                 event,
@@ -1334,7 +1236,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn ascii_version_run_reads_version_out_of_oem_encoded_output() {
-        // 中文系统 `ver` 的输出是 GBK（"版本"=B0E6 B1BE），版本号是 ASCII。
         let gbk = b"Microsoft Windows [\xb0\xe6\xb1\xbe 10.0.19045.5247]";
         assert_eq!(ascii_version_run(gbk).as_deref(), Some("10.0.19045.5247"));
         let english = b"Microsoft Windows [Version 10.0.19045.5247]";
@@ -1344,15 +1245,12 @@ mod tests {
 
     #[test]
     fn join_thread_with_deadline_joins_prompt_exits_and_reports_timeouts() {
-        // [rb P1-8/P1-9] 已退出线程立即回收（返回 true）。
         let finished = std::thread::spawn(|| {});
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(join_thread_with_deadline(
             finished,
             std::time::Duration::from_secs(1)
         ));
-        // 仍在运行的线程：deadline 到点脱离（返回 false），线程随后自行
-        // 退出（句柄已丢弃，脱离是本合同的既定语义）。
         let blocked = std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_millis(300));
         });
@@ -1381,10 +1279,8 @@ mod tests {
             Some("aaaa\nbbbb\ncccc\ndddd\n")
         );
         assert_eq!(log_tail(&root.join("missing.log"), 10), None);
-        // 窗口内无换行（超长单行，如 Coach jsonl 的大消息）→ 原样返回窗口而非空串。
         fs::write(&log, format!("{}\n{}", "h".repeat(30), "x".repeat(20))).expect("write");
         assert_eq!(log_tail(&log, 10).as_deref(), Some("xxxxxxxxxx"));
-        // 窗口 = 超长行尾巴 + 行尾换行（首个换行在窗口头部）→ 切完仍是整行。
         fs::write(&log, format!("{}\n{}", "h".repeat(30), "x".repeat(29))).expect("write");
         assert_eq!(log_tail(&log, 30).as_deref(), Some(&"x".repeat(29)[..]));
         let _ = fs::remove_dir_all(&root);
@@ -1443,7 +1339,6 @@ mod tests {
             assert!(!object.contains_key("capture_session_id"));
             assert!(!object.contains_key("user_id"));
             assert!(!object.contains_key("mouse_trace_path"));
-            // v3：判死 run 的对齐摘要（error_code + 两个锚点原始值）进包。
             assert_eq!(
                 run["alignment_summary"]["error_code"],
                 serde_json::json!("anchor_conflict")
@@ -1452,14 +1347,10 @@ mod tests {
                 run["alignment_summary"]["performance_challenge_start_utc"],
                 serde_json::json!(1_699_897_600_000i64)
             );
-            // v8：receipt 判死局回显（时钟锚/覆盖值/窗口）进包，供支持侧区分
-            // 「会话元数据误报」与「真缺数据」。
             assert_eq!(
                 run["trace_receipt_echo"]["captureSessionStartEpochMs"],
                 serde_json::json!(1_001i64)
             );
-            // v9：切窗 0 点现场（快照点数/首尾/窗口）进包，供支持侧区分
-            // 「快照未覆盖窗口尾」与「窗口内从未有过输入事件」。
             assert_eq!(
                 run["trace_pending_echo"]["snapshotPointCount"],
                 serde_json::json!(2i64)
@@ -1475,7 +1366,6 @@ mod tests {
     #[test]
     fn collect_recent_analyses_reports_status_files_and_inflight_sessions() {
         let root = scratch_data_root("analyses");
-        // 完成的会话：overview + events + 工作区文件
         for (dir, file, content) in [
             (
                 root.join("analyses/7"),
@@ -1488,7 +1378,6 @@ mod tests {
                 r#"{"event":"created"}{"event":"done"}"#,
             ),
             (root.join("sessions/7"), "video.mp4", "x"),
-            // 卡住的会话：只有工作区、无 overview
             (root.join("sessions/8"), "video.mp4", "x"),
         ] {
             fs::create_dir_all(&dir).expect("mkdir");
@@ -1502,7 +1391,6 @@ mod tests {
         assert_eq!(done.id, 7);
         assert_eq!(done.overview_status.as_deref(), Some("done"));
         assert_eq!(done.completed_at.as_deref(), Some("2026-08-25T11:00:00Z"));
-        // source_error 是 null（非字符串），不进 error_fields
         assert!(done.error_fields.is_empty());
         assert!(done.files.iter().any(|name| name == "analyses/events.json"));
         assert!(done.events_tail.as_deref().unwrap_or("").contains("done"));
@@ -1510,7 +1398,6 @@ mod tests {
         assert_eq!(inflight.id, 8);
         assert_eq!(inflight.overview_status, None);
         assert_eq!(inflight.events_tail, None);
-        // 文件是刚写的，年龄必须是小的正数
         let age = inflight.newest_file_age_seconds.expect("age");
         assert!((0..60).contains(&age), "age {age}");
         let _ = fs::remove_dir_all(&root);
@@ -1540,7 +1427,6 @@ mod tests {
         assert_eq!(turns[0].title.as_deref(), Some("灵敏度"));
         assert_eq!(turns[0].last_stop_reason.as_deref(), Some("stop"));
         assert_eq!(turns[0].last_error_message, None);
-        // resolve 形态：stopReason=error + errorMessage，必须被尾部提取逮住
         fs::write(
             root.join("conversations/--coach--/2026-08-25T10-40-39-787Z_53.jsonl"),
             r#"{"type":"message","message":{"role":"assistant","stopReason":"error","errorMessage":"terminated"}}"#,
@@ -1633,13 +1519,11 @@ mod tests {
             parse_backend_log_line_epoch_ms("2026-13-01 00:00:00,000"),
             None
         );
-        // 缺毫秒段（截断行）不算可解析时间戳。
         assert_eq!(parse_backend_log_line_epoch_ms("2026-08-25 14:38:17"), None);
     }
 
     #[test]
     fn last_line_wins_and_skips_unparseable_lines() {
-        // 尾行无时间戳 → 向前找最近一条可解析行。
         let backend = "2023-11-13 17:46:40,000 WARNING old\nTRACE tail-without-ts\n";
         assert_eq!(last_backend_log_epoch_ms(backend), Some(1_699_897_600_000));
         assert_eq!(last_backend_log_epoch_ms(""), None);
@@ -1664,7 +1548,6 @@ mod tests {
             format!("{} native alive\n", now_ms - 5_000),
         )
         .expect("write native");
-        // backend asctime 是本地时间：now-30s 的 epoch + UTC+8 偏移的墙钟。
         fs::write(
             logs.join("backend.log"),
             "2026-08-25 22:42:50,000 INFO webapp.backend alive\n",
@@ -1685,7 +1568,6 @@ mod tests {
             "2026-08-25 22:42:50,000 INFO x\n",
         )
         .expect("write backend");
-        // 缺本地偏移 → backend 年龄给 null；缺 native.log → null。
         let no_offset = collect_log_health(&root, 1_787_669_000_000, None);
         assert_eq!(no_offset.backend_log_age_seconds, None);
         assert_eq!(no_offset.native_log_age_seconds, None);

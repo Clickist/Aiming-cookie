@@ -10,7 +10,6 @@
   <meta name="author" content="Aiming Cookie">
   <meta name="theme-color" content="#f7f5f0" id="metaThemeColor">
   <script>
-    // 首屏前应用持久化主题，避免深色用户闪白
     try { if (localStorage.getItem('ac-landing-theme') === 'dark') document.documentElement.classList.add('dark'); } catch (e) {}
   </script>
   <link rel="canonical" href="https://aimingcookie.com/en/">
@@ -20,7 +19,6 @@
   <link rel="icon" type="image/x-icon" href="/favicon.ico">
   <link rel="icon" type="image/png" sizes="64x64" href="/favicon-64.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
-  <!-- Open Graph -->
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Aiming Cookie">
   <meta property="og:locale" content="en_US">
@@ -31,31 +29,27 @@
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="Aiming Cookie logo">
-  <!-- Twitter Card -->
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Aiming Cookie · Your Aim Coach">
   <meta name="twitter:description" content="Kinematics-based KovaaK's aim analysis + an AI coach. Data-driven weakness finding, free download for Windows.">
   <meta name="twitter:image" content="https://aimingcookie.com/og.png">
   <link href="/fonts.css" rel="stylesheet">
-  <style>    /* ─── tokens（绑定 brand-spec.md · Light）───────────────────────── */
+  <style>
     :root {
-      --bg:      oklch(96.6% 0.006 85);   /* #f7f5f0 background */
-      --surface: oklch(99.2% 0.004 90);   /* #fffdf8 surface */
-      --fg:      oklch(23.5% 0.008 75);   /* #24211d on-background */
-      --muted:   oklch(47.5% 0.013 80);   /* #625c54 on-surface-variant */
-      --border:  oklch(82.5% 0.014 85);   /* #cec6bc outline-variant */
-      --accent:  #c83d00;                 /* primary — 与页内 mock / 客户端同一色值（原写法 oklch(53% 0.175 43) 有轻微偏差，按钮与 mock 对不齐） */
+      --bg:      oklch(96.6% 0.006 85);
+      --surface: oklch(99.2% 0.004 90);
+      --fg:      oklch(23.5% 0.008 75);
+      --muted:   oklch(47.5% 0.013 80);
+      --border:  oklch(82.5% 0.014 85);
+      --accent:  #c83d00;
 
-      /* derived — do not change */
       --accent-soft: color-mix(in oklch, var(--accent) 14%, transparent);
       --fg-soft:     color-mix(in oklch, var(--fg) 6%, transparent);
 
-      /* type — 品牌指定：Outfit 展示 / Inter 正文 / JetBrains Mono 数据 */
       --font-display: 'Outfit', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
       --font-body:    'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
       --font-mono:    'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, monospace;
 
-      /* scale */
       --fs-h1: clamp(44px, 6vw, 76px);
       --fs-h2: clamp(32px, 4vw, 48px);
       --fs-h3: 22px;
@@ -63,7 +57,6 @@
       --fs-body: 16px;
       --fs-meta: 13px;
 
-      /* spacing — 8-point grid */
       --gap-xs: 8px;
       --gap-sm: 12px;
       --gap-md: 20px;
@@ -78,7 +71,6 @@
 
       color-scheme: light;
     }
-    /* ─── 深色模式（绑定 app v1.1.0 深色 token）────────────────────── */
     html.dark {
       --bg:      #141413;
       --surface: #1c1c1a;
@@ -118,12 +110,10 @@
     .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--gap-lg); }
     .grid-2-1 { display: grid; grid-template-columns: 2fr 1fr; gap: var(--gap-xl); align-items: start; }
     .grid-1-2 { display: grid; grid-template-columns: 1fr 2fr; gap: var(--gap-xl); align-items: start; }
-    /* 单列化后防 grid 最小内容撑破（历史 mock 顶栏排布有固定件） */
     .grid-1-2 > * { min-width: 0; }
     @media (max-width: 920px) {
       .grid-2, .grid-3, .grid-2-1, .grid-1-2 { grid-template-columns: 1fr; }
     }
-    /* ─── type ─────────────────────────────────────────────────────── */
     .h1, h1 { font-family: var(--font-display); font-size: var(--fs-h1); line-height: 1.08; letter-spacing: -0.02em; font-weight: 600; margin: 0; }
     .h2, h2 { font-family: var(--font-display); font-size: var(--fs-h2); line-height: 1.12; letter-spacing: -0.015em; font-weight: 600; margin: 0; }
     .h3, h3 { font-size: var(--fs-h3); font-weight: 600; line-height: 1.3; letter-spacing: -0.005em; margin: 0; }
@@ -202,9 +192,6 @@
       transition: transform 0.05s ease, background 0.15s ease, border-color 0.15s ease;
     }
     .btn:active { transform: translateY(1px); }
-    /* Primary buttons = theme accent + theme foreground, same rule as the in-page app mock:
-       light theme deep orange #c83d00 with light text; dark theme light orange #ff8a5c with dark
-       text (white on that light orange is only 2.3:1 and looks washed out) */
     .btn-primary { background: var(--accent); color: var(--surface); border-color: var(--accent); }
     .btn-primary:hover { background: color-mix(in oklch, var(--accent) 88%, black); border-color: color-mix(in oklch, var(--accent) 88%, black); }
     .btn:disabled, .btn[aria-disabled="true"] { cursor: not-allowed; opacity: 0.62; transform: none; }
@@ -248,7 +235,6 @@
       .ds-table td { border: 0; padding: 3px 0; }
       .ds-table td:first-child { color: var(--fg); font-weight: 600; }
     }
-    /* ─── image / video placeholder ────────────────────────────────── */
     .ph-img {
       background:
         linear-gradient(135deg, var(--accent-soft), var(--fg-soft)),
@@ -278,7 +264,6 @@
     @media (max-width: 560px) {
       :root { --gutter: 20px; }
     }
-    /* ─── 本页新增：训练循环 / 场景卡 ─────────────────────────────── */
     .loop { display: flex; flex-wrap: wrap; align-items: center; gap: var(--gap-sm); font-family: var(--font-mono); font-size: 14px; }
     .loop .step { border: 1px solid var(--border); border-radius: 999px; padding: 8px 16px; background: var(--surface); white-space: nowrap; }
     .loop .sep { color: var(--muted); }
@@ -287,7 +272,6 @@
     .progress-summary > p { margin-inline: auto !important; }
     .scenario svg { width: 100%; height: auto; margin-top: var(--gap-md); border-top: 1px solid var(--border); padding-top: var(--gap-md); }
     .legend { display: flex; gap: var(--gap-md); font-family: var(--font-mono); font-size: 12px; color: var(--muted); margin-top: var(--gap-sm); }
-    /* 明确分界线：三栏之间用实线隔开 */
     .am-video { border-right: 1px solid var(--border); }
     .app-mock__caption {
       margin: 20px auto 0;
@@ -297,9 +281,7 @@
       color: var(--muted);
       text-align: center;
     }
-    /* hero 产品窗口与正文容器统一宽（0914 点点：整页向中间集中；避免当年 1120/1280 落差复发） */
     .app-mock-wrap { max-width: var(--container); }
-    /* 手机（≤640px）：交互 mock 换成静态截图，跟随页面主题 */
     .ac-hero-shot { display: none; }
     @media (max-width: 640px) {
       .ac-hero-mock-v6 { display: none; }
@@ -314,7 +296,6 @@
       html.dark .ac-hero-shot--light { display: none; }
       html:not(.dark) .ac-hero-shot--dark { display: none; }
     }
-    /* 右 · 历史主区（对齐 HistoryClient/task4） */
     .am-seeklink { padding: 0; border: 0; background: transparent; color: var(--primary); font: inherit; line-height: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; transition: color 150ms var(--ease-out, ease); }
     .am-seeklink:hover { color: var(--fg); }
     .am-seeklink:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; border-radius: 2px; }
@@ -370,7 +351,6 @@
   }
   </script>
   <style>
-    /* 「引擎级真值遥测」悬浮名词解释 */
     .truth-tip { position: relative; border-bottom: 1px dashed currentColor; cursor: help; outline: none; }
     .truth-tip__pop {
       position: absolute; left: 50%; bottom: calc(100% + 10px); transform: translateX(-50%);
@@ -381,7 +361,6 @@
     }
     .truth-tip:hover .truth-tip__pop, .truth-tip:focus .truth-tip__pop { opacity: 1; visibility: visible; }
 
-    /* 主题切换按钮（无框，融入顶栏） */
     .topnav-right { display: flex; align-items: center; gap: var(--gap-sm); }
     .theme-toggle {
       display: inline-flex; align-items: center; justify-content: center;
@@ -400,7 +379,6 @@
     }
     .lang-switch:hover { color: var(--fg); border-color: var(--fg); }
 
-    /* FAQ */
     .faq-list { max-width: 760px; }
     .faq-item { border-bottom: 1px solid var(--border); }
     .faq-item summary {
@@ -422,23 +400,13 @@
     html:not(.dark) .icon-sun { display: none; }
   </style>
   <style>
-    /* 历史页 v6 mock 样式（scoped） */
-    /* isolation keeps the mock's internal z-index (e.g. .ac-hv-head: 100) inside its own stacking
-       context; without it the mock scrolls over the real .topnav header (z-index 10) */
     .ac-history-mock-v6 { position: relative; isolation: isolate; }
-    /* 页面滚动条（对齐真 app ui/theme.css:617-643）：6px、透明轨道、thumb r3、随主题。
-       深色 thumb #3a3833、浅色 thumb #cec6bc，均取当前主题的 outline-variant。 */
     .ac-history-mock-v6 .ac-hv-page::-webkit-scrollbar { width: 6px; height: 6px; }
     .ac-history-mock-v6 .ac-hv-page::-webkit-scrollbar-track { background: transparent; }
     .ac-history-mock-v6 .ac-hv-page::-webkit-scrollbar-thumb {
       border-radius: 3px; background: var(--ac-hv-outline-variant);
     }
-/* ══════════════════════════════════════════════════════════════════
-       HISTORY MOCK V6 — scoped under .ac-history-mock-v6
-       真值来源：.zcode/ui-truth/08-history/styles.json（v1.1.0 深色 token）
-       ══════════════════════════════════════════════════════════════════ */
     .ac-history-mock-v6 {
-      /* 真值 token：浅色为默认值（抄自 08L-history-light/styles.json，91 token 中本 mock 用到的部分） */
       --ac-hv-surface: #fffdf8;
       --ac-hv-surface-container: #ebe6de;
       --ac-hv-surface-container-low: #f1ede6;
@@ -456,20 +424,19 @@
 
       position: relative;
       width: min(900px, 100%);
-      height: 420px;              /* 沿用老 mock 容器契约高度（ch-mock） */
+      height: 420px;
       display: flex;
       flex-direction: column;
       overflow: hidden;
       border: 1px solid var(--ac-hv-outline-variant);
-      border-radius: 10px;        /* 沿用老 mock 圆角契约 */
-      background: var(--ac-hv-surface-container); /* 历史页 v6 面板主面 = task3-page-view */
+      border-radius: 10px;
+      background: var(--ac-hv-surface-container);
       box-shadow: var(--ac-hv-shadow);
       color: var(--ac-hv-on-surface);
       font-family: var(--ac-hv-font-ui);
       font-size: 14px;
       line-height: 1.5;
     }
-    /* 深色：落地页 html.dark 时 mock 回到应用深色 skin（真值 08-history/styles.json） */
     html.dark .ac-history-mock-v6 {
       --ac-hv-surface: #1c1c1a;
       --ac-hv-surface-container: #222220;
@@ -487,7 +454,6 @@
     .ac-history-mock-v6 *::before,
     .ac-history-mock-v6 *::after { box-sizing: border-box; }
 
-    /* ── 56px 实底顶栏（task4-page-head，全宽；内容列 580px 居中） ── */
     .ac-hv-head {
       flex: none;
       height: 56px;
@@ -499,7 +465,6 @@
       user-select: none;
       z-index: 100;
     }
-    /* 顶栏下缘 14px 渐隐（task4-page-head::after，滚过的行靠近顶栏时变淡） */
     .ac-hv-head::after {
       content: "";
       position: absolute;
@@ -530,7 +495,7 @@
       justify-content: center;
       width: 36px;
       height: 36px;
-      margin-left: -48px;          /* 返回键悬挂在内容列左缘之外 */
+      margin-left: -48px;
       padding: 0;
       border: none;
       border-radius: 10px;
@@ -581,7 +546,6 @@
     }
     .ac-hv-coach-pill {
       flex: none;
-      /* 0913 点点：右缘与下方内容列对齐（同步 app task4 修复） */
       margin-inline-start: auto;
       height: 30px;
       padding: 0 16px;
@@ -594,7 +558,6 @@
       cursor: not-allowed;
     }
 
-    /* ── 滚动列表区（task4-page，全宽 + 580px 内容列居中） ── */
     .ac-hv-page {
       flex: 1;
       min-height: 0;
@@ -602,7 +565,6 @@
       padding: 0 0 32px;
       background: var(--ac-hv-surface-container);
     }
-    /* Firefox 兜底（@supports 隔离，避免 Chromium 忽略上面的 webkit 规则） */
     @supports not selector(::-webkit-scrollbar) {
       .ac-history-mock-v6 .ac-hv-page {
         scrollbar-width: thin;
@@ -646,7 +608,6 @@
     }
     .ac-hv-sec-caret svg { transform: rotate(180deg); }
 
-    /* ── 面板 + 按天分组（task4-panel / task4-day-label / task4-rowline） ── */
     .ac-hv-panel {
       border: 1px solid var(--ac-hv-outline-variant);
       border-radius: 10px;
@@ -717,7 +678,6 @@
       flex: none;
       color: var(--ac-hv-error);
     }
-    /* 窄屏收紧：筛选框弹性缩窄、刷新只留图标、返回键不悬挂在内容列外 */
     @media (max-width: 640px) {
       .ac-hv-back { margin-left: 0; }
       .ac-hv-filter { width: auto; flex: 1 1 auto; min-width: 0; }
@@ -727,10 +687,6 @@
     }
     </style>
   <style>
-    /* ═══ 落地页 ⑩ 右上角账号入口 / ⑩b 底部三档价格块 ═════════════════════ */
-    /* ⑩ 账号入口：未登录＝描边次级按钮（也是探测中与探测失败的默认态） */
-    /* 两态用 data-state 切换，不用 [hidden]——.topnav .btn 在 ≤920px 会隐藏按钮，
-       需要同优先级的反向规则把它救回来，用属性选择器才能稳定压过该规则 */
     .acct { display: inline-flex; align-items: center; }
     .acct:not([data-state="in"]) .acct-signin { display: inline-flex; }
     .acct:not([data-state="in"]) .acct-user { display: none; }
@@ -755,7 +711,6 @@
     .acct-email { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .acct-caret { flex: none; width: 14px; height: 14px; color: var(--muted); transition: transform .15s ease; }
     .acct[data-open="true"] .acct-caret { transform: rotate(180deg); }
-    /* 展开：面板自按钮原位向下、与按钮共边无缝衔接（下缘圆角相接） */
     .acct[data-open="true"] .acct-pill { background: var(--surface); border-radius: var(--radius) var(--radius) 0 0; }
     .acct-panel {
       position: absolute; top: calc(100% - 1px); left: 0; right: 0;
@@ -764,7 +719,6 @@
       border-radius: 0 0 var(--radius) var(--radius);
       box-shadow: 0 12px 22px color-mix(in oklch, var(--fg) 14%, transparent);
       overflow: hidden; text-align: left; z-index: 30;
-      /* 余量条三档色（DESIGN-cursor.md 令牌 quota-ok / quota-warn / quota-low） */
       --ac-quota-ok: #16875b; --ac-quota-warn: #e8930c; --ac-quota-low: #c53442;
     }
     html.dark .acct-panel { --ac-quota-ok: #4fdca0; --ac-quota-warn: #e8a33d; --ac-quota-low: #ff8792; }
@@ -785,29 +739,26 @@
     }
     .acct-item:hover { color: var(--fg); }
     .acct-item--account { color: var(--accent); font-weight: 600; }
-    /* 窄屏：≤920 既有规则收起 Bilibili，账号入口保留；≤640 入口收进 .menu-toggle 菜单 */
+    .acct-signout-error { margin: 0; padding: 9px 14px 12px; border-top: 1px solid var(--border); color: #c53442; font-size: 12px; }
+    html.dark .acct-signout-error { color: #ff8792; }
     @media (max-width: 920px) { .topnav .acct-signin { display: inline-flex; } }
     .topnav nav a.nav-account { display: none; }
     @media (max-width: 640px) {
       .acct { display: none; }
       .topnav nav a.nav-account { display: inline-flex; }
     }
-    /* ⑩b 三档价格块：三卡统一常规描边（Plus 不做橙色高亮描边） */
-    /* Title inherits the page's standard h2 scale (48px) like every other section heading —
-       a 20px override here made it look shrunken next to them */
     .pricing-title { text-align: center; }
     .pricing-sub { margin: 8px 0 0; text-align: center; font-size: var(--fs-lead); line-height: 1.6; color: var(--muted); }
     .price-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; max-width: 880px; margin: 20px auto 0; align-items: stretch; }
     .price-card { display: flex; flex-direction: column; padding: 24px 22px; min-height: 270px; }
     .price-head { display: flex; align-items: center; justify-content: space-between; gap: var(--gap-xs); }
-    /* 角标：档位用中性面（surface ladder）、优惠用信息色（tertiary），不与主 CTA 抢 accent */
     .price-badge {
       display: inline-block; padding: 2px 8px; border-radius: 6px;
       font-size: 11px; font-weight: 600; white-space: nowrap;
       background: var(--fg-soft); color: var(--muted);
     }
-    html:not(.dark) .price-badge--info { background: #d7e7ff; color: #003461; }   /* tertiary-container */
-    html.dark .price-badge--info { background: #1c3a5c; color: #d2e4ff; }        /* dark tertiary-container */
+    html:not(.dark) .price-badge--info { background: #d7e7ff; color: #003461; }
+    html.dark .price-badge--info { background: #1c3a5c; color: #d2e4ff; }
     .price-amount { margin-top: 14px; font-family: var(--font-display); font-size: 28px; font-weight: 700; letter-spacing: -0.01em; }
     .price-per { font-family: var(--font-body); font-size: 13px; font-weight: 400; color: var(--muted); }
     .price-desc { margin: 10px 0 0; font-size: 13px; color: var(--muted); }
@@ -826,7 +777,6 @@
         <a href="#coach" data-od-id="nav-coach">Coach</a>
         <a href="#pricing" data-od-id="nav-pricing">Pricing</a>
         <a href="https://space.bilibili.com/14425468?spm_id_from=333.337.0.0" target="_blank" rel="noopener" data-od-id="nav-bilibili">Bilibili Channel</a>
-        <!-- ≤640px：顶栏账号入口收进本菜单（与其余导航项同一套 .menu-toggle 收合逻辑） -->
         <a class="nav-account" href="https://accounts.example.invalid/login" data-od-id="nav-account">Sign in</a>
       </nav>
       <button class="menu-toggle" type="button" aria-label="Open navigation menu" aria-controls="site-nav" aria-expanded="false" data-od-id="menu-toggle">
@@ -838,7 +788,6 @@
           <svg class="icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"></path></svg>
           <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="4.2"></circle><path d="M12 2.5v2.4M12 19.1v2.4M2.5 12h2.4M19.1 12h2.4M4.9 4.9l1.7 1.7M17.4 17.4l1.7 1.7M19.1 4.9l-1.7 1.7M6.6 17.4l-1.7 1.7"></path></svg>
         </button>
-        <!-- ⑩ 账号入口：默认未登录；GET /api/me/web 探测成功才切已登录态 -->
         <span class="acct" data-od-id="account-entry" data-open="false" data-plan="">
           <a class="btn btn-primary acct-signin" href="https://accounts.example.invalid/login" data-od-id="top-signin">Sign in / Sign up</a>
           <span class="acct-user">
@@ -859,6 +808,7 @@
               <a class="acct-item acct-item--account" data-od-id="account-center" href="#">Account center ›</a>
               <a class="acct-item" data-od-id="manage-subscription" href="#">Manage subscription</a>
               <button class="acct-item" type="button" data-od-id="sign-out">Sign out</button>
+              <p class="acct-signout-error" role="alert" hidden></p>
             </div>
           </span>
         </span>
@@ -868,7 +818,6 @@
 
   <main id="content">
 
-    <!-- 块 1 · Hero -->
     <section class="section hero" data-od-id="hero" id="hero">
       <div class="container hero-center">
         <h1>Run a drill. Ask your AI coach.</h1>
@@ -883,31 +832,23 @@
         <p class="hero-note" id="clVerNote" hidden></p>
       </div>
       <div class="container app-mock-wrap" style="margin-top: clamp(48px, 5vw, 64px);">
-        <!-- 手机（≤640px）：产品窗口等比缩到过小失去意义，改用静态截图（跟随主题） -->
         <img class="ac-hero-shot ac-hero-shot--light" src="/hero-shot-light.png" loading="lazy" decoding="async" alt="Aiming Cookie product screenshot: session list on the left, the video coaching pane with replay markers in the middle, Coach conversation and prompt box on the right">
         <img class="ac-hero-shot ac-hero-shot--dark" src="/hero-shot-dark.png" loading="lazy" decoding="async" alt="Aiming Cookie product screenshot (dark mode): session list on the left, the video coaching pane with replay markers in the middle, Coach conversation and prompt box on the right">
 <style>
-  /* ══════════════════════════════════════════════════════════════════
-     Aiming Cookie · hero 应用窗口 mock（v6 壳层 + 视频面板打开态）
-     真值源：.zcode/ui-truth/06-video-pane（v1.1.0, 1280×820 @DPR1）
-     所有选择器 scoped 在 .ac-hero-mock-v6 下，不污染落地页全局样式。
-     ══════════════════════════════════════════════════════════════════ */
   .ac-hero-mock-v6 {
-    /* ── token：浅色为默认值（抄自 06L-video-light/styles.json 的 91 个 token）；
-          深色值在下方 `html.dark .ac-hero-mock-v6` 覆盖块，抄自 06-video-pane/styles.json ── */
-    --acm-bg: #f7f5f0;                        /* --background */
-    --acm-surface: #fffdf8;                   /* --surface */
-    --acm-surface-low: #f1ede6;               /* --surface-container-low / surface-dim */
-    --acm-surface-container: #ebe6de;         /* --surface-container */
-    --acm-surface-high: #e4ded5;              /* --surface-container-high / surface-bright */
-    --acm-surface-bright: #ffffff;            /* --surface-bright（输入卡在浅色是白卡，深色才等于 surface-high） */
-    --acm-surface-highest: #dcd5cb;           /* --surface-variant / surface-container-highest */
-    --acm-on-surface: #24211d;                /* --on-surface */
-    --acm-muted: #625c54;                     /* --on-surface-variant */
-    --acm-outline-variant: #cec6bc;           /* --outline-variant */
-    --acm-primary: #c83d00;                   /* --primary */
-    --acm-on-primary: #ffffff;                /* --on-primary */
-    --acm-kill: #16875b;                      /* --event-kill（顶栏绿点） */
+    --acm-bg: #f7f5f0;
+    --acm-surface: #fffdf8;
+    --acm-surface-low: #f1ede6;
+    --acm-surface-container: #ebe6de;
+    --acm-surface-high: #e4ded5;
+    --acm-surface-bright: #ffffff;
+    --acm-surface-highest: #dcd5cb;
+    --acm-on-surface: #24211d;
+    --acm-muted: #625c54;
+    --acm-outline-variant: #cec6bc;
+    --acm-primary: #c83d00;
+    --acm-on-primary: #ffffff;
+    --acm-kill: #16875b;
     --acm-shadow: 0 24px 64px color-mix(in oklch, #24211d 14%, transparent);
 
     --acm-r-sm: 6px;
@@ -924,7 +865,6 @@
     width: 1280px;
     max-width: none;
     height: 820px;
-    /* 等比缩小整窗（0913 点点：页面比例发张，mock 缩 0.88 向中聚拢） */
     zoom: 0.88;
     margin-inline: auto;
     box-sizing: border-box;
@@ -938,13 +878,12 @@
     text-align: start;
     box-shadow: var(--acm-shadow);
   }
-  /* 深色：落地页 html.dark 时 mock 回到应用深色 skin（真值 06-video-pane/styles.json） */
   html.dark .ac-hero-mock-v6 {
     --acm-bg: #141413;
     --acm-surface: #1c1c1a;
     --acm-surface-low: #181816;
     --acm-surface-container: #222220;
-    --acm-surface-high: #2a2a27;              /* 深色下 = --surface-container-high = --surface-bright */
+    --acm-surface-high: #2a2a27;
     --acm-surface-bright: #2a2a27;
     --acm-surface-highest: #33332f;
     --acm-on-surface: #eae8e3;
@@ -959,11 +898,9 @@
   .ac-hero-mock-v6 *::before,
   .ac-hero-mock-v6 *::after { box-sizing: border-box; }
   .ac-hero-mock-v6 img { display: block; }
-  /* 重置只作用于「没有自己背景」的按钮；带填充的按钮用更高特异性覆盖（见 .acm-new / .acm-composer__send） */
   .ac-hero-mock-v6 button { font: inherit; color: inherit; background: transparent; border: 0; padding: 0; }
   .ac-hero-mock-v6 p { margin: 0; }
 
-  /* ── 工作区骨架：4px 内边距 + 4px 间隙，264px 会话栏 + 剩余 ───────── */
   .acm-workspace {
     position: absolute;
     inset: 0;
@@ -975,7 +912,6 @@
     overflow: hidden;
   }
 
-  /* ══════════════ 左 · 会话栏（task7-session-rail）══════════════ */
   .acm-rail {
     display: flex;
     flex-direction: column;
@@ -991,7 +927,6 @@
     padding: 0 16px;
   }
   .acm-rail__brand img { width: 28px; height: 28px; }
-  /* rail 品牌 logo：源文件为白，浅色下反转为深色（真值 01L logo ≈ #030303），深色直用 */
   .ac-hero-mock-v6 .acm-rail__brand img { filter: invert(1); }
   html.dark .ac-hero-mock-v6 .acm-rail__brand img { filter: none; }
   .acm-rail__brand span {
@@ -1054,9 +989,7 @@
     position: relative;
     flex: 1 1 auto;
     min-height: 0;
-    /* 会话列表可上下滚动；6px 原生滚动条替代原静态复刻条（见文件末尾滚动条样式） */
     overflow-y: auto;
-    /* 右侧槽位：内容列维持 230px（22px 槽位扣除 6px 滚动条宽度） */
     padding: 0 16px 16px 12px;
   }
   .acm-group__summary {
@@ -1148,7 +1081,6 @@
     line-height: 12px;
   }
 
-  /* ══════════════ 右 · Coach 工作区（task3-coach-view）══════════════ */
   .acm-view {
     position: relative;
     display: flex;
@@ -1158,7 +1090,6 @@
     border-radius: var(--acm-r-lg);
     background: var(--acm-surface-container);
   }
-  /* 顶栏与下方面板同底色（--acm-surface），分界只靠 1px 线（对齐 task3-coach-topbar 0913 修复） */
   .acm-topbar {
     flex: 0 0 44px;
     display: flex;
@@ -1200,11 +1131,9 @@
     white-space: nowrap;
   }
 
-  /* 窗口控制钮：贴窗口右上（真值 fixed @ top:4 / right:0，46×44） */
   .acm-wincontrols {
     position: absolute;
     top: 0;
-    /* 真值：窗口控制钮贴整窗右上（x 1142..1280），视图内再右移 4px */
     right: -4px;
     display: flex;
     align-items: center;
@@ -1221,7 +1150,6 @@
     line-height: 1;
   }
 
-  /* ── stage：视频面板（595px 固定）+ 对话列（自适应）───────────── */
   .acm-stage {
     flex: 1 1 auto;
     min-height: 0;
@@ -1229,7 +1157,6 @@
     grid-template-columns: 595px minmax(0, 1fr);
   }
 
-  /* ══════════════ 视频面板（task7-coach-video-pane）══════════════ */
   .acm-video-pane {
     display: flex;
     flex-direction: column;
@@ -1278,7 +1205,6 @@
     padding: 16px;
   }
 
-  /* 播放器整块：真值里描边只包住视频舞台（上圆角），播放条满宽 */
   .acm-player {
     flex: 0 0 366px;
     display: flex;
@@ -1292,7 +1218,6 @@
     border-radius: var(--acm-r-md) var(--acm-r-md) 0 0;
     background: var(--acm-surface-low);
   }
-  /* 整合落地页时：把 .acm-player__ph 换成 <video src="hero-demo.mp4"> 即可 */
   .acm-player__ph {
     position: absolute;
     inset: 0;
@@ -1347,7 +1272,6 @@
   }
   .acm-pbar-spacer { flex: 1 1 auto; }
 
-  /* 时间轴 */
   .acm-timeline {
     position: relative;
     flex: 0 0 52px;
@@ -1391,7 +1315,6 @@
   .acm-timeline__time--left { left: 11px; }
   .acm-timeline__time--right { right: 11px; }
 
-  /* 回看 chips（task5 signalButton） */
   .acm-chips {
     flex: 0 0 auto;
     display: flex;
@@ -1415,14 +1338,13 @@
   }
   .acm-chip__range { font-family: var(--acm-mono); }
 
-  /* ══════════════ 对话列（task6-coach-panel）══════════════ */
   .acm-conv {
     position: relative;
     display: flex;
     justify-content: center;
     min-width: 0;
     overflow: hidden;
-    border-left: 1px solid var(--acm-outline-variant); /* 对话列与视频面板的分界线（0913 点点） */
+    border-left: 1px solid var(--acm-outline-variant);
   }
   .acm-panel {
     position: relative;
@@ -1430,15 +1352,12 @@
     flex-direction: column;
     width: 100%;
     min-width: 0;
-    /* 右侧不留 padding：滚动条贴视窗右缘；左侧 14px 保持内容列缩进 */
     padding: 0 0 0 14px;
     background: var(--acm-surface);
   }
-  /* 真值：对话列右侧亦有 6px 滚动条，改由 .acm-messages 的原生滚动条承担（贴右缘，零缝隙） */
   .acm-messages {
     flex: 1 1 auto;
     min-height: 0;
-    /* 消息流可上下滚动（高度由 flex 父级限制）；滚动条占右缘 6px 槽位，不额外留白 */
     margin-right: 0;
     display: flex;
     flex-direction: column;
@@ -1449,7 +1368,6 @@
   .acm-entry { display: flex; }
   .acm-entry--user { justify-content: flex-end; }
   .acm-bubble {
-    /* 真值用户气泡宽 311/338（两条消息列宽），故 92% 时换行形态与真值一致 */
     max-width: 92%;
     padding: 8px 12px;
     border-radius: var(--acm-r-xl);
@@ -1465,7 +1383,6 @@
     line-height: 22.75px;
     color: var(--acm-on-surface);
   }
-  /* 时间码可点元素：照 task6-time-link 橙色，保留老 mock 的 seeklink 语义 */
   .acm-time-link {
     display: inline-block;
     color: var(--acm-primary);
@@ -1476,7 +1393,6 @@
     cursor: pointer;
   }
 
-  /* composer（task6-composer） */
   .acm-composer { flex: 0 0 auto; margin-right: 0; padding: 12px 22px 24px 12px; background: var(--acm-surface); }
   .acm-composer__input {
     position: relative;
@@ -1549,10 +1465,8 @@
     color: var(--acm-on-primary);
   }
   .ac-hero-mock-v6 .acm-player__video { width: 100%; height: 100%; object-fit: cover; display: block; background: #000; }
-  /* 全屏播放时完整显示画面（脱离 mock 的 cover 裁切） */
   .ac-hero-mock-v6 .acm-player__video:fullscreen { object-fit: contain; }
 
-  /* ── 工作态折叠行（真值 05-work-row-expanded / 24）────────────── */
   .ac-hero-mock-v6 .acm-work { margin: 0 0 10px; }
   .ac-hero-mock-v6 .acm-work__head {
     display: inline-flex; align-items: center; gap: 6px;
@@ -1579,7 +1493,6 @@
   .ac-hero-mock-v6 .acm-work__label { color: var(--acm-on-surface); opacity: .88; }
   .ac-hero-mock-v6 .acm-work__meta { opacity: .7; }
 
-  /* ── 滚动条规格（对齐真 app ui/theme.css:617-643）：6px、透明轨道、thumb r3、随主题 ── */
   .ac-hero-mock-v6 .acm-rail__list::-webkit-scrollbar,
   .ac-hero-mock-v6 .acm-messages::-webkit-scrollbar { width: 6px; height: 6px; }
   .ac-hero-mock-v6 .acm-rail__list::-webkit-scrollbar-track,
@@ -1589,7 +1502,6 @@
     border-radius: 3px;
     background: var(--acm-outline-variant);
   }
-  /* Firefox 兜底（用 @supports 隔离：Chromium 一旦看到 scrollbar-width 就会忽略上面的 webkit 规则） */
   @supports not selector(::-webkit-scrollbar) {
     .ac-hero-mock-v6 .acm-rail__list,
     .ac-hero-mock-v6 .acm-messages {
@@ -1604,7 +1516,6 @@
 
   <div class="acm-workspace">
 
-    <!-- ═════════ 左栏 · 会话 ═════════ -->
     <aside class="acm-rail">
       <div class="acm-rail__brand">
         <img src="/logo.png" alt="" aria-hidden="true">
@@ -1698,17 +1609,14 @@
       </div>
     </aside>
 
-    <!-- ═════════ 右栏 · Coach 工作区 ═════════ -->
     <div class="acm-view">
 
-      <!-- 顶栏 -->
       <div class="acm-topbar">
         <span class="acm-topbar__dot" aria-hidden="true"></span>
         <span class="acm-topbar__title">Static clicking: deceleration runs too long</span>
         <span class="acm-meta-chip">1wall 6targets small · run 54020</span>
       </div>
 
-      <!-- 窗口控制钮（贴窗口右上角，覆盖在顶栏之上） -->
       <div class="acm-wincontrols" aria-hidden="true">
         <span class="acm-wincontrol">-</span>
         <span class="acm-wincontrol">□</span>
@@ -1717,7 +1625,6 @@
 
       <div class="acm-stage">
 
-        <!-- ═════ 视频面板（打开态，占工作区左侧大部） ═════ -->
         <section class="acm-video-pane">
           <header class="acm-video-pane__header">
             <div>
@@ -1746,7 +1653,6 @@
               </div>
             </div>
 
-            <!-- 时间轴 -->
             <div class="acm-timeline">
               <div class="acm-timeline__track"><span class="acm-timeline__progress" id="acmProgress"></span></div>
               <span class="acm-timeline__cursor" id="acmCursor"></span>
@@ -1754,7 +1660,6 @@
               <span class="acm-timeline__time acm-timeline__time--right">01:00.9</span>
             </div>
 
-            <!-- 回看 chips -->
             <div class="acm-chips">
               <span class="acm-chip"><span class="acm-chip__range">00:00</span> Telltale opening flick</span>
               <span class="acm-chip"><span class="acm-chip__range">00:02.1</span> Crosshair crawls in</span>
@@ -1764,17 +1669,14 @@
           </div>
         </section>
 
-        <!-- ═════ 被挤到右侧的对话列 ═════ -->
         <div class="acm-conv">
           <div class="acm-panel">
             <div class="acm-messages">
 
-              <!-- 用户气泡 -->
               <div class="acm-entry acm-entry--user">
                 <article class="acm-bubble">Can you find where my weakness is? My static clicking always feels half a beat slow lately</article>
               </div>
 
-              <!-- 工作态折叠行（0913 点点：已工作 + 思考/工具交错条目，可展开） -->
             <div class="acm-work" id="acmWork">
               <button class="acm-work__head" type="button" aria-expanded="false">
                 <svg class="acm-work__chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
@@ -1790,7 +1692,6 @@
                 </div>
               </div>
             </div>
-            <!-- Coach 回复（正文含橙色 @时间码 可点元素） -->
               <div class="acm-entry">
                 <article class="acm-rich">
                   <p>Done — and your weakness is actually obvious; it's hiding in that "half a beat slow" of yours. Your latest run is 1wall 6targets small: 123 flicks in total, averaging 470 ms of movement per flick. Only the first 157 ms is spent accelerating to top speed; the remaining 308 ms — a full two-thirds of the time — is all deceleration. And peak speed arrives just a third of the way through the movement, meaning you slow down right after the flick starts and spend the rest crawling onto the target. Worse, peak speed dropped to 32,557 this time — the lowest of your four recorded runs on this scenario (the previous three were 46,486, 41,036 and 43,174), roughly 25% slower. So the "half a beat slow" you feel isn't slow reactions; your motion pattern has changed: the initial drive has lost its punch, and the finish drags.</p>
@@ -1801,7 +1702,6 @@
 
             </div>
 
-            <!-- composer -->
             <footer class="acm-composer">
               <div class="acm-composer__input">
                 <textarea class="acm-composer__field" rows="1" placeholder="Ask Coach…" aria-label="Ask Coach"></textarea>
@@ -1831,7 +1731,6 @@
       </div>
     </section>
 
-    <!-- 块 2 · 对照：看录像 vs 一手数据 -->
     <section class="section" data-od-id="contrast" id="contrast">
       <div class="container stack" style="gap: 56px;">
         <div style="max-width: 720px;">
@@ -1867,7 +1766,6 @@
       </div>
     </section>
 
-    <!-- 块 3 · 无感采集 -->
     <section class="section" data-od-id="capture" id="capture">
       <div class="container grid-1-2">
         <div class="stack" style="gap: var(--gap-lg);">
@@ -1883,7 +1781,6 @@
         </div>
         <div>
 <div class="ac-history-mock-v6" role="img" aria-label="Aiming Cookie history page illustration: training runs grouped by day, round checkboxes on the left, orange scores and grey durations on the right, a few entries flagged with a red exclamation mark">
-  <!-- 56px 实底顶栏 -->
   <div class="ac-hv-head">
     <div class="ac-hv-head-col">
       <div class="ac-hv-topbar-left">
@@ -1908,7 +1805,6 @@
     </div>
   </div>
 
-  <!-- 按天分组列表 -->
   <div class="ac-hv-page">
     <div class="ac-hv-col">
       <section class="ac-hv-sec" aria-labelledby="ac-hv-pending-title">
@@ -2137,7 +2033,6 @@
       </div>
     </section>
 
-    <!-- 块 4 · 核心块：分数会骗人 + 长期训练循环 -->
     <section class="section" data-od-id="progress" id="progress">
       <div class="container stack" style="gap: 56px;">
         <div style="max-width: 800px;">
@@ -2182,7 +2077,6 @@
       </div>
     </section>
 
-    <!-- 块 5 · 指标与科学 + 手健康标语条 -->
     <section class="section" data-od-id="metrics" id="metrics">
       <div class="container stack" style="gap: 32px;">
         <div style="max-width: 720px; margin-bottom: 24px;">
@@ -2223,7 +2117,6 @@
       </div>
     </section>
 
-    <!-- 块 6 · Coach 三支柱 -->
     <section class="section" data-od-id="coach" id="coach">
       <div class="container stack" style="gap: 56px;">
         <div style="max-width: 720px;">
@@ -2255,7 +2148,6 @@
       </div>
     </section>
 
-    <!-- ⑩b Pricing tiers（在 Coach 与 FAQ 之间；CTA 两态与 ⑩ 共用探测结果） -->
     <section class="section pricing" id="pricing" data-od-id="pricing">
       <div class="container">
         <h2 class="pricing-title">Choose your plan</h2>
@@ -2286,7 +2178,6 @@
       </div>
     </section>
 
-    <!-- Block 9 · FAQ -->
     <section class="section" data-od-id="faq" id="faq">
       <div class="container stack" style="gap: 32px;">
         <div style="max-width: 720px;">
@@ -2349,7 +2240,6 @@
     </div>
   </footer>
   <script>
-    // ─── hero 产品 mock：真实视频播放 + 交互（v6 界面） ─────────────────
     (function () {
       const mock = document.querySelector('.ac-hero-mock-v6');
       const video = document.getElementById('acmVideo');
@@ -2373,7 +2263,6 @@
         const curr = video.currentTime || 0;
         const pct = dur ? (curr / dur) * 100 : 0;
         if (progress) progress.style.width = pct + '%';
-        // 播放头骑在轨道线上：轨道左右各留 11px 内距，按真实跨度像素定位
         if (cursor) {
           const w = Math.max(0, (cursor.parentElement ? cursor.parentElement.clientWidth : 0) - 22);
           cursor.style.left = (11 + (pct / 100) * w) + 'px';
@@ -2402,7 +2291,6 @@
         video.muted = !video.muted;
         btnMute.textContent = video.muted ? '🔇' : '🔊';
       });
-      // Coach 释义里的时间链接 → 视频跳转
       mock.querySelectorAll('.am-seeklink').forEach((link) => {
         link.addEventListener('click', (event) => {
           event.preventDefault();
@@ -2410,7 +2298,6 @@
           if (Number.isFinite(t)) { video.currentTime = t; setProgress(); }
         });
       });
-      // ── 移动端适配：1280 定宽整窗按容器宽等比缩放（桌面容器封顶仍 0.88） ──
       const wrap = mock.parentElement;
       const fitMock = () => {
         const cs = getComputedStyle(wrap);
@@ -2419,12 +2306,9 @@
       };
       fitMock();
       window.addEventListener('resize', fitMock);
-      // 兜底：容器尺寸真实变化就重算（不依赖 resize 事件派发，覆盖内嵌 webview 等）
       if (window.ResizeObserver) new ResizeObserver(fitMock).observe(wrap);
-      // 点视频舞台切换播放/暂停（触屏上播放键太小）
       const stage = mock.querySelector('.acm-player__stage');
       if (stage) stage.addEventListener('click', togglePlay);
-      // ⛶ 全屏：桌面走 requestFullscreen，iOS 视频走 webkitEnterFullscreen
       const btnFull = mock.querySelector('.acm-pbar-btn[aria-label="Fullscreen"]');
       if (btnFull) btnFull.addEventListener('click', () => {
         try {
@@ -2468,7 +2352,6 @@
 
   </script>
   <script>
-    // ─── 极简统计：页面浏览 + 下载点击（自托管 Worker，无 cookie、不存 IP 原文）───
     (function () {
       var send = function (d) {
         try { navigator.sendBeacon('/api/stats/c', new Blob([JSON.stringify(d)], { type: 'application/json' })); } catch (e) {}
@@ -2480,7 +2363,6 @@
       }, { passive: true });
     })();
 
-    // ─── 深色模式切换（持久化） ──────────────────────────────────────────
     const themeToggle = document.getElementById('themeToggle');
     const metaThemeColor = document.getElementById('metaThemeColor');
     const applyTheme = (dark) => {
@@ -2496,7 +2378,6 @@
       });
     }
 
-    // ─── 历史 mock：勾选联动「让 Coach 分析」胶囊 ────────────────────────
     const hvChecks = document.querySelectorAll('.ac-hv-check');
     const hvPill = document.querySelector('.ac-hv-coach-pill');
     if (hvChecks.length && hvPill) {
@@ -2509,7 +2390,6 @@
       hvChecks.forEach(c => c.addEventListener('change', syncHv));
     }
 
-    // ─── hero mock：工作态折叠行展开/收起 ──────────────────────────────
     const acmWork = document.getElementById('acmWork');
     if (acmWork) {
       const head = acmWork.querySelector('.acm-work__head');
@@ -2519,9 +2399,6 @@
       });
     }
 
-    // ─── ⑩ 账号入口 + ⑩b 价格块 CTA：/api/me/web 探测（两态共用一次结果） ──
-    // 未登录默认渲染；探测成功才切已登录。任何失败（网络/CORS/非 JSON/字段缺失）
-    // 都静默保留未登录态——不发 401、不抛错、控制台无报错。
     (function () {
       const ACCOUNTS = 'https://accounts.example.invalid';
       const entry = document.querySelector('[data-od-id="account-entry"]');
@@ -2539,6 +2416,7 @@
       const centerLink = entry.querySelector('.acct-item--account');
       const billingLink = entry.querySelector('[data-od-id="manage-subscription"]');
       const signOutBtn = entry.querySelector('[data-od-id="sign-out"]');
+      const signOutError = entry.querySelector('.acct-signout-error');
       const navAccount = document.querySelector('.nav-account');
       const subCtas = document.querySelectorAll('[data-cta="sub"]');
 
@@ -2553,16 +2431,15 @@
         panel.hidden = true;
         pill.setAttribute('aria-expanded', 'false');
       };
-      // 退出/会话过期：已登录 UI 整体退回未登录态
       const resetToSignedOut = () => {
         closePanel();
+        signOutError.hidden = true;
         entry.dataset.state = '';
         entry.dataset.plan = '';
         if (navAccount) {
           navAccount.href = ACCOUNTS + '/login';
           navAccount.textContent = 'Sign in';
         }
-        // Subscribe CTAs: 交由账号服务 302 到 /login?next=/pay，登录后直接落回购买页
         subCtas.forEach((el) => { el.href = ACCOUNTS + '/pay'; });
       };
       const showSignedIn = (me) => {
@@ -2596,7 +2473,6 @@
         billingLink.href = links.billing || ACCOUNTS + '/account/billing';
         entry.dataset.state = 'in';
         if (navAccount) {
-          // 窄屏收合菜单里的入口：已登录时给出邮箱前缀，点击直达账号中心
           navAccount.href = centerLink.href;
           navAccount.textContent = email ? email.split('@')[0] : 'Account';
         }
@@ -2614,24 +2490,38 @@
       document.addEventListener('keydown', (event) => {
         if (event.key === 'Escape' && entry.dataset.open === 'true') closePanel();
       });
-      signOutBtn.addEventListener('click', () => {
-        // 先本地退回未登录态，再通知服务端（失败也不回滚：本地已无登录 UI）
-        resetToSignedOut();
+      let signingOut = false;
+      signOutBtn.addEventListener('click', async () => {
+        if (signingOut) return;
+        signingOut = true;
+        signOutBtn.disabled = true;
+        signOutError.hidden = true;
         try {
-          fetch(ACCOUNTS + '/api/auth/sign-out', {
+          const response = await fetch(ACCOUNTS + '/api/auth/sign-out', {
             method: 'POST',
             credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
             body: '{}',
-          }).catch(() => {});
-        } catch (e) {}
+          });
+          if (!response.ok) {
+            signOutError.textContent = `Sign out failed (HTTP ${response.status}). Please try again.`;
+            signOutError.hidden = false;
+            return;
+          }
+          resetToSignedOut();
+        } catch (error) {
+          signOutError.textContent = 'Sign out failed because the account service could not be reached. Check your connection and try again.';
+          signOutError.hidden = false;
+        } finally {
+          signingOut = false;
+          signOutBtn.disabled = false;
+        }
       });
       try {
         fetch(ACCOUNTS + '/api/me/web', { credentials: 'include', headers: { Accept: 'application/json' } })
           .then((res) => (res.ok ? res.json() : null))
           .then((me) => {
             if (me && me.logged_in === true) { showSignedIn(me); return; }
-            // 明确未登录：CTA 直达登录页；探测无结论时保留 /pay（由账号服务 302 到登录）
             if (me && me.logged_in === false) subCtas.forEach((el) => { el.href = ACCOUNTS + '/pay'; });
           })
           .catch(() => {});
@@ -2640,13 +2530,6 @@
   </script>
 
   <style id="changelog-style">
-    /* ══════════════════════════════════════════════════════════════════
-       Release-notes modal (cl- prefix, fully scoped)
-       Form source of truth: .zcode/wireframes/release-announce-2026-09-24.html (view B)
-       All colors use the page's existing tokens (--surface/--fg/--muted/--border/--accent);
-       light/dark follows html.dark — no new theme mechanism.
-       Data: same JSON as the Chinese page, fetched from the site root (/changelog.json).
-       ══════════════════════════════════════════════════════════════════ */
     .cl-scrim {
       position: fixed; inset: 0; z-index: 200;
       background: rgba(36, 33, 29, .4);
@@ -2673,7 +2556,6 @@
       font-size: 18px; line-height: 1;
     }
     .cl-close:hover { background: var(--fg-soft); color: var(--fg); }
-    /* 固定窗口 + 内容滚动（右侧滚动条常驻可见，点点 0926 拍板） */
     .cl-body { padding: 0 20px 20px 24px; overflow-y: scroll; flex: 1; min-height: 0; }
     .cl-body::-webkit-scrollbar { width: 8px; }
     .cl-body::-webkit-scrollbar-track { background: transparent; }
@@ -2702,7 +2584,6 @@
     .cl-error { margin: 8px 0 12px; font-size: 14px; color: var(--muted); }
   </style>
 
-  <!-- Release-notes modal: content rendered from /changelog.json (same source as the Chinese page) -->
   <div class="cl-scrim" id="clScrim" aria-hidden="true">
     <div class="changelog-modal" role="dialog" aria-modal="true" aria-label="Release notes">
       <div class="cl-head">
@@ -2718,7 +2599,6 @@
   </div>
 
   <script>
-    // ─── Release-notes modal (single source changelog.json; #changelog hash opens it) ───
     (function () {
       var scrim = document.getElementById('clScrim');
       var body = document.getElementById('clBody');
@@ -2759,7 +2639,6 @@
       var fail = function () {
         body.innerHTML = '<p class="cl-error">' + T.err + '</p>';
       };
-      // 英文页在 /en/ 下，绝对路径取站点根的同一份 JSON，避免两份漂移
       fetch('/changelog.json', { headers: { Accept: 'application/json' } })
         .then(function (res) { if (!res.ok) throw new Error(res.status); return res.json(); })
         .then(render)

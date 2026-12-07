@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import struct
+from typing import NamedTuple
 
 # 每次附着的浅校验上限：云表/缓存条目也要过布局判读才敢用（proc 在场时）
 CLOUD_TIMEOUT_SECONDS = 3.0
@@ -161,7 +162,8 @@ def locate_guoa(p, exe_path):
 
     签名（FixedUObjectArray @ S，8 字节对齐）：u64(S)=chunkptr 可读模块外堆指针、
     i32(S+0x10)==0x1000000、i32(S+0x14) in (0,maxe]、i32(S+0x18)==0x100、
-    i32(S+0x1C) in (0,maxc]。GUOA 表键 = S-0x20（fuobj+0x10 解读）。
+    i32(S+0x1C) in (0,maxc]。签名命中 MaxElements @ S+0x10；
+    GUOA 表键 = S-0x10，即命中 RVA 减 0x20。
     验收：parse 同布局 + FName 探针可读率 ≥60%（≥20 样本）。
     """
     import numpy as np
@@ -196,14 +198,13 @@ def locate_guoa(p, exe_path):
                 hits.append(off)
     print("[offsets] 自定位：布局签名命中 %d 处" % len(hits))
 
-    for s in hits:
-        s_addr = p.base + s
-        chunkptr = p.u64(s_addr - 0x10)
+    for max_elements_rva in hits:
+        chunkptr = p.u64(p.base + max_elements_rva - 0x10)
         if not chunkptr or not (p.read(chunkptr, 8)):
             continue
         if p.base <= chunkptr < p.base + hi:
             continue
-        guoa_rva = s - 0x20
+        guoa_rva = max_elements_rva - 0x20
         if _guoa_probe_ok(p, p.base + guoa_rva, blocks_rt, nm):
             print("[offsets] 自定位成功：GUObjectArray=0x%x（探针验收通过）" % guoa_rva)
             return {"label": "自动定位 %s" % time_str(),
@@ -214,48 +215,96 @@ def locate_guoa(p, exe_path):
     return None
 
 
+class ObjectArrayLayoutError(RuntimeError):
+    pass
+
+
+class ObjectArrayLayout(NamedTuple):
+    header: int
+    chunks: int
+    per_chunk: int
+    stride: int
+    count: int
+    chunk_count: int
+
+    def objects(self, p, limit=None):
+        count = self.count if limit is None else min(self.count, limit)
+        for first in range(0, count, self.per_chunk):
+            take = min(self.per_chunk, count - first)
+            chunk = p.u64(self.chunks + first // self.per_chunk * 8)
+            data = p.read(chunk, take * self.stride) if chunk else None
+            if data is None or len(data) != take * self.stride:
+                raise ObjectArrayLayoutError("GUObjectArray 对象块读取失败")
+            for i in range(take):
+                yield struct.unpack_from("<Q", data, i * self.stride)[0]
+
+
+def object_array_headers(p, guoa):
+    for header in (guoa + 0x10, guoa):
+        raw = p.read(header, 0x20)
+        if raw is None or len(raw) != 0x20:
+            continue
+        chunks, maxe, count, maxc, numc = struct.unpack("<Q8x4i", raw)
+        if not (0 < count <= maxe <= 64_000_000 and 0 < numc <= maxc <= 4096):
+            continue
+        per_chunk = maxe // maxc
+        if count <= numc * per_chunk and chunks and p.read(chunks, 8):
+            yield ObjectArrayLayout(header, chunks, per_chunk, 0x18, count, numc)
+
+
+def detect_object_array(p, guoa):
+    """Resolve the same header, chunk list and item stride for every consumer."""
+    best = None
+    best_ratio = 0.7
+    for layout in object_array_headers(p, guoa):
+        for chunks in (layout.chunks, layout.header + 0x20):
+            for stride in (0x18, 0x14, 0x10, 0x20):
+                candidate = layout._replace(chunks=chunks, stride=stride)
+                try:
+                    good = sum(1 for obj in candidate.objects(p, 64)
+                               if obj and p.read(obj, 0x30))
+                except ObjectArrayLayoutError:
+                    continue
+                ratio = good / min(64, candidate.count)
+                if ratio > best_ratio:
+                    best, best_ratio = candidate, ratio
+                    if ratio == 1:
+                        return best
+    if best is None:
+        raise ObjectArrayLayoutError("GUObjectArray 布局未匹配")
+    return best
+
+
 def _guoa_probe_ok(p, guoa_addr, blocks_rt, nm):
-    """对候选 GUOA 做布局判读 + FName 探针。判读复用 parse_object_array 同款经验规则。"""
-    for arr_base in (guoa_addr + 0x10, guoa_addr):
-        chunkptr = p.u64(arr_base)
-        maxe = p.i32(arr_base + 0x10)
-        nume = p.i32(arr_base + 0x14)
-        maxc = p.i32(arr_base + 0x18)
-        numc = p.i32(arr_base + 0x1C)
-        if not chunkptr or not p.read(chunkptr, 8):
-            continue
-        if not (0 < nume <= maxe <= 64_000_000) or not (0 < numc <= maxc <= 4096):
-            continue
-        per_chunk = maxe // maxc if maxc else 65536
-        probes = readable = 0
-        for c in range(numc):
-            if probes >= 200:
-                break
-            ch = p.u64(chunkptr + c * 8)
-            if not ch or not p.read(ch, 8):
-                continue
-            take = min(per_chunk, nume - c * per_chunk, 200 - probes)
-            if take <= 0:
-                # 布局校验不约束 numc ≤ ceil(nume/per_chunk)：垃圾内存候选可令
-                # nume - c*per_chunk < 0。chunk c 覆盖 [c*per_chunk,(c+1)*per_chunk)，
-                # 此后 chunk 只会更负且无剩余元素——钳到 0 并 break，绝不用负数
-                # 长度调 p.read（会抛 ValueError 穿透打崩采集子进程）。
-                break
-            blob = p.read(ch, take * 0x18)
-            if not blob:
-                continue
-            for k in range(take):
-                obj = struct.unpack_from("<Q", blob, k * 0x18)[0]
-                if obj and p.read(obj, 0x20):
-                    idx = p.i32(obj + 0x18)
-                    if idx and 0 < idx < (1 << 22):
-                        probes += 1
-                        if nm.read_class_name(p, blocks_rt, idx):
-                            readable += 1
-        rate = readable / probes if probes else 0.0
-        if probes >= FNAME_PROBE_MIN_SAMPLES and rate >= FNAME_PROBE_MIN:
-            return True
-    return False
+    probes = readable = 0
+    try:
+        layout = detect_object_array(p, guoa_addr)
+        for obj in layout.objects(p, 200):
+            idx = p.i32(obj + 0x18) if obj else None
+            if idx and 0 < idx < (1 << 22):
+                probes += 1
+                if nm.read_class_name(p, blocks_rt, idx):
+                    readable += 1
+    except ObjectArrayLayoutError:
+        return False
+    return probes >= FNAME_PROBE_MIN_SAMPLES and readable / probes >= FNAME_PROBE_MIN
+
+
+def _entry_usable(entry, proc, *, check_names):
+    if not entry_structural_ok(entry):
+        return False
+    if proc is None:
+        return True
+    guoa = proc.base + int(entry["rva_guobjectarray"], 16)
+    if check_names and entry.get("rva_blocks_expect"):
+        import names
+        blocks = proc.base + int(entry["rva_blocks_expect"], 16)
+        return _guoa_probe_ok(proc, guoa, blocks, names)
+    try:
+        detect_object_array(proc, guoa)
+    except ObjectArrayLayoutError:
+        return False
+    return True
 
 
 def time_str():
@@ -265,30 +314,32 @@ def time_str():
 
 # ---------------- 分辨率链入口 ----------------
 
-def resolve(exe_path, digest=None, proc=None):
+def resolve(exe_path, digest=None, proc=None, *, rescan=False):
     """按四级链解析偏移表项。成功返回 (digest, entry, source)；全败 raise RuntimeError。
 
-    source ∈ {"bundled", "cache", "cloud", "auto"}。proc 仅第 4 级需要。
+    source ∈ {"bundled", "cache", "cloud", "auto"}。proc 在场时也验证已有条目的实际布局。
     """
     if digest is None:
         digest = sha256_of_file(exe_path)
 
-    for source, path in (("bundled", bundled_table_path()),
-                         ("cache", user_cache_path())):
+    tables = () if rescan else (("bundled", bundled_table_path()), ("cache", user_cache_path()))
+    for source, path in tables:
         table = load_table(path)
         if table is None:
             continue
         ent = table.get(digest)
         if ent is not None:
-            if entry_structural_ok(ent):
+            if _entry_usable(ent, proc, check_names=source == "cache"):
                 return digest, ent, source
             print("[offsets] %s 表含坏条目（跳过）: %s" % (source, path))
 
     base = cloud_base_url()
-    if base:
+    if base and not rescan:
         ent = cloud_fetch(digest, base)
         if ent is not None:
-            return digest, ent, "cloud"
+            if _entry_usable(ent, proc, check_names=True):
+                return digest, ent, "cloud"
+            print("[offsets] 云表布局校验失败，继续自定位")
 
     if proc is not None:
         ent = locate_guoa(proc, exe_path)

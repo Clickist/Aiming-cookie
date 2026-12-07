@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import codecs
 from pathlib import Path
 
 import pandas as pd
@@ -25,17 +26,32 @@ def _make_stats(config: dict[str, str]) -> KovaaKStats:
     )
 
 
-def test_parse_stats_bytes_matches_file_parser():
+@pytest.mark.parametrize(("encoding", "bom"), [
+    ("utf-8", b""),
+    ("utf-8", codecs.BOM_UTF8),
+    ("utf-16-le", codecs.BOM_UTF16_LE),
+    ("utf-16-be", codecs.BOM_UTF16_BE),
+])
+def test_parse_stats_bytes_matches_file_parser(encoding, bom):
     source = Path(
         "data/1wall 6targets small - Challenge - 2026.06.23-23.44.51 Stats.csv"
     )
     from_file = parse_stats_csv(source)
-    from_bytes = parse_stats_bytes(source.read_bytes(), file_name=source.name)
+    text = source.read_text(encoding="utf-8-sig")
+    from_bytes = parse_stats_bytes(bom + text.encode(encoding), file_name=source.name)
 
     assert from_bytes.summary == from_file.summary
     assert from_bytes.config == from_file.config
     assert from_bytes.file_name == from_file.file_name
     assert from_bytes.kills.equals(from_file.kills)
+    assert from_bytes.weapon_aggregates == from_file.weapon_aggregates
+
+
+def test_truncated_utf16_stats_rejects_partial_code_unit():
+    source = Path("data/1wall 6targets small - Challenge - 2026.06.23-23.44.51 Stats.csv")
+    data = codecs.BOM_UTF16_LE + source.read_text(encoding="utf-8-sig").encode("utf-16-le")
+    with pytest.raises(ValueError, match="UTF-16"):
+        parse_stats_bytes(data[:-1])
 
 
 def test_stats_preserve_millisecond_start_unwrap_midnight_and_parse_weapon_aggregates():
@@ -80,9 +96,6 @@ def test_stats_preserve_millisecond_start_unwrap_midnight_and_parse_weapon_aggre
     }
 
 
-# ---------------------------------------------------------------------------
-# 各 game yaw → cm/360 正确计算
-# ---------------------------------------------------------------------------
 
 
 def test_cm_per_360_valorant():
@@ -103,7 +116,6 @@ def test_cm_per_360_source_engine():
     """
     s = _make_stats({"Sens Scale": "Source", "DPI": "800", "Horiz Sens": "1.0"})
     assert s.yaw == 0.022
-    # 914.4 / (0.022 × 1.0 × 800) = 51.954...
     assert abs(s.cm_per_360 - 51.95) < 0.01
 
 
@@ -111,13 +123,9 @@ def test_cm_per_360_overwatch():
     """Overwatch yaw=0.0066: 不同 game 不同 yaw(验证 yaw 表区分 game)。"""
     s = _make_stats({"Sens Scale": "Overwatch", "DPI": "1600", "Horiz Sens": "5.0"})
     assert s.yaw == 0.0066
-    # 914.4 / (0.0066 × 5.0 × 1600) = 17.318...
     assert abs(s.cm_per_360 - 17.32) < 0.01
 
 
-# ---------------------------------------------------------------------------
-# Fallback:未知 game / 缺字段 / 特殊 scale
-# ---------------------------------------------------------------------------
 
 
 def test_cm_per_360_unknown_game_returns_none():
@@ -142,7 +150,6 @@ def test_cm_per_360_scale_is_cm360_uses_horiz_directly():
 def test_cm_per_360_missing_dpi_returns_none():
     """缺 DPI 字段 → 无法算 → None(不崩)。"""
     s = _make_stats({"Sens Scale": "Valorant", "Horiz Sens": "0.16"})
-    # dpi property 会 KeyError;cm_per_360 的 try/except 捕获 → None
     assert s.cm_per_360 is None
 
 
@@ -160,7 +167,6 @@ def test_cm_per_360_empty_config_returns_none():
     assert s.cm_per_360 is None
 
 
-# --- [rb P1-2 2026-10-11] summary 块截断按 ValueError 合同失败 ---
 
 _VALID_KILL_HEADER = ",".join([
     "Kill #", "Timestamp", "Bot", "Weapon", "TTK", "Shots", "Hits",
@@ -200,3 +206,15 @@ def test_challenge_start_property_raises_value_error_for_missing_key():
     stats = _make_stats({})
     with pytest.raises(ValueError, match="Challenge Start"):
         stats.challenge_start  # noqa: B018 (property raises)
+
+
+def test_kill_table_matches_official_rows_and_supports_positional_access():
+    csv = Path("data/1wall 6targets small - Challenge - 2026.06.23-23.44.51 Stats.csv")
+    stats = parse_stats_csv(csv)
+    kills = stats.kills
+    assert len(kills.index) == int(stats.summary["Kills"]) == 114
+    assert not kills.empty and "time_s" in kills and "Shots" in kills.columns
+    assert kills.iloc[0]["time_s"] == kills["time_s"].min()
+    assert kills.iloc[-1, -1] == kills["time_s"].max()
+    assert kills["Shots"].tolist() == [row["Shots"] for _, row in kills.iterrows()]
+    assert kills.iloc[:1].to_dict("records") == [kills.iloc[0]]

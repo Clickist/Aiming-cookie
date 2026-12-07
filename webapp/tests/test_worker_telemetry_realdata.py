@@ -48,12 +48,12 @@ def _dynamic_scenario_resolution() -> dict:
     })
     return resolution
 
-REAL_CLEANED = Path(r"C:\Users\袜子\Desktop\FPSAimTrainer\analysis\external\cleaned")
+REAL_CLEANED = Path.home() / "Desktop/FPSAimTrainer/analysis/external/cleaned"
 SESSION = REAL_CLEANED / "final_0831"
 SESSION_DIR = SESSION / "target_poll_out_0831_003140"
 SOURCE_FILE = "target_poll_out_0831_003140.jsonl"
-PIPELINE_ROUND = 7    # 单目标单生命轮：continuous_tracking family 的真实样本
-GEOMETRY_ROUND = 3    # manifest.check 有回执的多目标点击轮
+PIPELINE_ROUND = 7
+GEOMETRY_ROUND = 3
 
 if not SESSION_DIR.is_dir():
     pytest.skip(
@@ -95,7 +95,6 @@ def _pair_window_ms(round_number: int) -> tuple[int, int]:
     assert anchor.get("epoch_start_est") is not None
     rounds = _all_rounds()
     entry = next(item for item in rounds if item["round"] == round_number)
-    # 轮范围可能相互重叠（如 r4 覆盖 r5/r6 的时间段）：边界要对全体轮收敛。
     earlier_ends = [
         float(item["t_end"]) for item in rounds if item["t_start"] < entry["t_start"]
     ]
@@ -122,7 +121,6 @@ async def _import_real_session(round_number: int = PIPELINE_ROUND):
     trace = _data_root() / "e2e-trace.bin"
     stats.write_bytes(b"stats")
     performance.write_bytes(b"performance")
-    # 整窗 2Hz 交替按键 -> ~280 个左键 rising edge（动态点击的 click 锚点）。
     trace_points = []
     for offset in range(0, (end_ms - start_ms), 500):
         trace_points.append({
@@ -182,7 +180,6 @@ async def test_full_worker_pipeline_on_real_final0831_round7():
     """
     run, summary = await _import_real_session(PIPELINE_ROUND)
 
-    # 导入门：13 轮全部成功导入且无失败。
     assert summary["failed"] == 0
     assert summary["imported"] >= 13
 
@@ -240,17 +237,11 @@ async def test_full_worker_pipeline_on_real_final0831_round7():
         "webapp.backend.worker._maybe_commit_analysis_evidence",
         side_effect=identity_evidence,
     ), patch(
-        "webapp.backend.worker.run_visual_preprocessing_isolated",
-        new=AsyncMock(),
-    ) as cv_plain, patch(
-        "webapp.backend.worker.run_continuous_tracking_pipeline_isolated",
-        new=AsyncMock(),
-    ) as cv_pipeline:
+        "asyncio.create_subprocess_exec",
+    ) as spawn:
         assert await worker.process_one() is True
 
-    # CV 子进程一次都不该被触发。
-    cv_plain.assert_not_called()
-    cv_pipeline.assert_not_called()
+    spawn.assert_not_called()
 
     assert len(completed) == 1
     result = completed[0]
@@ -333,16 +324,11 @@ async def test_unreviewed_tracking_scenario_runs_full_pipeline_on_real_telemetry
         "webapp.backend.worker._maybe_commit_analysis_evidence",
         side_effect=identity_evidence,
     ), patch(
-        "webapp.backend.worker.run_visual_preprocessing_isolated",
-        new=AsyncMock(),
-    ) as cv_plain, patch(
-        "webapp.backend.worker.run_continuous_tracking_pipeline_isolated",
-        new=AsyncMock(),
-    ) as cv_pipeline:
+        "asyncio.create_subprocess_exec",
+    ) as spawn:
         assert await worker.process_one() is True
 
-    cv_plain.assert_not_called()
-    cv_pipeline.assert_not_called()
+    spawn.assert_not_called()
     assert len(completed) == 1
     result = completed[0]
     assert result["analysis_version"] == "continuous_tracking.v1", (
@@ -415,17 +401,16 @@ async def test_mega_round_fails_closed_to_observable_outcome_only():
         "webapp.backend.worker._maybe_commit_analysis_evidence",
         side_effect=identity_evidence,
     ), patch(
-        "webapp.backend.worker.run_visual_preprocessing_isolated",
-        new=AsyncMock(),
-    ):
+        "asyncio.create_subprocess_exec",
+    ) as spawn:
         assert await worker.process_one() is True
+    spawn.assert_not_called()
 
     assert len(completed) == 1
     result = completed[0]
     assert result["analysis_version"] == "scenario_outcome_only.v1"
     limitations = (result.get("deterministic") or {}).get("limitations") or []
     assert "dynamic_clicking_visual_quality_unavailable" in limitations
-    # producer 视觉产物本身仍如实进入结果（来源可区分，降级可观测）。
     assert (
         result["deterministic"]["visual_validation"]["producer_version"]
         == "telemetry_signals.v1"
@@ -438,7 +423,6 @@ async def test_mega_round_fails_closed_to_observable_outcome_only():
 @pytest.mark.asyncio
 async def test_producer_geometry_matches_manifest_check_magnitude():
     """producer 几何自检 vs merge_manifest.check（round 3）：同量级且 <1°。"""
-    # 复用导入链路拿到冻结副本（ext id 由 dedup key 派生，直接扫临时根）。
     await _import_real_session(GEOMETRY_ROUND)
     external_run_id = _find_round_meta_external_id(GEOMETRY_ROUND)
     start_ms, end_ms = _pair_window_ms(GEOMETRY_ROUND)
@@ -485,7 +469,6 @@ async def test_producer_geometry_matches_manifest_check_magnitude():
         f"median={producer_median:.3f}deg | manifest median="
         f"{manifest_round['median_deg']}deg (n={manifest_round['n']})"
     )
-    # SIDECARS §5/§7 同一口径：池化中位 <1.0°，且与 manifest 回执同量级。
     assert producer_median < 1.0
     assert producer_median < manifest_round["median_deg"] * 3 + 0.1
 

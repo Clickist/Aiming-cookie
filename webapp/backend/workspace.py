@@ -44,6 +44,19 @@ def session_dir(session_id: int | str) -> Path:
     return path
 
 
+def resolve_managed_session_video(session_id: int, value: object) -> Path | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        path = Path(value).resolve(strict=True)
+        path.relative_to(session_dir(session_id))
+        if path.suffix.lower() == ".mp4" and path.is_file():
+            return path
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return None
+
+
 def remove_session_workspace(session_id: int | str) -> bool:
     """Remove the session workspace directory if it exists. Returns True if removed."""
     path = session_dir(session_id)

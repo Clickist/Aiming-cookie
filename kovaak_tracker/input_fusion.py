@@ -33,6 +33,7 @@ pitch 分量取反）。px 线性差在大偏角段会扭曲线性组合的方�
 from __future__ import annotations
 
 import math
+from bisect import bisect_left, bisect_right
 from collections.abc import Mapping, Sequence
 
 
@@ -42,20 +43,11 @@ class InputFusionError(ValueError):
 
 FUSION_VERSION = "input_fusion.v1"
 
-# 按压沿两源配对容差：run 54101 实测残差中位 2ms / max 18ms；典型点射局
-# 相邻按压间隔 >= 100ms，20ms 不会把两发不同的按压并成一对。
 PRESS_EDGE_MATCH_TOLERANCE_MS = 20
-# Raw Input buttons 位掩码的左键位（与 kovaak_snapshot_codec 合同一致）。
 LEFT_BUTTON_BIT = 1
-# 角速度流聚合窗（ms）：~1kHz trace 点聚成 20ms 桶，吸收逐点抖动；窗起点
-# 即发起时刻的量化精度。
 MOTION_WINDOW_MS = 20
-# 运动发起角速度阈值（deg/s）：run 54095 实测全窗角速度 p50=37 / p75=96，
-# 50 deg/s 落在持枪微抖（<30）与转火摆臂（>90）之间。
 MOTION_ONSET_THRESHOLD_DEG_S = 50.0
-# 锚事件后的发起搜索上限（ms）：超过即记无发起（无运动段），不外推。
 MOTION_ONSET_MAX_SEARCH_MS = 1500
-# px -> 角域方位所需的中心准星兜底（虚拟视口中心，producer 投影合同）。
 VIEWPORT_CENTER_X_PX = 960.0
 VIEWPORT_CENTER_Y_PX = 540.0
 
@@ -98,6 +90,37 @@ def left_press_edges(
     return edges
 
 
+def _ordered_press_matches(trace: list[int], telemetry: list[int], tolerance: int) -> dict[int, int]:
+    """Prefix DP. Each row stores only trace prefixes inside this telemetry edge's window.
+
+    Scores compare by count, negative cost, then the two selected index sets.
+    Earlier edges occupy higher bits, so equal-cost paths prefer earlier trace
+    indices, then earlier telemetry indices. The two sets pair in sorted order.
+    """
+    previous = [(0, 0, 0, 0)]
+    previous_lo = 0
+    for j, time in enumerate(telemetry):
+        lo = bisect_left(trace, time - tolerance)
+        hi = bisect_right(trace, time + tolerance, lo)
+        if lo == hi:
+            continue
+        # To the right of its window, the previous row keeps its last score.
+        last = len(previous) - 1
+        row = [previous[min(lo - previous_lo, last)]]
+        telemetry_bit = 1 << (len(telemetry) - 1 - j)
+        for i in range(lo, hi):
+            k = i - previous_lo
+            count, cost, traces, times = previous[min(k, last)]
+            match = (count + 1, cost - abs(trace[i] - time),
+                     traces | (1 << (len(trace) - 1 - i)), times | telemetry_bit)
+            row.append(max(match, row[-1], previous[min(k + 1, last)]))
+        previous, previous_lo = row, lo
+    _, _, traces, times = previous[-1]
+    trace_indices = (i for i, bit in enumerate(f"{traces:0{len(trace)}b}") if bit == "1")
+    telemetry_indices = (j for j, bit in enumerate(f"{times:0{len(telemetry)}b}") if bit == "1")
+    return dict(zip(telemetry_indices, trace_indices))
+
+
 def fuse_press_edges(
     trace_edge_ms: Sequence[int],
     telemetry_edge_ms: Sequence[int],
@@ -106,8 +129,8 @@ def fuse_press_edges(
 ) -> dict:
     """两源按压沿互备融合：遥测优先，trace 回填/交叉验证。
 
-    配对为确定性贪心：按遥测沿时序，各取容差内最近的未用 trace 沿（并列
-    取更早的 trace 沿）。matched 对取遥测时刻（来源 ``telemetry``），残差
+    容差窗内保序配对：先最大化匹配数，再最小化总绝对残差，并列优先更早的
+    trace 沿。matched 对取遥测时刻（来源 ``telemetry``），残差
     = trace − telemetry；仅 trace 出现的沿作为回填（来源 ``trace``）。
 
     Returns ``{"edges": [...], "validation": {...}}``；edges 按 time_ms 升序，
@@ -120,22 +143,13 @@ def fuse_press_edges(
     telemetry_edges = [int(value) for value in telemetry_edge_ms]
     if trace_edges != sorted(trace_edges) or telemetry_edges != sorted(telemetry_edges):
         raise InputFusionError("press edge series must be sorted")
-    used = [False] * len(trace_edges)
+    matches = _ordered_press_matches(trace_edges, telemetry_edges, tolerance_ms)
+    used = set(matches.values())
     residuals: list[int] = []
     edges: list[dict] = []
-    matched_count = 0
-    for telemetry_time in telemetry_edges:
-        best_index: int | None = None
-        best_distance: int | None = None
-        for index, trace_time in enumerate(trace_edges):
-            if used[index]:
-                continue
-            distance = abs(trace_time - telemetry_time)
-            if distance > tolerance_ms:
-                continue
-            if best_distance is None or distance < best_distance:
-                best_index = index
-                best_distance = distance
+    matched_count = len(matches)
+    for j, telemetry_time in enumerate(telemetry_edges):
+        best_index = matches.get(j)
         if best_index is None:
             edges.append({
                 "time_ms": telemetry_time,
@@ -144,8 +158,6 @@ def fuse_press_edges(
                 "residual_ms": None,
             })
             continue
-        used[best_index] = True
-        matched_count += 1
         residual = trace_edges[best_index] - telemetry_time
         residuals.append(residual)
         edges.append({
@@ -155,7 +167,7 @@ def fuse_press_edges(
             "residual_ms": residual,
         })
     for index, trace_time in enumerate(trace_edges):
-        if not used[index]:
+        if index not in used:
             edges.append({
                 "time_ms": trace_time,
                 "source": "trace",
@@ -180,7 +192,7 @@ def fuse_press_edges(
         "matched": matched_count,
         "telemetry_only": len(telemetry_edges) - matched_count,
         "trace_only": len(trace_edges) - matched_count,
-        "residual_max_ms": max(residuals) if residuals else None,
+        "residual_max_ms": max(map(abs, residuals), default=None),
         "residual_median_ms": residual_median,
     }
     return {"edges": edges, "validation": validation}

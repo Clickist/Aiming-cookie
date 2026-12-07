@@ -16,7 +16,7 @@ from .contracts import (
     validate_scenario_resolution_v1,
 )
 from . import file_store
-from .workspace import session_dir
+from .workspace import resolve_managed_session_video
 
 log = logging.getLogger(__name__)
 
@@ -51,8 +51,6 @@ def _safe_identity(value: object) -> str | None:
 
 
 def _safe_input_mode(value: object) -> str | None:
-    # telemetry_multimodal 执行语义与 multimodal 等价（本切片仅完成 tier 流动）：
-    # 趋势可比性按等价档位判定，避免遥测 run 与既有 multimodal 基线失配。
     if not (isinstance(value, str) and value in _V2_INPUT_MODES):
         return None
     return "multimodal" if value == "telemetry_multimodal" else value
@@ -712,17 +710,6 @@ def _snapshot_source_availability(source: object) -> str:
     )
 
 
-def _is_managed_session_file(session_id: int, value: object) -> bool:
-    if not isinstance(value, str) or not value:
-        return False
-    try:
-        path = Path(value).resolve()
-        path.relative_to(session_dir(session_id))
-    except (OSError, ValueError):
-        return False
-    return path.suffix.lower() == ".mp4" and path.is_file()
-
-
 def _manifest_is_path_free(value: object) -> bool:
     if isinstance(value, dict):
         for key, child in value.items():
@@ -818,7 +805,7 @@ def visual_replay_capability(session: dict) -> dict[str, object]:
         ):
             contracted = True
 
-    managed_file = _is_managed_session_file(session_id, session.get("video_path"))
+    managed_file = resolve_managed_session_video(session_id, session.get("video_path"))
     if contracted and managed_file:
         return {
             "kind": "seekable_mp4",
@@ -829,8 +816,6 @@ def visual_replay_capability(session: dict) -> dict[str, object]:
             "reason": None,
         }
     if input_mode == "input_native" and not mp4_evidence_seen:
-        # 历史 input_native（档位收敛前）从不记录 mp4 证据：本档无回放是事实，
-        # 不是视频丢失。
         return {
             "kind": "native_only",
             "available": False,

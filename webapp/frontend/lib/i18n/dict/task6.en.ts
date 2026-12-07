@@ -1,7 +1,4 @@
-// 批 4（CoachPanel + task6 设置面）en 分片：与 dict/task6.zh.ts 键集保持一致，聚合处
-// en-US.ts 的 satisfies 强制校验。翻译口径见 .zcode/i18n-conventions.md。
 export const task6En = {
-  // ── components/task6/CoachPanel.tsx —— 能力态 / 错误标题 ────────────────
   "coach.capability.unconfigured": "No Provider configured yet",
   "coach.capability.authExpired": "Provider credentials have expired",
   "coach.capability.needsReauth": "Provider needs to be authorized again",
@@ -16,7 +13,6 @@ export const task6En = {
   "coach.status.loading": "Reading",
   "coach.status.ready": "Ready",
 
-  // ── CoachPanel.tsx —— 发送 / 队列 / 重试 / 中断 ────────────────────────
   "coach.send.failedRetry": "Message not sent. Your draft is kept — please try again.",
   "coach.send.desktopRuntimeUnavailable": "The desktop runtime is temporarily unavailable. Your draft is kept — restart the app and try again.",
   "coach.send.failedWithReason": "Message not sent, draft kept: {reason}",
@@ -44,7 +40,6 @@ export const task6En = {
   "coach.retry.runLost": "The original turn was lost. Your question is back in the input box — confirm and send it again.",
   "coach.toast.kovaakOpenFailed": "Couldn't ask KovaaK to open. Please try again later",
 
-  // ── CoachPanel.tsx —— 当前训练 chip / 面板 ─────────────────────────────
   "coach.training.statusActive": "In progress",
   "coach.training.statusPlanned": "Planned",
   "coach.training.statusCompleted": "Completed",
@@ -72,7 +67,6 @@ export const task6En = {
   "coach.training.askCoach": "Ask Coach",
   "coach.training.deletePlan": "Delete training plan",
 
-  // ── CoachPanel.tsx —— TOOL_COMMAND_LABELS 映射 ──────────────────────────
   "coach.tool.getAnalysisSummary": "Read attached analysis",
   "coach.tool.getCoachKnowledge": "Look up training knowledge",
   "coach.tool.runProductCommand": "Query product data",
@@ -123,7 +117,6 @@ export const task6En = {
   "coach.step.understanding": "Understanding the question and analyzing context",
   "coach.intent.kovaakItem": "Please look at how to practice the KovaaK scenario \"{name}\" first.",
 
-  // ── CoachPanel.tsx —— 划选引用 / @ 引用 ────────────────────────────────
   "coach.quote.tooLong": "The selected quote exceeds the {max}-character limit. Please choose a shorter passage.",
   "coach.quote.listLabel": "Quoted Coach messages",
   "coach.quote.removeLabel": "Delete this quote",
@@ -136,7 +129,6 @@ export const task6En = {
   "coach.mention.removeRefLabel": "Remove this reference",
   "coach.mention.removeRefTitle": "Remove reference",
 
-  // ── CoachPanel.tsx —— composer / 发送键 ────────────────────────────────
   "coach.composer.ariaLabel": "Ask Coach",
   "coach.composer.placeholder": "Ask Coach anything — training, or let it operate the app for you…",
   "coach.composer.placeholderBusy": "Keep typing to queue a follow-up",
@@ -147,7 +139,6 @@ export const task6En = {
   "coach.composer.stoppingLabel": "Stopping",
   "coach.composer.stoppingTitle": "Stop requested — waiting for the current reply to truly finish…",
 
-  // ── CoachPanel.tsx —— 空对话首页 / 讨论条 / 消息区 / 错误卡 ─────────────
   "coach.home.chipsLabel": "Try asking this",
   "coach.home.chipTitle": "Fills the input box — edit before sending",
   "coach.discussion.barLabel": "Analyses in this discussion",
@@ -180,7 +171,6 @@ export const task6En = {
   "coach.state.openSettings": "Open Provider settings",
   "coach.state.unavailable": "Coach temporarily unavailable",
 
-  // ── components/task6/CoachRunActivity.tsx —— 工作流呈现 ────────────────
   "coach.activity.durationSeconds": "{n}s",
   "coach.activity.eta": "ETA about {n}s",
   "coach.activity.etaSuffix": " · ETA about {n}s",
@@ -198,7 +188,6 @@ export const task6En = {
   "coach.activity.groupSummary": "{label} · {count}×",
   "coach.activity.groupSummaryTotal": "{label} · {count}× · total {duration}",
 
-  // ── components/task6/CoachModelMenu.tsx —— 模型 / 思考力度 ──────────────
   "coach.model.switchTitle": "Switch model (takes effect on the next reply)",
   "coach.model.menuLabel": "Models of the current Provider",
   "coach.model.effortLabel": "Reasoning effort",
@@ -213,7 +202,6 @@ export const task6En = {
   "coach.effort.medium": "Medium",
   "coach.effort.high": "High",
 
-  // ── components/task6/SettingsWorkspace.tsx —— 骨架 / 导航 / 退出 ─────────
   "settings.nav.general": "General",
   "settings.nav.llmProvider": "LLM Provider",
   "settings.nav.knowledge": "Knowledge base",
@@ -231,7 +219,6 @@ export const task6En = {
   "settings.dialog.confirm": "Confirm",
   "settings.dialog.confirmTitle": "Confirm action",
 
-  // ── SettingsWorkspace.tsx —— 通用屏（主题 / Profile 默认值 / 应用更新）───
   "settings.section.generalNote": "Theme, Profile defaults, and app updates.",
   "settings.theme.title": "Theme",
   "settings.theme.desc": "Follow the system or set it manually.",
@@ -254,6 +241,8 @@ export const task6En = {
   "settings.update.chipDownloading": "Downloading {pct}%",
   "settings.update.chipDownloadingPlain": "Downloading",
   "settings.update.chipInstalling": "Installing",
+  "settings.update.chipRestartRequired": "Restart required",
+  "settings.update.chipInstallFailed": "Install failed",
   "settings.update.currentVersion": "Current version",
   "settings.update.versionSuffix": " v{version}",
   "settings.update.checkingSuffix": " · Checking for updates…",
@@ -261,10 +250,12 @@ export const task6En = {
   "settings.update.downloadingSuffix": " · The app restarts automatically when the download completes",
   "settings.update.installingSuffix": " · Installing; the app will restart shortly",
   "settings.update.installingSpeed": "Installing…",
+  "settings.update.restartRequiredSuffix": " · Update installed. Restart the app to finish updating",
+  "settings.update.installFailedSuffix": " · Update installation failed. Try again",
+  "settings.update.restartNow": "Restart now",
   "settings.update.checkButton": "Check for updates",
   "settings.update.updateTo": "Update to {version}",
 
-  // ── SettingsWorkspace.tsx —— 反馈 toast ────────────────────────────────
   "settings.feedback.logsExported": "Run logs exported: {path}",
   "settings.feedback.logsExportFailed": "Couldn't export the run logs. Please try again.",
   "settings.feedback.uploadDone": "Diagnostics uploaded, ticket {id}: send this number to the developer.",
@@ -279,7 +270,6 @@ export const task6En = {
   "settings.feedback.profileDeleteFailed": "Couldn't delete the profile defaults. Please try again.",
   "settings.feedback.profileSaveFailed": "The profile couldn't be saved. Check the values.",
 
-  // ── SettingsWorkspace.tsx —— 自动采集屏 ────────────────────────────────
   "settings.providerSection.note": "Manage the model services Coach uses. Green dot at the end of a row = connection OK; red = probe failed (auto-tested).",
   "settings.capture.title": "Auto capture",
   "settings.capture.note": "Detect KovaaK training sessions and record evidence automatically.",
@@ -312,7 +302,6 @@ export const task6En = {
   "settings.capture.lastUploadId": "Last upload ticket: {id}",
   "settings.capture.diagnosticsHint": "For developer troubleshooting: reproduce the issue, upload right away, and send the ticket number to the developer; if the upload fails, use \"Export run logs\" to send the file manually. Includes full native errors, environment, and capture status — no Raw data or MP4.",
 
-  // ── SettingsWorkspace.tsx —— KovaaK / 数据与存储屏 ──────────────────────
   "settings.knowledgeSection.note": "The training knowledge sources Coach's analysis and explanations draw on. Only one is active at a time; after a switch the next conversation uses the new canon, while past analyses keep the one they were made with.",
   "settings.kovaakSection.note": "Local directories and KovaaKs online scores.",
   "settings.storage.note": "Disk usage and cleanup of local analysis artifacts, recordings, and telemetry.",
@@ -349,9 +338,6 @@ export const task6En = {
   "settings.storage.cleanupCap.lastRunNone": "Auto-cleanup has not triggered yet.",
   "settings.storage.emptyCleanup": "Nothing to clean — no recordings, Raw traces, or incomplete captures.",
 
-  // ── SettingsWorkspace.tsx —— 存储位置卡（自定义数据根，2026-09-28）────────
-  // Rust 壳只回稳定码（storage_location.*），文案单一事实源在这里；迁移失败
-  // 原因只翻译已知前缀（migrationFailureKey），不把英文诊断句搬上屏。
   "settings.storage.location.title": "Storage location",
   "settings.storage.location.desc": "Recordings and telemetry are the bulk; moving to a non-system drive frees up C:.",
   "settings.storage.location.current": "Current location",
@@ -390,7 +376,6 @@ export const task6En = {
   "settings.storage.location.errorInsufficientSpaceUnknown": "Not enough free space at the target. Free up space or pick another drive.",
   "settings.storage.location.errorUnknown": "The storage location was not set. Please try again.",
 
-  // ── ProviderSettingsSection.tsx —— 状态 / 类型 / 相对时间 ────────────────
   "settings.provider.stateUnconfigured": "Not configured",
   "settings.provider.stateAuthExpired": "Credentials expired",
   "settings.provider.stateNeedsReauth": "Needs reauthorization",
@@ -411,7 +396,6 @@ export const task6En = {
   "settings.provider.relativeHours": "{n} hours ago",
   "settings.provider.relativeDays": "{n} days ago",
 
-  // ── ProviderSettingsSection.tsx —— 会员档 / 操作反馈 ────────────────────
   "settings.provider.browserOpened": "Opened the system browser. This page refreshes automatically once you finish signing in and subscribing.",
   "settings.provider.loginFailed": "Couldn't create the login session. Please try again later.",
   "settings.provider.loggedOut": "Signed out; subscription quota disabled, other settings kept.",
@@ -436,7 +420,6 @@ export const task6En = {
   "settings.provider.authRetryCountdown": "Connection interrupted. Retrying in {seconds}s…",
   "settings.provider.authRetryNow": "Retry now",
 
-  // ── ProviderSettingsSection.tsx —— Key 掩码行 / 列表 ───────────────────
   "settings.provider.keyChangeTitle": "Click to change the key",
   "settings.provider.hideKey": "Hide key",
   "settings.provider.showKey": "Show key",
@@ -451,7 +434,6 @@ export const task6En = {
   "settings.provider.addService": "+ Add a service",
   "settings.provider.emptyDetail": "Select a profile on the left to see details, or click \"+ Add a service\".",
 
-  // ── ProviderSettingsSection.tsx —— 官方（会员）档详情 ───────────────────
   "settings.provider.makeActive": "Set as current",
   "settings.provider.memberPlan": "{plan} member",
   "settings.provider.loggedInUnsubscribed": "Signed in · not subscribed",
@@ -469,7 +451,6 @@ export const task6En = {
   "settings.provider.modelsTitle": "Model",
   "settings.provider.officialModelNote": "Account subscription · fixed model",
 
-  // ── ProviderSettingsSection.tsx —— 自定义/内置档详情 ───────────────────
   "settings.provider.editNameTitle": "Click to rename",
   "settings.provider.editNameAria": "Rename",
   "settings.provider.nameInputAria": "Provider display name",
@@ -492,7 +473,6 @@ export const task6En = {
   "settings.provider.reauthTitle": "Start Provider authorization",
   "settings.provider.reauthImpact": "Opens the OAuth or device-code authorization flow supported by the Provider.",
 
-  // ── ProviderSettingsSection.tsx —— OAuth 授权区 / 两步向导 ──────────────
   "settings.provider.authSectionTitle": "Provider authorization",
   "settings.provider.openAuthPage": "Open the Provider authorization page",
   "settings.provider.deviceCode": "Device code: ",
@@ -539,7 +519,6 @@ export const task6En = {
   "settings.provider.wizardConfirmRetry": "{message}. Confirm the local service is running, then retry.",
   "settings.provider.wizardAddFailed": "The Provider couldn't be added. Check the input and retry.",
 
-  // ── KnowledgeSettingsSection.tsx —— 知识库 ──────────────────────────────
   "settings.knowledge.officialName": "Aiming Cookie Official",
   "settings.knowledge.officialSub": "Built-in · updates with the app · official training knowledge and judgment rules",
   "settings.knowledge.switchFailed": "The knowledge base switch didn't finish; no success was faked. Please try again.",
@@ -585,7 +564,6 @@ export const task6En = {
   "settings.knowledge.importFailed": "Import didn't finish: the local service is unavailable or the path can't be read. Please retry.",
   "settings.knowledge.activateFailed": "Activation didn't finish; no success was faked. Please try again.",
 
-  // ── KnowledgeSettingsSection.tsx —— 三步导入向导 ───────────────────────
   "settings.knowledge.wizardTitle": "Import knowledge pack · step {step}/{total}",
   "settings.knowledge.wizardStepsAria": "Import wizard steps",
   "settings.knowledge.wizardStepPick": "Choose a path",
@@ -625,17 +603,12 @@ export const task6En = {
   "settings.knowledge.finishAndActivate": "Finish and activate",
   "settings.knowledge.activating": "Activating…",
 
-  // ── SettingsWorkspace.tsx —— 通用屏语言选择（i18n 收尾批） ──────────────
-  // 语言名固定用各自语言书写（简体中文 / English），不随当前界面语言翻译。
   "settings.language.title": "Language",
   "settings.language.desc": "Pick the interface language; the change applies immediately.",
   "settings.language.choiceAria": "Interface language",
   "settings.language.zh": "简体中文",
   "settings.language.en": "English",
 
-  // ── lib/desktop.ts —— Rust invoke 错误码 / KovaaK 场景启动状态（批 6 外围）──
-  // Codes come from src-tauri (diag.* / frontend_log.* / scenario_open status);
-  // these entries are the single source of the display text.
   "desktop.diag.pathNotAbsolute": "The diagnostics bundle save path must be absolute",
   "desktop.diag.serializeFailed": "Failed to serialize the diagnostics bundle",
   "desktop.diag.writeFailed": "Failed to write the diagnostics bundle",
@@ -646,10 +619,6 @@ export const task6En = {
   "desktop.kovaak.scenarioDispatched": "KovaaK launch requested. Make sure the target scenario has loaded.",
   "desktop.kovaak.scenarioDispatchFailed": "Couldn't open KovaaK. Make sure Steam is installed, then try again.",
 
-  // ── components/task3/RuntimeGate.tsx —— runtime status gate ────────────
-  // starting/failed codes come from runtime.rs connection(); on failure the
-  // app stays alive: exit = restart the app, plus one-click diagnostics export
-  // (the export path does not depend on the backend).
   "desktop.runtime.starting": "Starting local services…",
   "desktop.runtime.slowHint":
     "This is taking longer than usual — your antivirus may be scanning the app. It normally finishes within a few seconds to a minute. Please wait a little longer.",
@@ -660,15 +629,7 @@ export const task6En = {
   "desktop.runtime.exportDone": "Diagnostics bundle saved. Please send it to us.",
   "desktop.runtime.exportFailed": "Failed to export the diagnostics bundle. Screenshot this screen and contact support.",
 
-  // ── lib/api.ts —— backend error codes (B1) ─────────────────────────────
-  // Key = "api.error." + backend detail.code with snake_case segments
-  // camelCased (upload.video_too_large → api.error.upload.videoTooLarge;
-  // api.ts performs the same conversion). Unknown codes fall back to the
-  // backend zh message.
   "api.error.session.notFound": "Session not found",
-  // 2026-10-11 race fix: gateway 403 in-flight (fallback copy for the sidecar
-  // stable code trial_provisioning; the normal path is routed to the CoachPanel
-  // provisioning card, not the error card).
   "api.error.trialProvisioning": "Your free trial credits are being prepared. Please wait a moment.",
   "api.error.session.forbidden": "You don't have access to this session",
   "api.error.session.contractVersionUnsupported": "Unsupported analysis result version",
@@ -700,8 +661,6 @@ export const task6En = {
   "api.error.auth.proxyUserMissing": "Unauthenticated: preview/production requires a VPN/SSO reverse proxy to inject the user header (X-Forwarded-User or Remote-User)",
   "api.error.auth.userIdInvalid": "User id contains invalid characters (letters, digits, _ and - only)",
   "api.error.auth.desktopTokenInvalid": "The desktop runtime token is invalid or missing",
-  // Stable product-command / queue codes (ProductCommandError / RetryNotAllowed
-  // passed through routes). Shared across endpoints, so en stays generic.
   "api.error.notFound": "Not found",
   "api.error.forbidden": "You don't have access to this item",
   "api.error.activeAnalysis": "An Analysis is already in progress",
@@ -711,15 +670,10 @@ export const task6En = {
   "api.error.missingSnapshot": "The analysis input snapshot no longer exists. Please submit the analysis again.",
   "api.error.uploadStateLost": "The analysis input state is no longer valid. Please submit again.",
   "api.error.inputSetupFailed": "Couldn't set up the analysis input snapshot",
-  // Existing error.v1 stored codes (session.error.message consumers stay
-  // untouched this wave; keys are in place for the next wave's code mapping).
   "api.error.sourceUnavailable": "The analysis input source is no longer available or has changed. Please submit the analysis again.",
   "api.error.analysisFailed": "Analysis failed. Please retry; if it keeps failing, contact the maintainer.",
   "api.error.staleLeaseExhausted": "The analysis was interrupted and its retry attempts are exhausted. Please submit again or hit retry.",
   "api.error.legacyError": "Analysis failed. Please retry; if it keeps failing, contact the maintainer.",
-  // Coach error taxonomy (matrix approved by DianDian 2026-10-06): stable codes
-  // from sidecar classifyCoachFailureCode → user copy; action buttons bind by
-  // code on the error card (CoachPanel).
   "api.error.networkTransient": "Network hiccup (possibly a local VPN/proxy switch). Auto-retry did not recover it — press Retry to try again.",
   "api.error.serviceOverloaded": "The service is busy right now. Auto-retry did not recover it — please try again shortly.",
   "api.error.quotaExhausted": "Your quota for this period is used up. Buy a booster pack (never expires) or renew your subscription in the account center.",
@@ -727,13 +681,9 @@ export const task6En = {
   "api.error.providerInsufficientBalance": "The model provider reports insufficient balance: top up the account behind your API key on the provider's platform, then retry (Settings → Model service shows which provider is in use).",
   "api.error.localStorageBusy": "The session log file is locked by another program (often cloud sync or antivirus scanning). Auto-retry did not recover it — press Retry, or whitelist the data folder in that program.",
   "api.error.modelProtocolUnsupported": "The selected model doesn't support the current request format (its API has changed). Try another model, or update the app and retry.",
-  // Stream corruption tiers: corruptedStream = error card when the sidecar
-  // in-stream breaker/auto-recovery still failed; invalidEncoding = the notify
-  // shown by the sendText outbound FFFD interception (IME glitch).
   "api.error.corruptedStream": "The model returned corrupted output. An automatic retry was attempted — please ask again.",
   "api.error.invalidEncoding": "Your input contains corrupted characters (likely an IME glitch) — please retype it.",
 
-  // ── SettingsWorkspace.tsx —— performance screen (read-only recording encoder path) ──
   "settings.nav.performance": "Performance",
   "settings.performance.note": "The encoder path currently used by automatic recording.",
   "settings.performance.encoderPathLabel": "Recording encoder",

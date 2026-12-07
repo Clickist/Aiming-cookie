@@ -1,12 +1,7 @@
-// 批 3（task4 + task5）zh 分片：本批新键只加在这里，与 dict/task45.en.ts 同步填
-// （只填一侧聚合编译直接红）。不改 shared 冻结区与其他分片。
-// 值＝产品现行中文逐字搬运；口径见 .zcode/i18n-conventions.md。
 export const task45Zh = {
-  // 通用分隔符（批 3 新增，HistoryClient/DataView 共用）
   "common.separator.semicolon": "；",
   "common.separator.comma": "，",
 
-  // components/task4/HistoryClient.tsx —— 历史页（批 3）
   "history.page.title": "历史",
   "history.page.backToCoach": "返回 Coach",
   "history.filter.ariaLabel": "按场景名筛选",
@@ -30,7 +25,6 @@ export const task45Zh = {
   "history.notice.runDiscoveryDesktopBody": "浏览器可以查看分析记录；要查看自动采集的 Run，请在桌面应用中打开 History。",
   "history.notice.runUnavailableTitle": "Run 暂时不可用",
   "history.notice.runUnavailableBody": "桌面服务没有返回训练 Run；这不是\"没有记录\"。恢复服务后可以刷新。",
-  // 整理过程透明化（issue #5 方案 A+D）：只说真实阶段与真实计数，不做推测进度。
   "history.finalization.organizing": "正在整理 {n} 局训练",
   "history.notice.runsReady": "训练记录已整理完成，可以分析了",
   "history.coachPill.idle": "让 Coach 分析",
@@ -98,7 +92,6 @@ export const task45Zh = {
   "history.discovery.emptyRunsTitle": "还没有其它训练记录",
   "history.discovery.emptyRunsBody": "已确认或已分析的 Run 会保留在这里。",
 
-  // components/task5/AnalysisWorkspace.tsx —— 分析工作台（批 3）
   "analysis.coach.askCoreIssue": "这次分析的核心问题是什么？",
   "analysis.familyStatus.supported": "正式支持",
   "analysis.familyStatus.descriptive": "描述性结果",
@@ -150,7 +143,6 @@ export const task45Zh = {
   "analysis.notice.loadWarningTitle": "分析服务刚刚短暂不可用",
   "analysis.notice.loadWarningBody": "已保存的分析仍在本机，当前页面保留已读取内容；服务恢复后会自动刷新。",
 
-  // components/task5/DiagnosisView.tsx —— 诊断视图（批 3）
   "analysis.diagnosis.levelSymptom": "表现",
   "analysis.diagnosis.levelPhysical": "物理原因",
   "analysis.diagnosis.levelTraining": "训练方向",
@@ -181,7 +173,6 @@ export const task45Zh = {
   "analysis.diagnosis.noMetricsBody": "本次分析没有产生可解释的指标；完整状态仍保留在数据视图中。",
   "analysis.diagnosis.scopeTitle": "本次分析的适用范围",
 
-  // components/task5/DataView.tsx —— 数据视图（批 3）
   "analysis.data.group.switchSpeed": "切换速度",
   "analysis.data.group.movementQuality": "移动质量",
   "analysis.data.group.stabilityControl": "稳定控制",
@@ -292,10 +283,12 @@ export const task45Zh = {
   "analysis.data.loadMore": "加载更多（已显示 {shown} / {total}）",
   "analysis.data.loadingMore": "正在加载",
 
-  // components/task5/VideoView.tsx —— 视频视图（批 3）
   "analysis.video.noEvidenceTitle": "没有可用视觉证据",
   "analysis.video.noEvidenceBody": "本局没有录制视频：这条 input-native Analysis 只包含输入运动学与事件对齐，不显示空播放器，也不推断视觉结论。",
   "analysis.video.unavailableTitle": "视觉证据当前不可用",
+  "analysis.video.evidenceFallbackTitle": "证据窗口读取失败",
+  "analysis.video.evidenceFallback": "{reason}。回看片段改由检测到的 peak 推导。",
+  "analysis.video.fallbackLoopSectionAria": "根据 peak 推导的回看片段",
   "analysis.video.unavailableBody": "原生分析结果仍然保留。视频可能已被手动移除，或本地媒体服务暂时不可用。",
   "analysis.video.retryEvidence": "重试视觉证据",
   "analysis.video.inputOnlyTitle": "本档分析基于输入数据",
@@ -322,9 +315,6 @@ export const task45Zh = {
   "analysis.video.speedDockAria": "循环节奏（与全局变速同步）",
   "analysis.video.speedStepAria": "循环节奏 {step}×",
   "analysis.video.speedStepTitle": "慢放精读 {step}×（与全局变速同源）",
-  // ---- B3 后端目录化配套（独立区块；后端码/枚举 → 前端字典映射） ----
-  // /api/coach/runtime-status 的 code（ready/warming_up，backend health.py）；
-  // 后端 message 已按请求 locale 目录化，此处按键映射供消费点使用。
   "coachRuntime.status.ready": "教练引擎已就绪",
   "coachRuntime.status.warmingUp": "教练引擎准备中；首次回复可能较慢（将连接常驻 sidecar 或走冷启动/较慢路径）",
 } as const;

@@ -28,12 +28,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LISTEN = ("127.0.0.1", 8787)
 INCOMING_DIR = "/opt/ac-logs/incoming"
-MAX_BODY = 10 * 1024 * 1024        # 单包上限：诊断包正常 <2MB
-RATE_LIMIT = 10                     # 单 IP 每小时次数（真实用户每天 1-2 次）
+MAX_BODY = 10 * 1024 * 1024
+RATE_LIMIT = 10
 RATE_WINDOW = 3600.0
-DAILY_BYTE_CAP = 200 * 1024 * 1024  # 北京时间单日接收总量
-TOTAL_BYTE_CAP = 1024 * 1024 * 1024 # incoming 目录总量熔断
-PRUNE_AFTER = 14 * 86400            # 旧包保留 14 天
+DAILY_BYTE_CAP = 200 * 1024 * 1024
+TOTAL_BYTE_CAP = 1024 * 1024 * 1024
+PRUNE_AFTER = 14 * 86400
 DEDUP_KEEP = 1000
 TOKEN = os.environ.get("AC_LOGS_TOKEN", "")
 NOTIFY_WEBHOOK_URL = os.environ.get("AC_LOGS_NOTIFY_WEBHOOK", "")
@@ -47,9 +47,9 @@ CORS_HEADERS = {
 
 _lock = threading.Lock()
 _ip_hits: dict[str, deque[float]] = {}
-_dedup: dict[str, tuple[str, float]] = {}  # sha256 -> (id, ts)
+_dedup: dict[str, tuple[str, float]] = {}
 _daily_bytes = 0
-_daily_key = ""  # 北京时间 YYYYMMDD
+_daily_key = ""
 
 
 def beijing_day(now: float | None = None) -> str:
@@ -111,7 +111,7 @@ def notify_async(summary: dict) -> None:
                 headers={"Content-Type": "application/json"},
             )
             urllib.request.urlopen(req, timeout=5)
-        except Exception as exc:  # 通知失败绝不能影响接收主链路
+        except Exception as exc:
             print(f"[notify] failed: {exc}", flush=True)
 
     threading.Thread(target=_post, daemon=True).start()
@@ -132,7 +132,6 @@ class Handler(BaseHTTPRequestHandler):
         )
         self.send_response(status)
         self._cors()
-        # 没读完请求体的错误路径必须关闭连接，否则残留字节会污染 keep-alive 的下一请求
         if status >= 400:
             self.close_connection = True
             self.send_header("Connection", "close")
@@ -189,7 +188,6 @@ class Handler(BaseHTTPRequestHandler):
             if _daily_key != today:
                 _daily_key = today
                 _daily_bytes = 0
-            # 幂等去重：同内容近 1000 条内直接复用编号
             hit = _dedup.get(digest)
             if hit is not None:
                 hit_id = hit[0]
@@ -215,8 +213,6 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             bundle = json.loads(body.decode("utf-8"))
-            # 现役客户端 serde camelCase 发 schemaVersion（与 ac-logs-worker 同
-            # 口径）；旧字段 schema 兼容保留。
             if not isinstance(bundle, dict) or not ("schemaVersion" in bundle or "schema" in bundle):
                 raise ValueError("missing schemaVersion")
             app_version = str(bundle.get("app_version", "unknown"))
@@ -229,7 +225,7 @@ class Handler(BaseHTTPRequestHandler):
         tmp_path = final_path + ".tmp"
         with open(tmp_path, "wb") as fh:
             fh.write(body)
-        os.replace(tmp_path, final_path)  # 原子落盘，不会出现半个包
+        os.replace(tmp_path, final_path)
 
         with _lock:
             _daily_bytes += length
@@ -242,7 +238,7 @@ class Handler(BaseHTTPRequestHandler):
         notify_async({"id": stem, "bytes": len(body), "app_version": app_version})
         self._reply(200, {"id": stem, "bytes": len(body)})
 
-    def log_message(self, fmt, *args):  # 静默默认访问日志，只留有意义的行
+    def log_message(self, fmt, *args):
         pass
 
 
@@ -252,8 +248,15 @@ def main():
     os.makedirs(INCOMING_DIR, exist_ok=True)
     global _daily_bytes, _daily_key
     _daily_key = beijing_day()
-    _daily_bytes = dir_size(INCOMING_DIR)  # 重启后从磁盘恢复当日口径（保守取全目录）
     prune_old()
+    _daily_bytes = 0
+    for name in os.listdir(INCOMING_DIR):
+        full_path = os.path.join(INCOMING_DIR, name)
+        try:
+            if beijing_day(os.path.getmtime(full_path)) == _daily_key:
+                _daily_bytes += os.path.getsize(full_path)
+        except OSError:
+            pass
     threading.Thread(target=prune_loop, daemon=True).start()
     server = ThreadingHTTPServer(LISTEN, Handler)
     print(

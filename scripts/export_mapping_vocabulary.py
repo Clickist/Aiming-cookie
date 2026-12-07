@@ -61,11 +61,7 @@ from kovaak_tracker.coach.labels import zh as zh_labels  # noqa: E402
 SCHEMA_VERSION = "coach_mapping_vocabulary.v1"
 OUTPUT_PATH = REPO_ROOT / "knowledge" / "mapping" / "vocabulary.v1.json"
 
-# --- contract constants (C1/C7): engine-internal names, not code literals yet ---
 ROW_FILTERS = [
-    # Named row-filter whitelist; the three-branch classification/row_kind
-    # logic of advice_target_switching._observable_chain stays in the engine
-    # (C1) and the evaluator registers it under this name (WP-05).
     "observable_switch_chain",
 ]
 ENUMS = {
@@ -82,17 +78,11 @@ ENUMS = {
     "input": ["self_summary", "reference_summary", "settings"],
 }
 
-# Limitation tokens returned from helper functions whose result is bound into
-# a limitation-named variable by the caller; the AST context rules cannot see
-# through that call boundary. Each token must still appear verbatim in the
-# cited module (enforced by the anti-drift test).
 EXTRA_LIMITATION_TOKENS = {
     "acquisition_start_window_censored": "kovaak_tracker/dynamic_clicking_analysis.py",
     "acquisition_not_observed_before_click": "kovaak_tracker/dynamic_clicking_analysis.py",
 }
 
-# Analyzer modules whose emitted limitation tokens are frozen (plan WP-01:
-# advice files + family analyzers + visual_signals).
 LIMITATION_SOURCES = [
     "kovaak_tracker/advice.py",
     "kovaak_tracker/advice_tracking.py",
@@ -101,22 +91,14 @@ LIMITATION_SOURCES = [
     "kovaak_tracker/tracking_analysis.py",
     "kovaak_tracker/dynamic_clicking_analysis.py",
     "kovaak_tracker/target_switching_analysis.py",
-    "kovaak_tracker/visual_signals.py",
+    "kovaak_tracker/visual_signal_contract.py",
 ]
 
-# Modules whose row classification/row_kind values are frozen (the target
-# switching row filter semantics depend on them; deep-dive §5.1).
 ROW_CLASSIFICATION_SOURCES = [
     "kovaak_tracker/advice_target_switching.py",
     "kovaak_tracker/target_switching_analysis.py",
 ]
 
-# Limitation tokens are atomic snake_case words; colon-composites (e.g.
-# "visual_quality_below_threshold:...") are parameterized product-internal
-# quality gates and stay out of the frozen domain. Single words without an
-# underscore are excluded too, which keeps same-named concepts on other
-# layers out (e.g. the metric_record-level "deterministic" classification in
-# target_switching_analysis.py is not a row classification value).
 _TOKEN_RE = re.compile(r"^[a-z][a-z0-9]*(_[a-z0-9]+)+$")
 
 
@@ -224,7 +206,6 @@ def _harvest_limitation_strings(tree: ast.Module) -> set[str]:
     tokens: set[str] = set()
 
     for node in ast.walk(tree):
-        # R1: <...limitation...>.append/extend/add(str or literal shapes)
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
@@ -233,7 +214,6 @@ def _harvest_limitation_strings(tree: ast.Module) -> set[str]:
         ):
             for arg in node.args:
                 tokens.update(t for t in _iter_literal_strings(arg) if _TOKEN_RE.fullmatch(t))
-        # R2: assignment into a limitation-named target
         elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             if any(
@@ -243,14 +223,11 @@ def _harvest_limitation_strings(tree: ast.Module) -> set[str]:
                 tokens.update(
                     t for t in _iter_literal_strings(node.value) if _TOKEN_RE.fullmatch(t)
                 )
-        # R3: dict literal entries under "limitations"
         elif isinstance(node, ast.Dict):
             for _, value in _dict_entries(node, {"limitations"}):
                 tokens.update(
                     t for t in _iter_literal_strings(value) if _TOKEN_RE.fullmatch(t)
                 )
-        # R4: comparisons that structurally reference a limitation name, e.g.
-        # "tok" in limitations / x == interval_limitation / "tok" in row["limitations"]
         elif isinstance(node, ast.Compare):
             operands = [node.left, *node.comparators]
             if any(_structural_mentions(op, {"limitation"}) for op in operands):
@@ -258,7 +235,6 @@ def _harvest_limitation_strings(tree: ast.Module) -> set[str]:
                     tokens.update(
                         t for t in _iter_literal_strings(op) if _TOKEN_RE.fullmatch(t)
                     )
-        # R5: for-loops binding a limitation-named variable over literal pairs
         elif isinstance(node, ast.For):
             if any(
                 "limitation" in label for label in _assign_target_labels(node.target)
@@ -267,7 +243,6 @@ def _harvest_limitation_strings(tree: ast.Module) -> set[str]:
                     t for t in _iter_literal_strings(node.iter) if _TOKEN_RE.fullmatch(t)
                 )
 
-    # R6: str returns of functions named *limitation*
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and "limitation" in node.name.lower():
             for sub in ast.walk(node):
@@ -371,8 +346,6 @@ def _candidate_facts() -> dict[str, set[str]]:
         row_fields.add(row_field)
         signals.add(signal)
         observation_refs.add(observation_ref)
-        # advice_dynamic_clicking passes f"metric:{row_field}" to
-        # resolve_candidate_knowledge_refs.
         knowledge_tokens.add(f"metric:{row_field}")
 
     for metric_key, row_field, signal, knowledge_token in _switching_candidate_specs():
@@ -409,7 +382,6 @@ def build_vocabulary() -> dict:
     candidates = _candidate_facts()
     registry_signals, registry_tokens = _registry_facts()
 
-    # B3 i18n：advice_tracking 的 signal→白话表迁入 coach/labels（TRACKING_*）。
     signals = set(advice._SIGNAL_METRICS) | set(zh_labels.TRACKING_PLAIN_MEANINGS)
     signals.update(_finding_signal_literals("kovaak_tracker/advice.py"))
     signals.update(_finding_signal_literals("kovaak_tracker/advice_tracking.py"))

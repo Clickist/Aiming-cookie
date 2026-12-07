@@ -1,19 +1,10 @@
 "use client";
 
-/**
- * Coach 讲解展示消费端（B 块）：
- * - 优先消费 sidecar 的 coach_presentation.v1 segments；
- * - 兼容期把原始回复文本按冻结 fixtures 同语义本地切分（sidecar 投影就绪后
- *   调用方直接传 presentation，本层无需改动）；
- * - text 段走既有 CoachMessageText 受限富文本；
- * - openui 段走受限 library 的 Renderer，并维护 rendering/ready/degraded/failed
- *   局部渲染状态与 per-block error boundary。
- */
 
 import { Renderer, type ActionEvent, type OpenUIError, type ParseResult } from "@openuidev/react-lang";
 import { Component, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
-import { CoachMessageText } from "@/components/task7/CoachMessageText";
+import { renderCoachMessageBody } from "@/components/task7/CoachMessageText";
 import { useT, type MessageKey } from "@/lib/i18n";
 import {
   canUseOpenUIActions,
@@ -34,20 +25,17 @@ import { CoachOpenUIActionsEnabledContext, coachOpenUILibrary } from "@/lib/open
 import { logOpenUIDiagnostic, openUIDiagnosticLine, type OpenUIDiagnosticContext } from "@/lib/openui/diagnostics";
 
 type PresentationTextProps = {
-  /** sidecar 投影就绪后的权威 segments。 */
   presentation?: CoachPresentation;
-  /** 兼容期原始文本（含 openui-lang fence）。 */
   text?: string;
   messageId?: string | number | null;
   conversationId?: number | null;
   runId?: string | null;
   generationStatus?: CoachGenerationStatus;
   analysisRef?: string | null;
+  analysisRefsByAnchor?: ReadonlyArray<string>;
   onOpenVideo?: (analysisRef: string, timeMs?: number) => void;
-  /** @ToAssistant 手势落点：由 CoachPanel 复用既有消息发送流程。 */
   onToAssistant?: (action: CoachUiActionV1) => void;
   actionsDisabled?: boolean;
-  /** 流式光标等行内尾巴。 */
   tail?: ReactNode;
 };
 
@@ -158,7 +146,6 @@ function CoachOpenUISegment({
   const [renderErrors, setRenderErrors] = useState<{ source: string; errors: OpenUIError[] } | null>(null);
   const [boundaryFailedSource, setBoundaryFailedSource] = useState<string | null>(null);
   const streaming = generationStatus === "streaming";
-  // 子 Renderer 在 effect 中回传解析结果；父级 effect 重置会覆盖同一帧的回传。
   const hasParsed = parsed?.source === segment.source && parsed.streaming === streaming;
   const parseResult = hasParsed ? parsed.result : null;
   const errors = renderErrors?.source === segment.source ? renderErrors.errors : [];
@@ -229,7 +216,6 @@ function CoachOpenUISegment({
     />
   );
 
-  // 解析/预算/库身份失败：不渲染 DSL，也不把客户端错误冒充生成失败。
   if (state === "failed") {
     return <div className="coach-openui-root">{failureNotice}</div>;
   }
@@ -258,7 +244,6 @@ function CoachOpenUISegment({
   );
 }
 
-/** 同一 message 内旧 revision 不得覆盖新状态。 */
 function useStablePresentation(
   presentation: CoachPresentation | undefined,
   fallback: CoachPresentation,
@@ -280,6 +265,7 @@ export function CoachPresentationText({
   runId = null,
   generationStatus,
   analysisRef,
+  analysisRefsByAnchor,
   onOpenVideo,
   onToAssistant,
   actionsDisabled = false,
@@ -303,6 +289,7 @@ export function CoachPresentationText({
   const lastIndex = segments.length - 1;
   const lastSegment = lastIndex >= 0 ? segments[lastIndex]! : null;
   let openuiCount = 0;
+  const timeLinks = { analysisRef, anchorRefs: analysisRefsByAnchor?.values(), onOpenVideo };
 
   return (
     <div className="coach-presentation">
@@ -327,18 +314,10 @@ export function CoachPresentationText({
               state="failed"
             />
           ) : (
-            <CoachMessageText
-              analysisRef={analysisRef}
-              key={segment.id}
-              onOpenVideo={onOpenVideo}
-              tail={index === lastIndex ? tail : undefined}
-              text={segment.text}
-            />
+            renderCoachMessageBody(segment.text, timeLinks, index === lastIndex ? tail : undefined, segment.id)
           );
         }
         openuiCount += 1;
-        // 单回复默认 1 个 openui 区段（合同 §5.3）：sidecar 已做预算投影，
-        // 前端对畸形/旧快照再兜一层，超限区段只呈现 cause，不静默展示。
         if (openuiCount > MAX_OPENUI_SEGMENTS) {
           return (
             <OpenUISegmentNotice

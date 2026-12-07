@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { createElement } from "react";
+import { act, create, type ReactTestRenderer } from "react-test-renderer";
+
+import { AnalysisRow, RunRow } from "../components/task4/HistoryClient";
 
 import { translate } from "../lib/i18n/core";
 import {
@@ -8,6 +12,62 @@ import {
   getTrendPresentation,
 } from "../lib/contracts";
 import type { KovaaKRunListItem, SessionListItem } from "../lib/types";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+test("leaving a Run delete confirmation cancels it; only a second click inside deletes the run", async (ctx) => {
+  const doc = new EventTarget();
+  Object.defineProperty(globalThis, "document", { configurable: true, value: doc });
+  ctx.after(() => { Reflect.deleteProperty(globalThis, "document"); });
+  const item = run();
+  const deleted: number[] = [];
+  const controls = new EventTarget();
+  let renderer!: ReactTestRenderer;
+  await act(() => {
+    renderer = create(createElement(RunRow, { run: item, onDelete: (r) => deleted.push(r.id) }), {
+      createNodeMock: () => controls,
+    });
+  });
+  ctx.after(async () => { await act(() => renderer.unmount()); });
+  const button = () => renderer.root.findAllByType("button").find((b) => b.props["aria-label"])!;
+  const clickDelete = () => act(() => button().props.onClick());
+  const idle = button().props["aria-label"];
+  await clickDelete();
+  assert.notEqual(button().props["aria-label"], idle);
+  await act(() => { doc.dispatchEvent(new Event("pointerdown")); });
+  assert.equal(button().props["aria-label"], idle);
+  await clickDelete();
+  await act(() => { doc.dispatchEvent(Object.assign(new Event("keydown"), { key: "Escape" })); });
+  assert.equal(button().props["aria-label"], idle);
+  await clickDelete();
+  await act(() => {
+    doc.dispatchEvent(Object.assign(new Event("pointerdown"), { composedPath: () => [controls, doc] }));
+  });
+  assert.notEqual(button().props["aria-label"], idle);
+  assert.deepEqual(deleted, []);
+  await clickDelete();
+  assert.deepEqual(deleted, [item.id]);
+});
+
+test("Run and Analysis selection buttons and checkboxes each select their record independently", async () => {
+  const selections: string[] = [];
+  let renderer!: ReactTestRenderer;
+  await act(() => {
+    renderer = create(createElement("section", null,
+      createElement(RunRow, { run: run(), onToggle: (r) => selections.push(r.run_ref) }),
+      createElement(AnalysisRow, { session: analysis(), onToggle: (s) => selections.push(s.analysis_ref) }),
+    ));
+  });
+  for (const button of renderer.root.findAllByType("button")) {
+    assert.equal(button.props.type, "button");
+    assert.equal(button.props.disabled, false);
+    assert.equal(button.findAllByType("input").length, 0);
+    button.props.onClick();
+  }
+  for (const input of renderer.root.findAllByType("input")) input.props.onChange();
+  assert.deepEqual(selections, ["run:1", "analysis:9", "run:1", "analysis:9"]);
+  await act(() => renderer.unmount());
+});
 
 function run(overrides: Partial<KovaaKRunListItem> = {}): KovaaKRunListItem {
   return {
@@ -93,7 +153,6 @@ test("history labels retain display data without turning refs into user copy", (
 });
 
 test("history status text distinguishes unavailable, partial, unsupported, offline, permission, and deleted", () => {
-  // 批 3 起与字典同源断言（文案改词测试不碎）。
   assert.equal(getHistoryStatusText("source_unavailable"), translate("zh-CN", "history.status.sourceUnavailable"));
   assert.equal(getHistoryStatusText("partial"), translate("zh-CN", "history.status.partial"));
   assert.equal(getHistoryStatusText("unsupported"), translate("zh-CN", "history.status.unsupported"));

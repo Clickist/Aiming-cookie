@@ -8,17 +8,20 @@ Session.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import json
 import hashlib
 import logging
+import math
 import os
 import re
 import shutil
 import stat
 import threading
 import time
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Optional
 from uuid import uuid4
@@ -82,6 +85,8 @@ from .kovaak_run_projection import (
     _SHA256_DIGEST,
     _canonical_time_window_from_run,
     _current_video_evidence,
+    capture_window_mismatch,
+    capture_trace_state,
     _is_absolute_path_or_file_uri,
     _path_like_key,
     _public_alignment,
@@ -111,7 +116,6 @@ _ERROR_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 MAX_CAPTURE_WINDOW_MS = 300_000
 
 
-# ---- run file I/O ----
 
 _RUNS_DIR = "runs"
 _COUNTER_PATH = "runs/_counter.json"
@@ -120,22 +124,75 @@ _EVIDENCE_TOMBSTONES = "runs/_evidence_tombstones.json"
 _INCOMPLETE_TOMBSTONES = "runs/_incomplete_tombstones.json"
 _DELETED_SOURCE_KEYS = "runs/_deleted_source_keys.json"
 
-# runs/*/meta.json 的内存派生缓存（queue._SESSION_CACHE 同款模式）。文件仍是
-# 唯一事实源：写入经 _save_run 落盘后同步更新缓存；扫描时按 (mtime_ns, size)
-# 指纹校验，不匹配即单文件重读（覆盖测试直写、其他进程写入），目录消失即驱逐。
-_RUN_META_CACHE: dict[int, tuple[tuple[int, int], dict]] = {}
+_RUN_META_CACHE: dict[int, tuple[tuple[int, int, int, int], dict]] = {}
 
-# sessions/*.json 的只读轻缓存：_analysis_counts_by_run 每次只需要
-# user_id / kovaak_run_id 两个字段，按 (mtime_ns, size) 指纹校验后复用，
-# 不再每次全量解析全部 session JSON（热态 ~8.7MB/次）。
-_SESSION_LIGHT_CACHE: dict[str, tuple[tuple[int, int], tuple[object, object]]] = {}
+_SESSION_LIGHT_CACHE: dict[str, tuple[tuple[int, int, int], tuple[object, object]]] = {}
 
-# 冻结遥测旁车的指纹轻缓存（[perf P0-3 2026-10-11]）：就绪轮询
-# （0.4s × 15s 窗）与快照构建会对同一批冻结副本反复做全文件 SHA256
-# （frames 几十 MB + 旁车，15s 窗累计 GB 级读）。(size, mtime_ns) 未变
-# 即复用上次 sha256/size；漂移即对该文件重哈希一次（mtime 非严格稳定，
-# 见 worker_source_validation 同款语义），绝不把漂移文件当未变放行。
 _FILE_FINGERPRINT_CACHE: dict[str, tuple[tuple[int, int], dict[str, object]]] = {}
+
+
+class _DirectorySnapshot:
+    """Serve a snapshot only while Windows reports its directory unchanged."""
+
+    def __init__(self, *, subtree: bool):
+        self.subtree = subtree
+        self.handle = None
+        self.identity = None
+        self.cache: dict = {}
+        self.lock = threading.RLock()
+
+    def invalidate(self):
+        self.cache.clear()
+
+    def close(self):
+        if self.handle is not None:
+            self.kernel.FindCloseChangeNotification(self.handle)
+            self.handle = None
+        self.invalidate()
+
+    def poll(self, root: Path) -> bool:
+        if os.name != "nt":
+            return False
+        import ctypes
+        from ctypes import wintypes
+
+        try:
+            st = root.stat()
+        except OSError:
+            self.close()
+            return False
+        identity = (root, st.st_dev, st.st_ino)
+        if self.handle is None or identity != self.identity:
+            self.close()
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            first = kernel.FindFirstChangeNotificationW
+            first.argtypes = (wintypes.LPCWSTR, wintypes.BOOL, wintypes.DWORD)
+            first.restype = wintypes.HANDLE
+            kernel.FindNextChangeNotification.argtypes = (wintypes.HANDLE,)
+            kernel.FindCloseChangeNotification.argtypes = (wintypes.HANDLE,)
+            kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+            # File/dir names, attributes, security, size and last write (not last access).
+            handle = first(str(root), self.subtree, 0x11F)
+            if handle == wintypes.HANDLE(-1).value:
+                return False
+            self.kernel, self.handle, self.identity = kernel, handle, identity
+            return True
+        state = self.kernel.WaitForSingleObject(self.handle, 0)
+        if state == 258:  # WAIT_TIMEOUT: no changes since the last scan.
+            return True
+        self.invalidate()
+        if state != 0 or not self.kernel.FindNextChangeNotification(self.handle):
+            self.close()
+            return False
+        return True
+
+
+_ALL_RUNS = object()
+_VIDEO_REFS = object()
+_RUN_DIRECTORY = _DirectorySnapshot(subtree=True)
+_SESSION_DIRECTORY = _DirectorySnapshot(subtree=False)
+atexit.register(_SESSION_DIRECTORY.close)
+atexit.register(_RUN_DIRECTORY.close)
 
 
 def _file_fingerprint_cached(path: Path) -> dict[str, object]:
@@ -152,17 +209,9 @@ def _file_fingerprint_cached(path: Path) -> dict[str, object]:
     _FILE_FINGERPRINT_CACHE[str(path)] = (fingerprint, result)
     return result
 
-# ---- run 存储台账（storage ledger）----
-# 每个 run 目录的内容摘要持久化在 meta.json 的 storage_ledger 字段：
-# 分类字节数 + 逐文件 stat 指纹（size + mtime_ns，不做全文件 SHA-256）。
-# 读取路径只汇总各 run 的台账，不再 os.walk；目录 mtime 变化（进程内记账）
-# 或台账缺失（存量自愈/重启兜底）时对该 run 重算一次并回写。
 _STORAGE_LEDGER_VERSION = "run_storage_ledger.v1"
 _STORAGE_LEDGER_KEY = "storage_ledger"
-# run_id -> 上次台账校验时的 run 目录 mtime（仅进程内；重启后首个读路径
-# 对全部 run 各付一次重算，即冷启动首次成本，见加载慢专项工作流 C）。
 _LEDGER_VALIDATED_DIR_MTIME: dict[int, int] = {}
-# 孤儿切片跨度的进程内索引：(目录签名, spans)。见 _load_orphan_spans。
 _ORPHAN_SPAN_CACHE: dict[str, tuple[tuple[int, int], list[tuple[Path, tuple[int, int]]]]] = {}
 
 
@@ -201,10 +250,6 @@ def _run_meta_path(run_id: int) -> str:
 
 
 def _next_run_id() -> int:
-    # Read-modify-write on the shared counter file; the lock keeps the
-    # allocation atomic if a second caller ever runs off the event loop
-    # (today the watcher path is serialized by the ingestion service's
-    # finalizer_lock, so this is defensive hardening).
     with _RUN_ID_LOCK:
         data = file_store.read_json(_COUNTER_PATH)
         if data is None:
@@ -221,9 +266,20 @@ def _next_run_id() -> int:
         return next_id
 
 
+def _meta_fingerprint(st: os.stat_result) -> tuple[int, int, int, int]:
+    return st.st_mtime_ns, st.st_size, st.st_ctime_ns, st.st_ino
+
+
+def _run_fingerprint(rel: str) -> tuple[int, int, int, int] | None:
+    try:
+        return _meta_fingerprint((file_store.data_root() / rel).stat())
+    except OSError:
+        return None
+
+
 def _load_run(run_id: int) -> Optional[dict]:
     rel = _run_meta_path(run_id)
-    fingerprint = file_store.stat_json(rel)
+    fingerprint = _run_fingerprint(rel)
     if fingerprint is None:
         _RUN_META_CACHE.pop(run_id, None)
         return None
@@ -237,15 +293,15 @@ def _load_run(run_id: int) -> Optional[dict]:
     return dict(data)
 
 
-# [边界收紧 2026-10-11] 公有名：queue 的 /sessions training_at 消费走这里
-# （同一函数对象），不再 import 私有 _load_run。
 load_run = _load_run
 
 
 def _save_run(run: dict) -> None:
     rel = _run_meta_path(run["id"])
     file_store.write_json(rel, run)
-    fingerprint = file_store.stat_json(rel)
+    with _RUN_DIRECTORY.lock:
+        _RUN_DIRECTORY.invalidate()
+    fingerprint = _run_fingerprint(rel)
     if fingerprint is None:
         _RUN_META_CACHE.pop(run["id"], None)
         return
@@ -253,75 +309,110 @@ def _save_run(run: dict) -> None:
 
 
 def _all_runs(user_id: str | None = None) -> list[dict]:
+    root = file_store.data_root() / _RUNS_DIR
+    with _RUN_DIRECTORY.lock:
+        watched = _RUN_DIRECTORY.poll(root)
+        runs = _RUN_DIRECTORY.cache.get(_ALL_RUNS)
+        if runs is None:
+            runs, cacheable = _scan_runs(root, watched)
+            if watched and cacheable:
+                _RUN_DIRECTORY.cache[_ALL_RUNS] = runs
+        return [dict(run) for run in runs if user_id is None or run.get("user_id") == user_id]
+
+
+def _scan_runs(root: Path, watched: bool) -> tuple[list[dict], bool]:
     runs = []
     seen_ids: set[int] = set()
-    for p in file_store.list_subdirs(_RUNS_DIR):
+    cacheable = watched
+    try:
+        with os.scandir(root) as entries:
+            directories = [entry for entry in entries if entry.name.isdecimal() and entry.is_dir()]
+    except FileNotFoundError:
+        directories = []
+    for entry in directories:
+        run_id = int(entry.name)
+        rel = f"{_RUNS_DIR}/{entry.name}/meta.json"
+        path = Path(entry.path) / "meta.json"
         try:
-            run_id = int(p.name)
-        except ValueError:
+            st = path.stat()
+            if watched:
+                cacheable = cacheable and st.st_nlink == 1 and not (
+                    entry.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    or path.is_symlink()
+                )
+        except OSError:
+            cacheable = False
             continue
-        rel = f"{_RUNS_DIR}/{p.name}/meta.json"
-        fingerprint = file_store.stat_json(rel)
-        if fingerprint is None:
-            continue
+        fingerprint = _meta_fingerprint(st)
         cached = _RUN_META_CACHE.get(run_id)
-        if cached is None or cached[0] != fingerprint:
+        # A subtree notification includes timestamp-preserving replacements.
+        if watched or cached is None or cached[0] != fingerprint:
             try:
                 data = file_store.read_json(rel)
             except (OSError, ValueError):
                 log.warning("skipping unreadable run meta %s", rel)
+                cacheable = False
                 continue
             if data is None:
+                cacheable = False
                 continue
             cached = (fingerprint, data)
             _RUN_META_CACHE[run_id] = cached
         seen_ids.add(run_id)
-        data = cached[1]
-        if user_id is None or data.get("user_id") == user_id:
-            # 浅拷贝：调用方（如 upsert 的 existing 分支）会就地改顶层字段。
-            runs.append(dict(data))
-    for stale_id in [rid for rid in _RUN_META_CACHE if rid not in seen_ids]:
+        runs.append(cached[1])
+    for stale_id in set(_RUN_META_CACHE).difference(seen_ids):
         _RUN_META_CACHE.pop(stale_id, None)
     runs.sort(key=lambda r: (r.get("created_at", ""), r.get("id", 0)), reverse=True)
-    return runs
+    return runs, cacheable
 
 
 def _get_analysis_count_for_run(run_id: int, user_id: str) -> int:
     return _analysis_counts_by_run(user_id).get(run_id, 0)
 
 
-# [边界收紧 2026-10-11] 公有名：analysis_service 的 run 投影消费走这里
-# （同一函数对象），不再 import 私有 _get_analysis_count_for_run。
 get_analysis_count_for_run = _get_analysis_count_for_run
 
 def _analysis_counts_by_run(user_id: str) -> dict[int, int]:
-    """One pass over the sessions directory yielding run_id -> analysis count.
+    root = file_store.data_root() / "sessions"
+    with _SESSION_DIRECTORY.lock:
+        watched = _SESSION_DIRECTORY.poll(root)
+        if watched and user_id in _SESSION_DIRECTORY.cache:
+            return dict(_SESSION_DIRECTORY.cache[user_id])
+        counts, cacheable = _scan_analysis_counts(root, user_id, watched)
+        if watched and cacheable:
+            _SESSION_DIRECTORY.cache[user_id] = counts.copy()
+        return counts
 
-    ``_public_run`` used to rescan every session file per run, making run
-    lists O(runs x sessions). Batch callers pass this map instead.
-    扫描按 (mtime_ns, size) 指纹校验：指纹未变的文件直接复用轻缓存里的
-    (user_id, kovaak_run_id)，不匹配即单文件重读——1s 级轮询热路径不再
-    全量解析 session JSON。
-    """
+
+def _scan_analysis_counts(root: Path, user_id: str, watched: bool) -> tuple[dict[int, int], bool]:
+    cacheable = watched
     counts: dict[int, int] = {}
     seen_names: set[str] = set()
-    for p in file_store.list_dir("sessions", "*.json"):
+    try:
+        with os.scandir(root) as directory:
+            entries = [p for p in directory if p.name.lower().endswith(".json")]
+    except FileNotFoundError:
+        entries = []
+    for p in entries:
         try:
-            int(p.stem)
+            int(p.name[:-5])
         except ValueError:
             continue
         try:
             st = p.stat()
+            if watched:
+                cacheable = cacheable and not p.is_symlink() and os.stat(p.path).st_nlink == 1
         except OSError:
+            cacheable = False
             continue
         seen_names.add(p.name)
-        fingerprint = (st.st_mtime_ns, st.st_size)
+        fingerprint = (st.st_mtime_ns, st.st_size, st.st_ctime_ns)
         cached = _SESSION_LIGHT_CACHE.get(p.name)
-        if cached is None or cached[0] != fingerprint:
+        if watched or cached is None or cached[0] != fingerprint:
             try:
                 session = file_store.read_json(f"sessions/{p.name}")
             except (OSError, ValueError):
-                # 截断/损坏的 session JSON 不拖垮列表口径（与 _all_runs 一致）。
+                cacheable = False
                 log.warning("skipping unreadable session %s", p.name)
                 continue
             if not session:
@@ -338,7 +429,7 @@ def _analysis_counts_by_run(user_id: str) -> dict[int, int]:
         counts[run_id] = counts.get(run_id, 0) + 1
     for stale in [name for name in _SESSION_LIGHT_CACHE if name not in seen_names]:
         _SESSION_LIGHT_CACHE.pop(stale, None)
-    return counts
+    return counts, cacheable
 
 
 def _normalize_scenario_identity(value: str | None) -> str:
@@ -427,13 +518,15 @@ def _stats_time_mapping_for_performance(start_epoch_ms: int) -> dict[str, object
     }
 
 
-# ---------------------------------------------------------------------------
-# CSV-only 兼容（2026-10-08）：KovaaK 不产 .perf 机器的窗口重建。
-# 验证与本机 183 局 CSV+perf 配对对账见 resolve_time_window_stats_only docstring；
-# 暂停局沿用 v1 pause fail-closed，0 杀局依赖场景 Timelimit（多源查找，缺源
-# fail-closed 不许猜）。
 
-_CSV_ONLY_SCE_CACHE: dict[str, Optional[float]] = {}
+@dataclass(frozen=True)
+class _ScenarioTimer:
+    limit: float
+    timescale: float
+    fixed_duration: bool
+
+
+_CSV_ONLY_SCE_CACHE: dict[str, Optional[_ScenarioTimer]] = {}
 _CSV_ONLY_SCE_CACHE_LOCK = threading.Lock()
 _KOVAAK_STEAM_APP_ID = "824270"
 
@@ -465,7 +558,6 @@ def _csv_only_sce_search_dirs() -> list[tuple[Path, str]]:
             install / "FPSAimTrainer" / "Saved" / "SaveGames" / "Scenarios",
             "*.sce",
         ))
-        # Steam library 根：.../<library>/steamapps/common/<install_root>
         library_root = install.parent.parent.parent
         dirs.append((
             library_root / "steamapps" / "workshop" / "content" / _KOVAAK_STEAM_APP_ID,
@@ -474,19 +566,15 @@ def _csv_only_sce_search_dirs() -> list[tuple[Path, str]]:
     return [(d, p) for d, p in dirs if d.is_dir()]
 
 
-def _csv_only_time_limit_seconds(scenario: Optional[str]) -> Optional[float]:
-    """场景 Timelimit 多源查找（本地 Scenarios → workshop 平铺 .sce）。
-
-    结果按场景名缓存（.sce 是静态内容）；查不到返回 None（由调用方决定
-    fail-closed 或事件终点兜底）。
-    """
+def _csv_only_scenario_timer(scenario: Optional[str]) -> Optional[_ScenarioTimer]:
+    """Read the challenge timer and end conditions from the installed scene."""
     if not scenario:
         return None
     key = scenario.casefold()
     with _CSV_ONLY_SCE_CACHE_LOCK:
         if key in _CSV_ONLY_SCE_CACHE:
             return _CSV_ONLY_SCE_CACHE[key]
-    result: Optional[float] = None
+    result = None
     for directory, pattern in _csv_only_sce_search_dirs():
         try:
             candidates = list(directory.glob(pattern))
@@ -499,15 +587,30 @@ def _csv_only_time_limit_seconds(scenario: Optional[str]) -> Optional[float]:
                 text = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            match = re.search(r"^Timelimit\s*=\s*([\d.]+)", text, re.MULTILINE)
-            if match:
-                try:
-                    value = float(match.group(1))
-                except ValueError:
-                    continue
-                if value > 0:
-                    result = value
+            header = {}
+            for line in text.splitlines():
+                line = line.strip()
+                if line.startswith("[") and line.endswith("]"):
                     break
+                field, separator, value = line.partition("=")
+                if separator:
+                    header[field.strip()] = value.strip()
+            try:
+                limit = float(header["Timelimit"])
+                timescale = float(header.get("Timescale", "1"))
+                end_conditions = [
+                    float(header.get(field, "0"))
+                    for field in ("EndChallengeAfterKills", "EndChallengeAfterDamage",
+                                  "PlayerMaxLives", "TimeRefilledByKill")
+                ]
+                end_conditions.extend(
+                    float(n) for n in header.get("BotMaxLives", "").split(";") if n
+                )
+            except (KeyError, ValueError):
+                continue
+            if 0 < limit < math.inf and 0 < timescale < math.inf:
+                result = _ScenarioTimer(limit, timescale, all(n == 0 for n in end_conditions))
+                break
         if result is not None:
             break
     with _CSV_ONLY_SCE_CACHE_LOCK:
@@ -563,10 +666,14 @@ async def list_kovaak_run_summaries(user_id: str, limit: int = 100) -> list[dict
             summaries.append(public)
         return summaries
 
-    # 缓存温热后仍是一轮 stat 指纹扫描 + 每行浅投影（对用户源文件的可用性
-    # stat 校验）。整段是纯读组合，放线程池：1s 级 capture-status 轮询与
-    # History 5s 轮询不再把同步 IO 串到事件循环上。
     return await asyncio.to_thread(_build)
+
+
+def _single_link_file(path: Path) -> bool:
+    try:
+        return path.stat().st_nlink == 1
+    except OSError:
+        return False
 
 
 async def list_kovaak_run_attachments(user_id: str) -> list[dict]:
@@ -575,27 +682,38 @@ async def list_kovaak_run_attachments(user_id: str) -> list[dict]:
     capture-status 的投影只消费 run_ref / trace_state / video_artifact_ref /
     alignment / finalization_state 五个字段；源文件可用性校验（对用户 KovaaK
     目录的逐文件 stat）与它无关。这里跳过全量 summaries 投影，轮询只付
-    meta 指纹扫描 + attached 视频的 size 校验，且整段纯读放线程池。
+    目录变更后的元数据扫描和已挂载视频的 size 校验，纯读放在线程池。
     输出字段与 list_kovaak_run_summaries 逐字段同义。
     """
 
     def _build() -> list[dict]:
-        attachments: list[dict] = []
-        for raw in _all_runs(user_id):
-            video_availability, video = _current_video_evidence(raw, shallow=True)
-            alignment_summary = raw.get("alignment_summary")
-            attachments.append({
-                "run_ref": f"run:{raw['id']}",
-                "trace_state": raw.get("trace_state"),
-                "video_artifact_ref": (
-                    video.get("artifact_ref") if isinstance(video, dict) else None
-                ),
-                "alignment": alignment_summary
-                if isinstance(alignment_summary, dict)
-                else {},
-                "finalization_state": raw.get("finalization_state"),
-            })
-        return attachments
+        root = file_store.data_root() / _RUNS_DIR
+        with _RUN_DIRECTORY.lock:
+            runs = _all_runs(user_id)
+            watched = _ALL_RUNS in _RUN_DIRECTORY.cache
+            video_refs = _RUN_DIRECTORY.cache.setdefault(_VIDEO_REFS, {}) if watched else {}
+            rows = []
+            for raw in runs:
+                run_id = raw["id"]
+                video_ref = video_refs.get(run_id)
+                if video_ref is None:
+                    _, video = _current_video_evidence(raw, shallow=True)
+                    if video:
+                        video_ref = video["artifact_ref"]
+                        # Keep checking external, symlinked and hard-linked files on every poll.
+                        path = Path(video["path"])
+                        if (watched and path.is_relative_to(root) and path == Path(raw["video_path"])
+                                and _single_link_file(path)):
+                            video_refs[run_id] = video_ref
+                alignment = raw.get("alignment_summary")
+                rows.append({
+                    "run_ref": f"run:{run_id}",
+                    "trace_state": capture_trace_state(raw),
+                    "video_artifact_ref": video_ref,
+                    "alignment": deepcopy(alignment) if isinstance(alignment, dict) else {},
+                    "finalization_state": raw.get("finalization_state"),
+                })
+            return rows
 
     return await asyncio.to_thread(_build)
 
@@ -704,7 +822,6 @@ def _select_external_telemetry_meta(
     def _sort_key(meta: dict) -> tuple:
         window = _ext_epoch_window_ms(meta)
         if window is None:
-            # 不可换算的候选排在一切可换算候选之后（coverage 哨兵 -1）。
             return (1.0, 0, 0, float("inf"))
         overlap = min(end_ms, window[1]) - max(start_ms, window[0])
         coverage = max(0.0, min(1.0, overlap / duration_ms))
@@ -744,10 +861,20 @@ def external_telemetry_ready(
     )
 
 
+def _external_telemetry_for_run(run: dict) -> dict[str, object]:
+    return _external_telemetry_source(
+        run["id"], run.get("user_id"),
+        (run.get("window_start_epoch_ms"), run.get("window_end_epoch_ms")),
+        require_full_window=capture_window_mismatch(run),
+    )
+
+
 def _external_telemetry_source(
     run_id: int,
     user_id: object,
     run_window_ms: tuple[object, object] | None = None,
+    *,
+    require_full_window: bool = False,
 ) -> dict[str, object]:
     """外部遥测源以“可用/不可用 + 原因”进入快照（照抄 video 不可用桩模式）：
     分析结果、progressive disclosure 与 Coach 才能区分“没有配对轮”与“配对
@@ -777,9 +904,18 @@ def _external_telemetry_source(
     meta = _select_external_telemetry_meta(
         telemetry_store.matched_metas(run_id), run_id, run_window_ms,
     )
-    # 外部遥测按本机单用户导入；owner 不一致的配对视为不存在（fail-closed）。
     if meta is None or meta.get("user_id") != user_id:
         return source
+    if require_full_window and run_window_ms is not None:
+        observed = _ext_epoch_window_ms(meta)
+        # The filename wall clock used for pairing has one-second precision.
+        from .external_telemetry_ingest import _PAIR_TOLERANCE_MS
+
+        start, end = run_window_ms
+        if (observed is None or observed[0] > start + _PAIR_TOLERANCE_MS
+                or observed[1] < end - _PAIR_TOLERANCE_MS):
+            source["reason"] = "run_window_mismatch"
+            return source
     origin = meta.get("origin") if isinstance(meta.get("origin"), dict) else {}
     pairing = meta.get("pairing") if isinstance(meta.get("pairing"), dict) else {}
     fingerprints = (
@@ -846,13 +982,10 @@ def _external_telemetry_source(
         source["availability"] = "unavailable"
         source["reason"] = "frames_missing"
     elif frames_stale or sidecars_stale:
-        # 过期判定统一给 sidecars_stale：导入清单与冻结侧任何一处对不上，
-        # 该遥测源都不能作为分析输入（fail-closed）。
         source["availability"] = "unavailable"
         source["reason"] = "sidecars_stale"
     else:
         source["availability"] = "available"
-        # 可用时原因不适用：不留初始化时的 telemetry_not_paired 误导消费方。
         source["reason"] = None
     return source
 
@@ -893,7 +1026,14 @@ async def build_analysis_input_snapshot(run_id: int, user_id: str) -> dict:
         }
     trace: dict[str, object] | None = None
     trace_path = run.get("mouse_trace_path")
-    if run.get("trace_state") == "attached" and trace_path and Path(trace_path).is_file():
+    mismatch = capture_window_mismatch(run)
+    if mismatch and run.get("trace_state") == "attached":
+        trace = {
+            "artifact_ref": f"run:{run_id}:trace",
+            "availability": "unavailable",
+            "reason": run.get("trace_error") or "run_window_mismatch",
+        }
+    elif run.get("trace_state") == "attached" and trace_path and Path(trace_path).is_file():
         trace_version, _ = read_mouse_snapshot_with_version(trace_path)
         trace_revision = _source_metadata(
             trace_path, f"raw_input_snapshot.v{trace_version}",
@@ -913,28 +1053,14 @@ async def build_analysis_input_snapshot(run_id: int, user_id: str) -> dict:
     if video is not None:
         sources["video"] = video
     else:
-        # 不可用的视频证据也进入快照：availability + reason 让分析结果、
-        # progressive disclosure 与 Coach 能区分“没有录制”与“录制管线
-        # 故障”（如 video_coverage_gap），而不是把事实静默吞掉。
         sources["video"] = {
             "artifact_ref": f"run:{run_id}:video",
             "availability": video_availability,
             "reason": run.get("video_error")
-            or f"video_state_{run.get('video_state') or 'none'}",
+            or ("run_window_mismatch" if mismatch else f"video_state_{run.get('video_state') or 'none'}"),
             "ownership": "run",
         }
-    # 外部遥测源（ExternalTelemetryRun）：无论可用与否都进快照，理由同上——
-    # “没配对/已过期/可用”三种事实都要可观测（telemetry_multimodal tier 的
-    # producer 在后续切片接入，本切片只做源注入与档位门控）。选轮按挑战窗
-    # 贴合度选优，避免相邻轮窗交叠时粗配对把别的轮错配给本 run。
-    sources["external_telemetry"] = _external_telemetry_source(
-        run_id,
-        run.get("user_id"),
-        run_window_ms=(
-            run.get("window_start_epoch_ms"),
-            run.get("window_end_epoch_ms"),
-        ),
-    )
+    sources["external_telemetry"] = _external_telemetry_for_run(run)
     canonical_time_window = _canonical_time_window_from_run(run)
     performance_summary = run.get("performance_summary")
     performance_header = (
@@ -948,7 +1074,6 @@ async def build_analysis_input_snapshot(run_id: int, user_id: str) -> dict:
         else None
     )
     if not isinstance(observed_scenario_hash, str) or not observed_scenario_hash:
-        # CSV-only run：Stats CSV 的 Hash 与 .perf scenario_hash 同源同值。
         stats_summary = run.get("stats_summary")
         if isinstance(stats_summary, dict):
             candidate = stats_summary.get("scenario_hash")
@@ -957,7 +1082,6 @@ async def build_analysis_input_snapshot(run_id: int, user_id: str) -> dict:
     from kovaak_tracker.scenario_profiles import resolve_scenario_profile
 
     behavior_descriptor = _local_scenario_behavior_descriptor(run.get("scenario"))
-    # 诊断读图语境层：独立新键，绝不喂给 resolve_scenario_profile（判型零改动）
     scenario_reading = _local_scenario_reading(run.get("scenario"))
     scenario_resolution = resolve_scenario_profile(
         observed_scenario_hash if isinstance(observed_scenario_hash, str) else None,
@@ -991,7 +1115,6 @@ async def upsert_kovaak_run(
 ) -> dict:
     if mouse_trace_path is not None:
         read_mouse_snapshot(mouse_trace_path)
-    # Find existing run by source_key
     existing = None
     for run in _all_runs(user_id):
         if run.get("source_key") == source_key:
@@ -1133,8 +1256,6 @@ async def attach_mouse_trace_snapshot_window(
             target,
         )
     except (OSError, ValueError) as error:
-        # echo 合同禁止路径：IO 失败只回固定码；结构异常回 codec 消息
-        # （截 200 字符），供支持侧区分坏文件与读失败。
         if isinstance(error, OSError):
             extract_echo: dict[str, object] = {"extractError": "extract_io_error"}
         else:
@@ -1159,8 +1280,6 @@ async def attach_mouse_trace_snapshot_window(
             raw_input_snapshot_path, start_ms, end_ms,
         )
         if bounds is not None and bounds[1] >= end_ms:
-            # 快照尾点已越过窗口尾仍切不出点：窗口内从未有过输入事件
-            # （输入到达率过低的机器），等满 retention 只会拖时间。
             return await mark_mouse_trace_unavailable(
                 run["id"], user_id, "trace_no_points_in_window",
                 expected_pending_trace_path=target,
@@ -1203,10 +1322,6 @@ def _pending_diagnostic_echo(
     end_ms: int,
     histogram: dict[str, int] | None = None,
 ) -> dict[str, object]:
-    # 切窗 0 点时的诊断回显：快照点数与首/尾时间戳 + 局窗口（不含路径与
-    # 会话密钥），供支持侧区分「快照还没覆盖到窗口尾」与「窗口内无输入」。
-    # bounds 为 None（快照结构异常/读取失败）时原样透传缺失；histogram
-    # 为 None 时整体省略窗前后 5s 直方图键，不写半截数据。
     first_ms, last_ms, point_count = bounds if bounds is not None else (None, None, None)
     echo: dict[str, object] = {
         "snapshotFirstPointMs": first_ms,
@@ -1228,9 +1343,6 @@ def _receipt_diagnostic_echo(
     start_ms: int,
     end_ms: int,
 ) -> dict[str, object]:
-    # receipt 判死时的诊断回显：只挑时钟锚/覆盖类数值与版本串 + 局窗口，
-    # 不含路径或会话密钥；值原样透传（含缺失/类型异常），供支持侧区分
-    # 「会话元数据误报」与「真缺数据」。随 run meta 白名单进诊断包。
     echo: dict[str, object] = {
         "receiptVersion": receipt.get("receiptVersion"),
         "window_start_epoch_ms": start_ms,
@@ -1293,8 +1405,6 @@ def _raw_snapshot_receipt_quality(
         values[key] = value
     clock_source = receipt.get("clockSource")
     if clock_source == "utc_epoch_ms+qpc":
-        # 旧盖章机制（混合核机器已知系统性失谐）：质量不可判，不再走质量
-        # 路径判死，只回既有 legacy cause 码。
         return "trace_legacy_quality_unknown", None
     if (
         values["coveredThroughEpochMs"] > values["snapshotAtEpochMs"]
@@ -1376,8 +1486,6 @@ async def ingest_discovery(
                 getattr(stats, "field_presence", {}) or {}
             ),
             "source": stats_source,
-            # CSV Hash 与 .perf header.scenario_hash 同源同值（本机对账逐字节
-            # 相等）；.perf 缺失时判型复判链从这里取 hash。
             "scenario_hash": stats.summary.get("Hash") or None,
         }
         stats_pause_count = stats.summary.get("Pause Count")
@@ -1422,8 +1530,6 @@ async def ingest_discovery(
         and "time_s" in stats.kills
         and not stats_event_times_seconds
     ):
-        # CSV-only：没有 .perf 的 challenge_profile 可判定终止类别，事件终点
-        # 是 stats-only 窗口的主锚（production stats_event 同语义），无条件带出。
         stats_event_times_seconds = [
             float(value)
             for value in stats.kills["time_s"].tolist()
@@ -1523,15 +1629,6 @@ async def ingest_discovery(
             alignment_error = str(error)
             alignment_window = None
     if alignment_window is None and performance is None and stats is not None:
-        # CSV-only 对齐（2026-10-08）：KovaaK 不产 .perf 机器的窗口重建。
-        # 起点锚=词干日期+Challenge Start（183 局对账 166/166 ≤1s，含跨午夜）；
-        # 终点=stats 事件终点优先、0 杀局用场景 Timelimit−Time Remaining 兜底；
-        # 暂停局走既有 pause_unsupported fail-closed（对账证明公式不可恢复）。
-        # tl 缺源（.sce/场景表都没有）时 fail-closed duration_missing，不许猜。
-        # 起点锚时区确定性（2026-10-10）：复用既有 stats_local_to_utc.v1 mapping
-        # 合同——同 source_key 的已 resolved run 存有上次实际使用的 offset，
-        # 重导入/重分析时注入复用，窗口不随分析机器本机时区漂移。perf 路径
-        # 不适用：它的 offset 锚在 run 时刻，语义正确。
         persisted_mapping = None
         if (
             existing
@@ -1544,6 +1641,7 @@ async def ingest_discovery(
                 and candidate.get("version") == "stats_local_to_utc.v1"
             ):
                 persisted_mapping = candidate
+        timer = _csv_only_scenario_timer(stats_scenario)
         try:
             alignment_window = resolve_time_window_stats_only(
                 stats_challenge_start=(
@@ -1552,8 +1650,11 @@ async def ingest_discovery(
                     else None
                 ),
                 filename_time=source_key,
-                stats_event_times_seconds=stats_event_times_seconds,
-                time_limit_seconds=_csv_only_time_limit_seconds(stats_scenario),
+                stats_event_times_seconds=(
+                    () if timer and timer.fixed_duration else stats_event_times_seconds
+                ),
+                time_limit_seconds=timer.limit if timer else None,
+                timescale=timer.timescale if timer else 1.0,
                 time_remaining_seconds=_summary_float(stats_summary, "Time Remaining"),
                 pause_count=stats_pause_count,
                 pause_duration_seconds=_summary_float(stats_summary, "Pause Duration") or 0.0,
@@ -1586,8 +1687,6 @@ async def ingest_discovery(
             }
             else "time_alignment_unavailable"
         )
-        # 判死上下文落日志与 run 记录：诊断包据此区分锚点口径问题与
-        # 其他 fail-closed 原因，无需用户手动翻 CSV/Performance。
         log.warning(
             "kovaak run alignment unavailable source_key=%s error_code=%s "
             "stats_challenge_start=%r performance_challenge_start_utc=%s",
@@ -1739,10 +1838,6 @@ def set_run_telemetry_cut_state_sync(
     _save_run(run)
 
 
-# 僵尸条目兜底（20260914 远程诊断包实证）：pending + waiting_for_sources 的 run
-# 等的 KovaaK 侧文件（stats/perf）在采集会话结束时已不可能再出现，却会永远挂着
-# 让历史页转圈。24h（正常场次间隔为分钟级）无进展即终态 source_unavailable；
-# 该终态的历史页文案「训练来源已不可用」前端已内建（HistoryClient runIssueText）。
 PENDING_SOURCES_MAX_AGE = timedelta(hours=24)
 
 
@@ -1824,9 +1919,7 @@ def _assert_exact_receipt_keys(
 
     带 ``optional`` 的调用点仍要求全部必需键在场，只额外容忍白名单里的
     可选加性字段（如窗口漂移 replay 的 ``geometryEvents``）；可选字段的
-    值形态不在这一层做深度校验，由消费端
-    ``kovaak_tracker.generic_visual_detection.build_letterbox_segments``
-    fail-safe 归一。
+    值形态不在这一层做深度校验。
     """
     if (
         not isinstance(value, dict)
@@ -1837,8 +1930,6 @@ def _assert_exact_receipt_keys(
     return value
 
 
-# 窗口漂移 replay 的 letterbox 几何事件（病灶 A3）：可选加性字段，值形态
-# 由消费端 fail-safe 处理；root 与 replay 两处落点都容忍。
 _RECEIPT_OPTIONAL_GEOMETRY_KEYS = frozenset({"geometryEvents"})
 
 
@@ -2322,8 +2413,6 @@ def _removal_result(
         "removal_state": removal_state,
         "reclaimed_bytes": reclaimed_bytes,
         "affected_modes": (
-            # CV 视频档已退役（2026-10-24，PRD §14）：视频证据不再支撑任何
-            # 分析档；raw 仍支撑 input_native。
             [] if evidence_kind == "video" else ["input_native"]
         ),
     }
@@ -2441,9 +2530,6 @@ async def delete_kovaak_run(
     if run.get("user_id") != user_id:
         raise PermissionError("kovaak run is not owned by this user")
 
-    # 级联层先走：活动分析在此拒绝（queue.SessionNotDeletable），done/failed
-    # 的分析记录+工作区+孤立工作区连带移除。queue 惰性导入（queue 顶层只反向
-    # 惰性引用本模块，避免加载环）。
     from . import queue as analysis_queue
 
     cascade = await analysis_queue.delete_sessions_for_run(run_id, user_id)
@@ -2463,18 +2549,15 @@ async def delete_kovaak_run(
         })
         file_store.write_json(_DELETED_SOURCE_KEYS, entries)
 
-    # run 记录（meta.json，file_store 根）与证据目录（data_root 根）分属两处，
-    # 分别移除：记录先删（列表即时消失），证据目录再整体清理。
     meta_rel = _run_meta_path(run_id)
     if file_store.stat_json(meta_rel) is not None:
         file_store.delete_file(meta_rel)
+    with _RUN_DIRECTORY.lock:
+        _RUN_DIRECTORY.invalidate()
     _RUN_META_CACHE.pop(run_id, None)
 
     run_dir = Path(data_root) / _RUNS_DIR / str(run_id)
     if run_dir.is_dir():
-        # 证据墓碑已把 video/trace 删掉，这里兜底清走残余（receipt、空目录等）；
-        # 被占用等失败往上抛（路由转 409）：记录与抑制已生效，重试只剩余目录
-        # 清理，可收敛。
         shutil.rmtree(run_dir)
     return {"deleted_run_id": run_id, "reclaimed_bytes": reclaimed}
 
@@ -2532,7 +2615,6 @@ def _scan_run_storage(run: dict, data_root: str | Path) -> dict[str, object]:
         for directory, _subdirs, names in os.walk(root, followlinks=False):
             for name in names:
                 if name == "meta.json":
-                    # store-internal run metadata is not a user artifact.
                     continue
                 candidate = Path(directory) / name
                 try:
@@ -2541,8 +2623,6 @@ def _scan_run_storage(run: dict, data_root: str | Path) -> dict[str, object]:
                     continue
                 if candidate.is_symlink() or not stat.S_ISREG(metadata.st_mode):
                     continue
-                # 键与 tombstone 体系同口径：相对 DATA_ROOT 的 posix 路径
-                # （runs/{id}/name），_resolve_incomplete_relpath 直接可用。
                 in_run_root = "/" not in candidate.relative_to(root).as_posix()
                 relpath = f"runs/{run_id}/{candidate.relative_to(root).as_posix()}"
                 bucket = owned.get(name) if in_run_root else None
@@ -2590,8 +2670,6 @@ def _adopt_run_storage_ledger(run: dict, ledger: dict[str, object], data_root: s
             _save_run(run)
         except OSError:
             log.exception("run %s storage ledger write-back failed", run.get("id"))
-    # 内容未变（典型：进程重启后的首轮重算）不重复落盘，只刷新进程内的
-    # 目录 mtime 记账，让后续读取直接命中台账。
     dir_mtime = _run_dir_mtime_ns(run_id, data_root)
     if dir_mtime is not None:
         _LEDGER_VALIDATED_DIR_MTIME[run_id] = dir_mtime
@@ -2628,8 +2706,6 @@ async def run_storage_usage(
         scanned = {int(run["id"]): _scan_run_storage(run, data_root) for run in stale}
         return runs, scanned, _scan_orphan_storage(data_root)
 
-    # 台账校验与缺失重算都是纯读扫描（walk + lstat），放线程池；
-    # meta 回写（self-heal）是唯一写动作，留在事件循环上。
     runs, scanned, orphan_bytes = await asyncio.to_thread(_collect)
     for run in runs:
         ledger = scanned.get(int(run["id"]))
@@ -2666,9 +2742,6 @@ def _incomplete_item(
     size_bytes: int,
     mtime_ns: int,
 ) -> dict[str, object]:
-    # item_ref 以 stat 指纹（size + mtime_ns）为身份：列表读取不再对每个
-    # 未完成产物做全文件 SHA-256（热态 113 个文件曾拖住整个端点 ~800ms）。
-    # 真实内容哈希只在用户发起移除时对单个文件计算并进 tombstone。
     item_key = json.dumps(
         {
             "owner_id": owner_id,
@@ -2853,8 +2926,6 @@ async def remove_incomplete_capture_item(
     artifact = _resolve_incomplete_relpath(
         data_root, run_id, str(current["_relative_path"]),
     )
-    # 内容哈希只在移除时对单个文件计算：tombstone 的 expected_sha256 用于
-    # 删除前复核“用户确认的文件没有中途被替换”。
     fingerprint = _file_fingerprint(artifact)
     all_tombstones.append({
         "item_ref": item_ref,
@@ -2865,7 +2936,6 @@ async def remove_incomplete_capture_item(
         "expected_size": fingerprint["size"],
     })
     file_store.write_json(_INCOMPLETE_TOMBSTONES, all_tombstones)
-    # Re-read the tombstone we just wrote
     all_tombstones = file_store.read_json(_INCOMPLETE_TOMBSTONES) or []
     for t in all_tombstones:
         if t.get("item_ref") == item_ref:
@@ -2941,9 +3011,6 @@ async def reconcile_run_videos(data_root: str | Path) -> dict[str, int]:
     quarantine_root = runs_root / "orphans"
     outcome = {"attached": 0, "retryable": 0, "unavailable": 0, "quarantined": 0}
 
-    # [fix 2026-10-09] 僵尸 attached 守卫（video 侧）：证据文件已不在场的
-    # attached 记录诚实降级带 cause 码。video 不进孤儿仓（清扫只收 *.bin），
-    # 无回配可试，直接降级。
     for run in _all_runs():
         if run.get("video_state") != "attached":
             continue
@@ -3076,8 +3143,6 @@ async def mark_mouse_trace_waiting(
     run["pending_trace_path"] = None
     run["trace_error"] = "trace_waiting_snapshot"
     if pending_echo is not None:
-        # 等待期间随重试刷新（finalizer 秒级重试共用同一次落盘，无额外成本）；
-        # attach 后残留无清理，最后一份即诊断快照。
         run["trace_pending_echo"] = pending_echo
     run["updated_at"] = _utc_now()
     _save_run(run)
@@ -3103,8 +3168,6 @@ async def mark_mouse_trace_unavailable(
         and run.get("trace_error")
         and run.get("trace_error") != "trace_waiting_snapshot"
     ):
-        # 补跑预判 sweep 场景：已有细分终态判词（heal-from-disk 语义）不
-        # 被粗判词覆盖；pending/none 照旧写。
         return run
     if expected_pending_trace_path is not None:
         if run.get("trace_state") != "pending":
@@ -3116,7 +3179,6 @@ async def mark_mouse_trace_unavailable(
     run["pending_trace_path"] = None
     run["trace_error"] = error
     if receipt_echo is not None:
-        # 仅 receipt 判死路径回填（attach/unavailable 后不再翻转，无残留清理）。
         run["trace_receipt_echo"] = receipt_echo
     if pending_echo is not None:
         run["trace_pending_echo"] = pending_echo
@@ -3284,8 +3346,6 @@ async def reattach_mouse_trace_from_disk(
         and not isinstance(end_ms, bool)
         and end_ms > start_ms
     ):
-        # 孤儿仓扫描是纯读 IO（234 个 .bin 读一次 ~2.7s），必须离开事件循环：
-        # 启动补跑会对几十个局连续 heal，留在 loop 上会把 API 卡住数秒。
         orphan_hit = await asyncio.to_thread(
             _match_orphan_trace,
             runs_root / "orphans", start_ms, end_ms, run_id, user_id,
@@ -3357,10 +3417,6 @@ async def reconcile_mouse_traces(data_root: str | Path) -> dict[str, int]:
         else:
             outcome["attached"] += 1
 
-    # [fix 2026-10-09] 僵尸 attached 守卫：storage 迁移等历史事故会留下
-    # trace_state=attached 但证据文件已不在场的记录（分析时才暴雷）。启动
-    # 对账先尝试孤儿仓按窗口唯一回配认领（同补跑自愈语义），救不回则诚实
-    # 降级带 cause 码，不让假 attached 冒充可用数据。
     orphan_spans = _load_orphan_spans(runs_root / "orphans")
     for run in _all_runs():
         if run.get("trace_state") != "attached":

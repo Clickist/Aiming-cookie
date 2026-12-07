@@ -100,7 +100,6 @@ async def _seed_run_with_evidence(owner_id: str = "u1") -> dict:
     return run
 
 
-# ---- A：存储台账 ----
 
 
 @pytest.mark.asyncio
@@ -123,11 +122,9 @@ async def test_storage_ledger_written_after_attach_with_correct_buckets() -> Non
     assert ledger["video_bytes"] == usage["run_video_bytes"]
     assert ledger["raw_bytes"] == usage["run_raw_bytes"]
     assert ledger["other_bytes"] == usage["incomplete_recovery_bytes"]
-    # 台账只存 stat 指纹（size + mtime_ns），不允许存全文件哈希。
     for entry in ledger["files"].values():
         assert set(entry) == {"bucket", "size", "mtime_ns"}
 
-    # 记账后重复读取不再重扫：台账命中即服务。
     calls = {"scan": 0}
     real_scan = kovaak_run_store._scan_run_storage
 
@@ -151,7 +148,6 @@ async def test_legacy_run_without_ledger_self_heals_once_on_first_read() -> None
     run_root = config.DATA_ROOT / "runs" / str(run["id"])
     run_root.mkdir(parents=True, exist_ok=True)
     (run_root / "trace-old.bin").write_bytes(b"raw-bytes")
-    # 模拟升级前的存量 meta：没有 storage_ledger 字段。
     legacy_meta = file_store.read_json(f"runs/{run['id']}/meta.json")
     legacy_meta.pop("storage_ledger", None)
     file_store.write_json(f"runs/{run['id']}/meta.json", legacy_meta)
@@ -160,8 +156,6 @@ async def test_legacy_run_without_ledger_self_heals_once_on_first_read() -> None
 
     usage = await kovaak_run_store.run_storage_usage("u1", config.DATA_ROOT)
 
-    # 台账里只有未归属文件（trace-old.bin 从未 attach）：legacy 自愈的价值
-    # 在于“首读回写一次”，桶归类语义与常规路径一致。
     assert usage == {
         "run_video_bytes": 0,
         "run_raw_bytes": 0,
@@ -171,7 +165,6 @@ async def test_legacy_run_without_ledger_self_heals_once_on_first_read() -> None
     healed = file_store.read_json(f"runs/{run['id']}/meta.json")
     assert healed["storage_ledger"]["schema_version"] == "run_storage_ledger.v1"
     assert healed["storage_ledger"]["other_bytes"] == len(b"raw-bytes")
-    # 自愈回写只发生一次：再次读取直接命中台账。
     calls = {"scan": 0}
     real_scan = kovaak_run_store._scan_run_storage
 
@@ -197,9 +190,6 @@ async def test_external_deletion_is_detected_and_ledger_recomputed() -> None:
     before = await kovaak_run_store.run_storage_usage("u1", config.DATA_ROOT)
     assert before["incomplete_recovery_bytes"] == len(b"partial-bytes")
 
-    # 外部删除：目录 mtime 变化必须触发该 run 重算。台账校验以目录 mtime
-    # 为信号，紧随台账写入的删除可能落在同一时间刻度内——先跨一个刻度，
-    # 让这条断言测的是"删除被检测到"而不是文件系统的时钟精度。
     time.sleep(0.02)
     partial.unlink()
     after = await kovaak_run_store.run_storage_usage("u1", config.DATA_ROOT)
@@ -212,7 +202,6 @@ async def test_external_deletion_is_detected_and_ledger_recomputed() -> None:
     )
 
 
-# ---- A：incomplete 列表（stat 身份 + 跳过 meta.json + 移除仍安全）----
 
 
 @pytest.mark.asyncio
@@ -244,7 +233,6 @@ async def test_incomplete_items_use_stat_identity_skip_meta_and_remove_safely() 
     assert again["removal_state"] == "already_unavailable"
 
 
-# ---- B：meta / session 指纹缓存 ----
 
 
 @pytest.mark.asyncio
@@ -267,7 +255,6 @@ async def test_run_meta_cache_revalidates_a_single_rewritten_file() -> None:
     finally:
         file_store.read_json = original
 
-    # 绕过 store 直写一份 meta（模拟外部进程 / 测试播种）→ 只重读该文件。
     meta = file_store.read_json(f"runs/{run['id']}/meta.json")
     meta["scenario"] = "externally renamed"
     file_store.write_json(f"runs/{run['id']}/meta.json", meta)
@@ -281,7 +268,6 @@ async def test_run_meta_cache_revalidates_a_single_rewritten_file() -> None:
     assert calls["read_json"] == 1, "exactly the rewritten meta must be re-parsed"
     assert runs[0]["scenario"] == "externally renamed"
 
-    # 写路径（_save_run）同样要刷新 summaries/capture-status 看到的状态。
     meta["finalization_state"] = "finalized"
     file_store.write_json(f"runs/{run['id']}/meta.json", meta)
     summaries = await kovaak_run_store.list_kovaak_run_summaries("cache-user")
@@ -312,7 +298,6 @@ async def test_analysis_counts_cache_revalidates_a_single_rewritten_session() ->
     finally:
         file_store.read_json = original
 
-    # _rewrite_session 式外部改写：解绑 run 归属 → 只重读该文件并反映新状态。
     session = file_store.read_json(f"sessions/{sid}.json")
     session["kovaak_run_id"] = None
     file_store.write_json(f"sessions/{sid}.json", session)
@@ -327,7 +312,6 @@ async def test_analysis_counts_cache_revalidates_a_single_rewritten_session() ->
     assert counts == {}
 
 
-# ---- C：capture-status 与扫描解耦 ----
 
 
 @pytest.mark.asyncio
@@ -342,7 +326,6 @@ async def test_capture_status_triggers_zero_full_session_parses(monkeypatch) -> 
         app=SimpleNamespace(state=SimpleNamespace(desktop_shutdown_requested=False)),
     )
 
-    # 预热：首个请求允许建立缓存。
     first = await routes_mod.get_capture_status(request=request, _=None)
     assert first.availability == "available"
 
@@ -353,7 +336,7 @@ async def test_capture_status_triggers_zero_full_session_parses(monkeypatch) -> 
         if relative_path.startswith("sessions/"):
             calls["session_parses"] += 1
         elif relative_path.startswith("runs/"):
-            calls["meta_reads"] += 0  # meta 读走缓存；记录位仅用于可读性
+            calls["meta_reads"] += 0
         return real_read_json(relative_path)
 
     monkeypatch.setattr(file_store, "read_json", counting_read_json)
@@ -366,7 +349,6 @@ async def test_capture_status_triggers_zero_full_session_parses(monkeypatch) -> 
     assert [entry.run_ref for entry in second.runs] == [f"run:{run['id']}"]
 
 
-# ---- 端点合同：/api/storage/incomplete 响应形状不变 ----
 
 
 @pytest.mark.asyncio
@@ -386,7 +368,6 @@ async def test_storage_incomplete_endpoint_shape_is_unchanged(monkeypatch) -> No
     assert body["total_bytes"] == len(b"partial-bytes")
     assert len(body["items"]) == 1
     item = body["items"][0]
-    # 响应只暴露公共字段；内部 _ 前缀键被剥掉，形状与改造前一致。
     assert set(item) == set(IncompleteCaptureItemOut.model_fields)
     IncompleteCaptureItemOut.model_validate(item)
     assert item["item_ref"].startswith("incomplete:")
@@ -394,7 +375,6 @@ async def test_storage_incomplete_endpoint_shape_is_unchanged(monkeypatch) -> No
     assert item["removable"] is True
 
 
-# ---- [2026-10-27] 共享字节只计一次 + 孤儿仓可见 ----
 
 
 @pytest.mark.asyncio
@@ -435,11 +415,65 @@ async def test_storage_usage_counts_orphan_quarantine() -> None:
 
     usage = await kovaak_run_store.run_storage_usage("u1", config.DATA_ROOT)
 
-    # 孤儿仓单列一类：它够不到"未完成采集"的明细与删除入口，混进
-    # incomplete_recovery 会让分类数字和列表对不上。
     assert usage == {
         "run_video_bytes": 0,
         "run_raw_bytes": 0,
         "incomplete_recovery_bytes": 0,
         "orphan_quarantine_bytes": 40,
     }
+
+
+@pytest.mark.asyncio
+async def test_external_edits_visible_on_next_status_poll(tmp_path):
+    from pathlib import Path
+
+    root = Path(config.DATA_ROOT)
+    owner = "cache-user"
+    run = await kovaak_run_store.upsert_kovaak_run(user_id=owner, source_key="outside")
+    meta = root / "runs" / str(run["id"]) / "meta.json"
+    video = meta.parent / "video.mp4"
+    video.write_bytes(b"abc")
+    data = json.loads(meta.read_text(encoding="utf-8"))
+    data.update(video_state="attached", video_path=str(video), finalization_state="first",
+                video_summary={"fingerprint": {"sha256": "a" * 64, "size": 3}})
+    meta.write_text(json.dumps(data), encoding="utf-8")
+
+    async def row():
+        [item] = await kovaak_run_store.list_kovaak_run_attachments(owner)
+        return item
+
+    assert (await row())["video_artifact_ref"]
+    initial = meta.stat()
+    data["finalization_state"] = "later"
+    meta.write_text(json.dumps(data), encoding="utf-8")
+    os.utime(meta, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+    assert (await row())["finalization_state"] == "later"
+    video.write_bytes(b"truncated")
+    assert (await row())["video_artifact_ref"] is None
+    video.write_bytes(b"abc")
+    assert (await row())["video_artifact_ref"]
+    video.unlink()
+    assert (await row())["video_artifact_ref"] is None
+
+    external_video = tmp_path / "external.mp4"
+    external_video.write_bytes(b"abc")
+    data["video_path"] = str(external_video)
+    meta.write_text(json.dumps(data), encoding="utf-8")
+    assert (await row())["video_artifact_ref"]
+    external_video.unlink()
+    assert (await row())["video_artifact_ref"] is None
+
+    file_store.write_json("runs/999/meta.json", {**data, "id": 999})
+    assert len(await kovaak_run_store.list_kovaak_run_attachments(owner)) == 2
+    meta.unlink()
+    assert (await row())["run_ref"] == "run:999"
+
+    file_store.write_json("sessions/17.json", {"user_id": owner, "kovaak_run_id": 4})
+    assert kovaak_run_store._analysis_counts_by_run(owner) == {4: 1}
+    session = root / "sessions/17.json"
+    initial = session.stat()
+    session.write_bytes(session.read_bytes().replace(b'4', b'5'))
+    os.utime(session, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+    assert kovaak_run_store._analysis_counts_by_run(owner) == {5: 1}
+    session.unlink()
+    assert kovaak_run_store._analysis_counts_by_run(owner) == {}

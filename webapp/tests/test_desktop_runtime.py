@@ -77,9 +77,6 @@ async def test_runtime_process_binds_dynamic_port_and_serves_health(tmp_path) ->
             await asyncio.wait_for(process.wait(), timeout=5)
 
 
-# 子进程只装真实 _watch_parent_stdin + 真实 scipy.signal 首次导入：
-# 不启动后端/采集，父进程（本测试）保持 stdin 管道打开且从不写入。
-# 仓库根通过 cwd 传入（os.getcwd()），脚本不含占位符。
 _SCIPY_COLD_IMPORT_CHILD = """
 import asyncio, json, os, sys, time
 sys.path.insert(0, os.getcwd())
@@ -125,7 +122,6 @@ def test_first_scipy_signal_import_completes_with_parent_stdin_pipe_open() -> No
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    # 看门狗：旧阻塞读机制下子进程会卡死，超时杀掉（只杀本测试创建的进程）。
     watchdog = threading.Timer(25.0, process.kill)
     watchdog.start()
     try:
@@ -146,7 +142,6 @@ def test_first_scipy_signal_import_completes_with_parent_stdin_pipe_open() -> No
         pytest.fail("child never reported scipy_done within 25s (watcher hang)")
     payload = json.loads(line)
     assert payload["stage"] == "scipy_done"
-    # 阈值只用于区分两种机制（阻塞读 >15s，Peek 轮询 ~1.2s）。
     assert payload["seconds"] < 15
 
 
@@ -166,7 +161,7 @@ async def test_parent_stdin_pipe_close_requests_shutdown(
     stop_watch = desktop_runtime._watch_parent_stdin(stop)
     assert callable(stop_watch)
     try:
-        os.close(write_fd)  # Tauri 父进程退出 → 管道断裂 = EOF
+        os.close(write_fd)
         await asyncio.wait_for(stop.wait(), timeout=5)
     finally:
         stop_watch()
@@ -200,7 +195,6 @@ async def test_parent_stdin_watcher_stop_ends_thread_without_shutdown(
         assert len(watchers) == 1
         stop_watch()
         watchers[0].join(timeout=5)
-        # 生命周期停止：轮询线程退出，不残留；取消不等于请求关停。
         assert not watchers[0].is_alive()
         assert not stop.is_set()
     finally:
@@ -245,7 +239,6 @@ async def test_parent_stdin_watch_without_usable_stdin_stays_inert(
     try:
         assert callable(stop_watch)
         await asyncio.sleep(0.2)
-        # 无法取到管道句柄：只记日志，不误报 EOF、不残留线程。
         assert not stop.is_set()
         assert not [
             thread for thread in threading.enumerate()
@@ -511,8 +504,6 @@ async def test_capture_status_uses_a_short_native_read_timeout(
     response = await routes.get_capture_status(request=request, _=None)
 
     assert response.availability == "available"
-    # 默认 65 s 读超时是为 60 s 导出设计的；status 轮询必须显著更短，
-    # 否则慢控制链会把设置页首屏挂住几十秒。connect 超时保持默认 2 s。
     assert constructor_kwargs.get("read_timeout_seconds") == 5.0
     assert "connect_timeout_seconds" not in constructor_kwargs
 
@@ -869,7 +860,6 @@ async def test_ingestion_service_logs_unexpected_future_failure_once(
     ]
     assert len(records) == 1
     assert records[0].levelno == logging.WARNING
-    # 意外异常（非 OSError 的 retryable）必须带堆栈：桌面用户排障只看 backend.log。
     assert records[0].exc_info is not None
 
 
@@ -890,6 +880,7 @@ async def test_ingestion_service_treats_waiting_for_sources_as_expected(
     class FakeFinalizer:
         async def finalize(self, _discovery):
             finalized.set()
+            desktop_runtime.log.info("KovaaK finalizer timing queue_wait_ms=3")
             raise NonRetryableIngestionError(
                 "waiting_for_sources", code="waiting_for_sources",
             )
@@ -908,7 +899,7 @@ async def test_ingestion_service_treats_waiting_for_sources_as_expected(
 
     records = [
         record for record in caplog.records
-        if "KovaaK" in record.getMessage()
+        if "code=waiting_for_sources" in record.getMessage()
     ]
     assert len(records) == 1
     assert records[0].levelno == logging.INFO
@@ -983,7 +974,6 @@ async def test_diagnostics_monitor_rechecks_kovaak_export_settings(
         calls.append(str(install_root))
         return "already_ok"
 
-    # 节流间隔设为 0：首次迭代即触发复查，测试无需等待真实 45s。
     monkeypatch.setattr(desktop_runtime, "KOVAAK_EXPORT_RECHECK_SECONDS", 0.0)
     monkeypatch.setattr(
         desktop_runtime.kovaak_run_store,
@@ -1083,7 +1073,6 @@ async def test_diagnostics_monitor_self_heals_zero_watchers(
             [Path("C:/kovaak/FPSAimTrainer/performances")],
             "automatic",
         )]
-        # 重建后 watcher_count > 0：后续周期必须空转，不得重复重建。
         await asyncio.sleep(0.05)
         assert len(reconfigure_calls) == 1
     finally:
@@ -1139,7 +1128,6 @@ async def test_diagnostics_monitor_self_heal_failure_is_fail_soft(
         )
     )
     try:
-        # 走过至少一个自愈周期且循环未被杀死。
         for _ in range(200):
             if task.done():
                 break
@@ -1204,29 +1192,28 @@ def test_acquire_runtime_lock_allows_first_and_refuses_second(tmp_path) -> None:
             handle.close()
         desktop_runtime._RUNTIME_LOCK_HANDLES.clear()
 
-    # 空数据根：第一个 runtime 拿锁成功；显式释放后可再次获取。
     assert desktop_runtime.acquire_runtime_lock(tmp_path) is True
     release()
     assert desktop_runtime.acquire_runtime_lock(tmp_path) is True
     release()
 
-    # 另一个活进程持锁时：拒绝启动（双开是 backend.log 断流的根因假说）。
     ready_marker = tmp_path / ".holder-ready"
     holder2 = subprocess.Popen(
         [
             sys.executable,
             "-c",
             (
-                "import sys, time; sys.path.insert(0, r'C:/Users/袜子/Desktop/Aiming-cookie');"
+                "import sys, time;"
                 "from pathlib import Path;"
                 "from webapp.backend.desktop_runtime import acquire_runtime_lock;"
-                "root = Path(r'%s');"
+                "root = Path(sys.argv[1]);"
                 "sys.exit(9) if not acquire_runtime_lock(root) else None;"
                 "(root / '.holder-ready').write_text('ok', encoding='ascii');"
                 "time.sleep(20)"
-            )
-            % (str(tmp_path).replace("\\", "\\\\"),),
+            ),
+            str(tmp_path),
         ],
+        cwd=Path(__file__).resolve().parents[2],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -1238,14 +1225,12 @@ def test_acquire_runtime_lock_allows_first_and_refuses_second(tmp_path) -> None:
         _time.sleep(0.3)
     assert ready_marker.is_file(), "holder2 never signalled lock acquisition"
     assert desktop_runtime.acquire_runtime_lock(tmp_path) is False
-    # 持锁进程死亡后：内核释放锁，新的 runtime 可以启动。
     holder2.kill()
     holder2.wait(timeout=30)
     assert desktop_runtime.acquire_runtime_lock(tmp_path) is True
     release()
 
 
-# ------------------------------------------------- [fix cp1252 2026-10-13]
 
 def test_force_utf8_stdio_reconfigures_cp1252_streams(
     monkeypatch: pytest.MonkeyPatch,
@@ -1281,7 +1266,7 @@ def test_kovaaks_settings_inject_chinese_print_survives_cp1252_stdout(
     monkeypatch.setattr(
         sys, "stderr", io.TextIOWrapper(io.BytesIO(), encoding="cp1252"),
     )
-    desktop_runtime.force_utf8_stdio()  # 与 main() 首行同款启动顺序
+    desktop_runtime.force_utf8_stdio()
     count = kovaaks_settings_inject.print_pus_diff(old, new)
     sys.stdout.flush()
     assert count == 1

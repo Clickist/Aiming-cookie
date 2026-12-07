@@ -647,7 +647,6 @@ export const PROVIDER_CATALOG: ProviderCatalogV1 = {
   }],
 };
 
-/** Catalog variant with two builtin models so the composer model menu renders. */
 export const PROVIDER_CATALOG_TWO_MODELS: ProviderCatalogV1 = {
   schema_version: "coach_provider_catalog.v1",
   providers: [{
@@ -789,7 +788,6 @@ export const COACH_SESSIONS: CoachSessionOut[] = [
 ];
 
 export const CURRENT_TRAINING_ACTIVE: CurrentTrainingV1 = {
-  // Frozen from real Run 1030, reanalyzed as Session 26 against Registry v4.
   schema_version: "current_training.v1",
   availability: "available",
   reason: null,
@@ -893,17 +891,10 @@ export interface ApiScenario {
   kovaakScores: KovaaKScoresV1;
   kovaakDirectories: KovaaKLocalDirectoriesV1;
   failures: Record<string, number>;
-  /**
-   * `/api/provider-profiles/member/me` 的 mock（MemberStatusResponse，可带 trial
-   * 试用态，见 memberTrialMe）。null = 不模拟（请求落 501，等价会员服务不可达，
-   * 与既有场景一致）；给出后由 trial-events 处理器镜像服务端记账扣减。
-   */
   memberMe: MemberStatusResponse | null;
-  /** 已收到的试用事件上报（trial-events POST），供 e2e 断言上报行为。 */
   trialEvents: { type: string }[];
 }
 
-/** MemberMe 的试用态扩展（accounts 契约：/me 在无有效订阅但有试用令牌时附带）。 */
 export interface TrialFixtureState {
   active: boolean;
   analyses_remaining: number;
@@ -911,7 +902,6 @@ export interface TrialFixtureState {
   verified_at: string | null;
 }
 
-/** 未订阅 + 试用态（AC 验证闸）的 /me mock；analyses/questions 为下发余量。 */
 export function memberTrialMe(analyses = 1, questions = 2): MemberStatusResponse {
   return {
     ok: true,
@@ -936,7 +926,6 @@ export function memberTrialMe(analyses = 1, questions = 2): MemberStatusResponse
   };
 }
 
-/** trial-events 处理器的服务端记账镜像：扣减余量、分析烧完即置 verified_at。 */
 function accountTrialEvent(me: MemberMe, type: string): void {
   const trial = (me as MemberMe & { trial?: TrialFixtureState }).trial;
   if (!trial) return;
@@ -1016,11 +1005,8 @@ function analysisFamilyPage(
   };
 }
 
-/** Shared by Playwright's adapter and the local Next.js review route. */
 export function handleReviewApiRequest(scenario: ApiScenario, request: ReviewApiRequest): ReviewApiResponse {
   const { method, path: rawPath } = request;
-  // The sidecar browser fallback routes /v1/provider* through /api/coach/provider*;
-  // normalize it back so the fixture handlers stay in one place.
   const path = rawPath.replace(/^\/api\/coach\/provider/, "/api/provider");
   const failureStatus = scenario.failures[`${method} ${path}`] ?? scenario.failures[path];
   if (failureStatus) return response({ detail: { code: "fixture_unavailable", message: "Fixture service unavailable" } }, failureStatus);
@@ -1038,8 +1024,6 @@ export function handleReviewApiRequest(scenario: ApiScenario, request: ReviewApi
     const body = requestBody(request.body);
     const modelId = typeof body.model_id === "string" ? body.model_id.trim() : "";
     const profile = scenario.profiles.profiles[0];
-    // 镜像真实 sidecar 的合同校验：schema_version 缺失/错误同样 400，
-    // 避免 e2e 掩盖前端丢字段的合同回归。
     if (body.schema_version !== "coach_provider_model_switch.v1" || !profile || !modelId) {
       return response({ detail: "model switch body must include schema_version and a non-empty model_id" }, 400);
     }
@@ -1194,8 +1178,6 @@ export function handleReviewApiRequest(scenario: ApiScenario, request: ReviewApi
       if (body.status === "archived") session.status = "archived";
       if (typeof body.title === "string") session.title = body.title;
     } else if (method === "GET") {
-      // CoachPanel 经 getCoachSession 读取会话消息；primary 会话的消息
-      // 来自 coachPrimary 快照，其余会话为空。
       const primary = scenario.coachPrimary;
       const messages = primary && Number(primary.thread.id) === session.id ? primary.messages : [];
       return response({ ...session, messages, analysis_session_ids: session.analysis_session_ids ?? [] });
@@ -1238,8 +1220,6 @@ export function handleReviewApiRequest(scenario: ApiScenario, request: ReviewApi
     return response({ schema_version: "coach_context_mutation.v1", action: "attached", context });
   }
   if (path === "/api/coach/primary") return response(scenario.coachPrimary);
-  // 会员状态 / 试用事件（AC 验证闸）：memberMe 为 null 时不模拟（落 501，等价
-  // 会员服务不可达）；trial-events 镜像服务端记账（幂等由真实 accounts 兜底）。
   if (path === "/api/provider-profiles/member/me" && scenario.memberMe) return response(scenario.memberMe);
   if (path === "/api/provider-profiles/member/trial-events" && method === "POST") {
     const body = requestBody(request.body);
@@ -1309,7 +1289,8 @@ export async function installApiFixtures(page: Page, scenario = apiScenario()): 
       .replace(/^\/v1\/agent-runs$/, "/api/coach/agent-runs")
       .replace(/^\/v1\/sessions$/, "/api/coach/sessions")
       .replace(/^\/v1\/sessions\/(\d+)$/, "/api/coach/sessions/$1")
-      .replace(/^\/v1\/provider/, "/api/coach/provider");
+      .replace(/^\/v1\/(providers|provider-profiles|provider-auth)(?=\/|$)/, "/api/$1")
+      .replace(/^\/v1\/provider(?=\/|$)/, "/api/coach/provider");
     const method = request.method();
     let body: unknown;
     if (method !== "GET" && method !== "HEAD") {
@@ -1325,104 +1306,19 @@ export async function installApiFixtures(page: Page, scenario = apiScenario()): 
   };
   await page.route("**/api/**", fulfillFixture);
   await page.route("**/v1/**", fulfillFixture);
-  // 更新公告卡预静默：fixture 场景模拟的是「已用过应用的老用户」，预置 lastSeen=
-  // 当前版本让右下公告卡不弹（否则全新隔离 profile 每次都弹卡，遮挡/干扰断言；
-  // 首启弹卡行为由打包版专项 e2e 覆盖）。版本随 package.json 自动跟随。
-  // （fixture 在 Node 侧执行，用 process.cwd() 定位——playwright 始终从本目录起跑；
-  //  不要用 import.meta，会把 playwright 的 TS→CJS 变换搞成 ESM/CJS 混载崩溃。）
   const pkg = JSON.parse(await readFile(path.join(process.cwd(), "package.json"), "utf8")) as { version: string };
   await page.addInitScript((version) => {
-    try { localStorage.setItem("releaseNotice.lastSeenVersion", version); } catch { /* ignore */ }
+    try { localStorage.setItem("releaseNotice.lastSeenVersion", version); } catch {  }
   }, pkg.version);
 }
 
 export async function installDesktopBridge(page: Page): Promise<void> {
-  await page.addInitScript(({ origin }) => {
-    // 兜底 tsx/esbuild（keepNames）注入的 __name(fn, "name") 调用：init script
-    // 在浏览器里没有 helper 定义，缺它时整个 bridge 在第一个被包裹的函数表达式
-    // 处 ReferenceError（isTauri 已设、__TAURI_INTERNALS__ 没装上，AppShell 随即
-    // 读 metadata 崩溃）。局部绑定会被 esbuild 改名（__name → __name2），shim
-    // 必须挂到 globalThis，让裸 __name(...) 沿作用域链解析到它。
-    (globalThis as { __name?: unknown }).__name = new Function("target", "return target");
-    type TauriFixtureWindow = Window & {
-      isTauri: boolean;
-      __TAURI_INTERNALS__: {
-        // @tauri-apps/api 2.11+ 的 getCurrentWindow() 同步读取 metadata.currentWindow.label；
-        // 事件系统（onResized/listen）用 transformCallback 注册回调。
-        metadata: { currentWindow: { label: string } };
-        transformCallback: (callback: (...args: unknown[]) => void) => number;
-        invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown>;
-        convertFileSrc: (path: string, protocol?: string) => string;
-      };
-    };
-    const fixtureWindow = window as unknown as TauriFixtureWindow;
-    fixtureWindow.isTauri = true;
-    let dialogOpens = 0;
-    let callbackSeq = 0;
-    fixtureWindow.__TAURI_INTERNALS__ = {
-      metadata: { currentWindow: { label: "fixture-window" } },
-      transformCallback: (callback) => {
-        callbackSeq += 1;
-        (window as unknown as Record<string, unknown>)[`_${callbackSeq}`] = callback;
-        return callbackSeq;
-      },
-      invoke: async (command, args) => {
-        if (command === "desktop_runtime_connection") return { baseUrl: origin, token: "task7-fixture-token", sidecarUrl: origin };
-        if (command === "desktop_append_frontend_log") return null;
-        // 窗口/事件插件兜底：AppShell 桌面 effect 会调 isMaximized/onResized。
-        if (command === "plugin:window|is_maximized") return false;
-        if (command === "plugin:event|listen") return 0;
-        if (command === "plugin:event|unlisten") return undefined;
-        if (command === "desktop_capture_coordinator_status" || command === "desktop_capture_coordinator_set_enabled") {
-          return {
-            enabled: true,
-            phase: "recording",
-            captureSessionId: "capture-fixture",
-            kovaakProcessPresent: true,
-            windowHandle: 1,
-            reason: null,
-            raw: { state: "recording", reason: null },
-            video: { state: "buffering", reason: null },
-          };
-        }
-        if (command === "scenario_open") {
-          const scenarioProfileRef = args?.scenarioProfileRef;
-          if (scenarioProfileRef !== "scenario:static.1wall_6targets_small@1") {
-            return {
-              status: "scenario_unmapped",
-              scenario_profile_ref: null,
-              display_name: null,
-              message: "该训练项目没有可验证的 KovaaK 场景",
-            };
-          }
-          return {
-            status: "scenario_dispatched",
-            scenario_profile_ref: scenarioProfileRef,
-            display_name: "1wall 6targets small",
-            message: "已请求打开 KovaaK，请确认目标场景已加载",
-          };
-        }
-        if (command === "plugin:dialog|open") {
-          dialogOpens += 1;
-          return dialogOpens === 1 ? "C:\\Task7Fixture\\KovaaK\\stats" : "C:\\Task7Fixture\\KovaaK\\performances";
-        }
-        // AppShell 更新公告卡启动查询（@tauri-apps/api/app getVersion）。
-        // 返回一个 changelog 里不存在的版本号 → fail-closed 不弹卡，浏览器系用例零干扰。
-        if (command === "plugin:app|version") return "0.0.0-fixture";
-        throw new Error(`Unhandled desktop fixture command: ${command}`);
-      },
-      convertFileSrc: (path, protocol = "asset") =>
-        `http://${protocol}.localhost/${encodeURIComponent(path)}`,
-    };
-  }, { origin: "http://127.0.0.1:3106" });
+  const bridgeScript = await readFile(path.join(process.cwd(), "fixtures", "task7-desktop-bridge.js"), "utf8");
+  await page.addInitScript({
+    content: bridgeScript.replace("__TASK7_ORIGIN__", JSON.stringify("http://127.0.0.1:3106")),
+  });
 }
 
-/**
- * For real Tauri WebView E2E: monkey-patch window.fetch so API calls that
- * target the Tauri runtime backend (http://127.0.0.1:<port>/api/...) are
- * redirected to the dev server origin where Playwright route handlers can
- * intercept them. Non-API requests and real Tauri IPC calls are unaffected.
- */
 export async function redirectTauriRuntime(page: Page, baseUrl: string): Promise<void> {
   await page.addInitScript((target) => {
     const realFetch = window.fetch.bind(window);

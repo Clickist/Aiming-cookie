@@ -21,7 +21,7 @@ from pathlib import Path
 
 import webapp.backend.telemetry_capture_service as tcs
 
-T0 = 1_760_000_000.0        # 会话附着的绝对纪元锚（clock_map 的 t）
+T0 = 1_760_000_000.0
 ADDR = 0x7FF600000001
 CHANNELS = ("target", "camera", "input")
 
@@ -53,10 +53,9 @@ def _reference_full_scan(src, dst, channel, lo_epoch_s, hi_epoch_s):
                 try:
                     record = json.loads(stripped)
                 except ValueError:
-                    break  # 采集进程写了一半的尾行：到此为止
+                    break
                 if not isinstance(record, dict):
                     continue
-                # 单行坏记录（缺字段/非数值）只跳过该行，绝不中断整个冻结。
                 try:
                     ev = record.get("ev")
                     if channel == "input":
@@ -78,7 +77,6 @@ def _reference_full_scan(src, dst, channel, lo_epoch_s, hi_epoch_s):
                             target.write(stripped + "\n")
                             kept += 1
                             continue
-                        # death 行（目标死亡边沿，flag 路径）与 frame 同域同锚，放行
                         if channel == "target" and ev not in (None, "frame", "death"):
                             continue
                         if channel == "camera" and ev != "cam":
@@ -122,19 +120,18 @@ def _complete_torn(path: Path, line: str):
         f.write(line[half:] + "\n")
 
 
-# ---------------------------------------------------------------- 特征化快照
 
 def test_characterize_target_exact_bytes(tmp_path):
     lines = [
         json.dumps({"ev": "clock_map", "t": T0}),
-        json.dumps({"ev": "frame", "t": 5.0, "targets": []}),          # 窗外（早）
+        json.dumps({"ev": "frame", "t": 5.0, "targets": []}),
         json.dumps({"ev": "frame", "t": 15.0, "targets": [[ADDR, 1, 2, 3]]}),
-        json.dumps({"ev": "hud", "t": 16.0}),                          # target 必跳过
-        json.dumps({"ev": "death", "t": 17.0}),                        # 放行
-        json.dumps({"t": 18.0}),                                       # 无 ev：放行
-        json.dumps({"ev": "frame", "t": 25.0, "targets": []}),         # 窗外（晚）
-        json.dumps({"ev": "frame", "t": 95.0, "targets": []}),         # 远窗外
-        json.dumps({"ev": "clock_map", "t": T0 + 60.0}),               # 无条件写
+        json.dumps({"ev": "hud", "t": 16.0}),
+        json.dumps({"ev": "death", "t": 17.0}),
+        json.dumps({"t": 18.0}),
+        json.dumps({"ev": "frame", "t": 25.0, "targets": []}),
+        json.dumps({"ev": "frame", "t": 95.0, "targets": []}),
+        json.dumps({"ev": "clock_map", "t": T0 + 60.0}),
     ]
     src = tmp_path / "target_poll_out_x.jsonl"
     _write_lines(src, lines)
@@ -150,10 +147,10 @@ def test_characterize_camera_only_cam_lines(tmp_path):
     lines = [
         json.dumps({"ev": "clock_map", "t": T0}),
         json.dumps({"ev": "cam", "t": 12.0, "path": "a.jpg"}),
-        json.dumps({"ev": "frame", "t": 13.0, "targets": []}),   # camera 必跳过
+        json.dumps({"ev": "frame", "t": 13.0, "targets": []}),
         json.dumps({"ev": "cam", "t": 19.0, "path": "b.jpg"}),
-        json.dumps({"ev": "cam", "t": 21.0, "path": "c.jpg"}),   # 窗外
-        json.dumps({"ev": "cam", "t": 88.0, "path": "d.jpg"}),   # 窗外
+        json.dumps({"ev": "cam", "t": 21.0, "path": "c.jpg"}),
+        json.dumps({"ev": "cam", "t": 88.0, "path": "d.jpg"}),
     ]
     src = tmp_path / "camera_probe_out_x.jsonl"
     _write_lines(src, lines)
@@ -166,14 +163,12 @@ def test_characterize_camera_only_cam_lines(tmp_path):
 
 
 def test_characterize_input_first_delta_and_all_clock_maps(tmp_path):
-    # 锚 = 首个 clock_map 的 delta（t_unix - t）；后续 clock_map 只无条件写出、
-    # 不参与过滤。m15 在首个 delta 下落在窗内（若错用第二个 delta 的锚则窗外）。
     lines = [
         json.dumps({"ev": "clock_map", "qpc": 1, "t": 0.0, "t_unix": T0}),
         json.dumps({"ev": "m", "t": 5.0, "qpc": 2, "dx": 3, "dy": -1, "btn": []}),
         json.dumps({"ev": "m", "t": 15.0, "qpc": 3, "dx": 1, "dy": 0, "btn": ["L_down"]}),
         json.dumps({"ev": "m", "t": 25.0, "qpc": 4, "dx": 0, "dy": 2, "btn": []}),
-        json.dumps({"ev": "x", "t": 16.0}),                      # 非 m：跳过
+        json.dumps({"ev": "x", "t": 16.0}),
         json.dumps({"ev": "clock_map", "qpc": 5, "t": 30.0, "t_unix": T0 + 1030.0}),
         json.dumps({"ev": "m", "t": 35.0, "qpc": 6, "dx": 9, "dy": 9, "btn": []}),
     ]
@@ -191,8 +186,8 @@ def test_characterize_complete_bad_line_breaks_unreachable(tmp_path):
     lines = [
         json.dumps({"ev": "clock_map", "t": T0}),
         json.dumps({"ev": "frame", "t": 12.0, "targets": []}),
-        '{"ev": "frame", "t": 13.0, "targets": [',   # 完整带换行的坏行 → break
-        json.dumps({"ev": "frame", "t": 14.0, "targets": []}),   # 永不可达
+        '{"ev": "frame", "t": 13.0, "targets": [',
+        json.dumps({"ev": "frame", "t": 14.0, "targets": []}),
     ]
     src = tmp_path / "target_poll_out_bad.jsonl"
     _write_lines(src, lines)
@@ -205,15 +200,14 @@ def test_characterize_complete_bad_line_breaks_unreachable(tmp_path):
 
 
 def test_characterize_torn_tail_and_recoverable_lines(tmp_path):
-    # 撕裂尾行（坏 JSON）丢弃；空行/合法非 dict/缺字段行跳过但不中断。
     lines = [
         json.dumps({"ev": "clock_map", "t": T0}),
-        "",                                                   # 空行跳过
-        "123",                                                # 合法非 dict 跳过
-        json.dumps({"ev": "frame"}),                          # 缺 t：跳过
-        json.dumps({"ev": "frame", "t": "abc", "targets": []}),  # 非数值：跳过
+        "",
+        "123",
+        json.dumps({"ev": "frame"}),
+        json.dumps({"ev": "frame", "t": "abc", "targets": []}),
         json.dumps({"ev": "frame", "t": 12.0, "targets": []}),
-        '{"ev": "frame", "t": 13.',                           # 撕裂尾行：丢弃
+        '{"ev": "frame", "t": 13.',
     ]
     src = tmp_path / "target_poll_out_torn.jsonl"
     _write_lines(src, lines, torn_last=True)
@@ -226,7 +220,6 @@ def test_characterize_torn_tail_and_recoverable_lines(tmp_path):
 
 
 def test_characterize_torn_tail_valid_json_still_processed(tmp_path):
-    # 撕裂恰好切在完整 JSON 之后（内容合法、只缺换行）：全量读法会正常处理它。
     lines = [
         json.dumps({"ev": "clock_map", "t": T0}),
         json.dumps({"ev": "frame", "t": 12.0, "targets": []}),
@@ -251,13 +244,12 @@ def test_characterize_empty_and_clockmap_only(tmp_path):
     src2 = tmp_path / "target_poll_out_cm.jsonl"
     _write_lines(src2, [json.dumps({"ev": "clock_map", "t": T0})])
     dst2 = tmp_path / "frozen2.jsonl"
-    kept = _freeze(src2, dst2, "target", T0 + 100.0, T0 + 200.0)  # 窗外
-    assert kept == 1      # clock_map 无条件保留（现行为）
+    kept = _freeze(src2, dst2, "target", T0 + 100.0, T0 + 200.0)
+    assert kept == 1
     assert dst2.read_text(encoding="utf-8") == \
         json.dumps({"ev": "clock_map", "t": T0}) + "\n"
 
 
-# ---------------------------------------------------------------- 等价性
 
 def _clock_map_target(t_rel):
     return json.dumps({"ev": "clock_map", "t": T0 + t_rel})
@@ -281,9 +273,9 @@ def _run_lines(rng, run_start_rel, run_end_rel, with_bad_line):
         if rng.random() < 0.05:
             target.append(json.dumps({"ev": "death", "t": t + jitter}))
         if rng.random() < 0.05:
-            target.append(json.dumps({"t": t + jitter, "fps": 240}))   # 无 ev 放行
+            target.append(json.dumps({"t": t + jitter, "fps": 240}))
         if rng.random() < 0.05:
-            target.append(json.dumps({"ev": "hud", "t": t + jitter}))  # 跳过
+            target.append(json.dumps({"ev": "hud", "t": t + jitter}))
         camera.append(json.dumps({
             "ev": "cam", "t": t + jitter, "path": f"f{int(t*1000)}.jpg"}))
         btn = ["L_down"] if rng.random() < 0.1 else []
@@ -291,8 +283,6 @@ def _run_lines(rng, run_start_rel, run_end_rel, with_bad_line):
             "ev": "m", "t": t + jitter, "qpc": int(t * 1e6),
             "dx": rng.randint(-30, 30), "dy": rng.randint(-30, 30), "btn": btn}))
         if with_bad_line and rng.random() < 0.02:
-            # 完整坏行（带换行）：全量在此 break，其后永不可达——两种读法
-            # 必须同样止步。
             target.append('{"ev": "frame", "t": %s, "targets": [' % t)
         t += 0.5
     target.append(_clock_map_target(run_end_rel))
@@ -303,12 +293,12 @@ def _run_lines(rng, run_start_rel, run_end_rel, with_bad_line):
 
 def _gen_runs(rng):
     runs = []
-    cursor = rng.uniform(5.0, 30.0)          # 附着领先量
+    cursor = rng.uniform(5.0, 30.0)
     for _ in range(rng.randint(4, 7)):
         dur = rng.uniform(15.0, 45.0)
         start, end = cursor, cursor + dur
         runs.append((start, end))
-        cursor = end + rng.choice([2.0, 6.0, 12.0, 18.0, 40.0])  # <10s 会触发回退
+        cursor = end + rng.choice([2.0, 6.0, 12.0, 18.0, 40.0])
     return runs
 
 
@@ -319,15 +309,14 @@ def _gen_events(rng, runs):
     for i in range(len(runs)):
         torn = rng.random() < 0.3
         events.append(("gen_run", i, torn))
-        events.append(("cut", i))                    # 撕裂在途即切（若 torn）
+        events.append(("cut", i))
         if torn:
             events.append(("complete_tail", i))
-            events.append(("cut", i))                # 补全后重切（含回读半行）
+            events.append(("cut", i))
         if rng.random() < 0.3:
-            events.append(("cut", i))                # 同窗重切（守卫回退）
+            events.append(("cut", i))
         if rng.random() < 0.3:
-            events.append(("restart",))              # 模拟服务重启清状态
-    # 乱序段：先切时间上更晚的一局，再切更早的一局（守卫回退全量）
+            events.append(("restart",))
     if len(runs) >= 2:
         a, b = sorted(rng.sample(range(len(runs)), 2), reverse=True)
         events.append(("cut", a))
@@ -394,7 +383,6 @@ def _run_scenario(tmp_path, seed, with_bad_line):
                 _torn_last_lines.update(
                     {ch: ch_lines[-1] for ch, ch_lines in zip(CHANNELS, lines)})
         elif kind == "complete_tail":
-            # 补全只需字节本身：gen_run 撕裂时暂存的各通道尾行原文。
             for ch, last in _torn_last_lines.items():
                 _complete_torn(trees[ch][0], last)
                 _complete_torn(trees[ch][1], last)
@@ -405,13 +393,10 @@ def _run_scenario(tmp_path, seed, with_bad_line):
             _reset_state()
 
 
-# gen_run 与 complete_tail 之间共享的撕裂尾行原文（按通道）。
 _torn_last_lines: dict[str, str] = {}
 
 
 def test_equivalence_random_scenarios(tmp_path):
-    # 随机化切窗序列：相邻局（多种间距，含会触发守卫回退的 <10s 间距）、
-    # 撕裂尾行切→补全→重切、同窗重切、乱序局、多 clock_map、服务重启清状态。
     for seed in (20261006, 42, 777, 20261007, 999):
         _torn_last_lines.clear()
         _reset_state()
@@ -420,7 +405,6 @@ def test_equivalence_random_scenarios(tmp_path):
 
 
 def test_equivalence_with_complete_bad_lines(tmp_path):
-    # 完整坏行毒化文件：两种读法同样 break（其后不可达），增量永不多读。
     for seed in (31337, 8888):
         _torn_last_lines.clear()
         _reset_state()
@@ -438,7 +422,6 @@ def test_fallback_counter_out_of_order_increments(tmp_path):
     _seed_initial_clock_maps(trees)
     rng = random.Random(7)
     runs = [(0.0, 30.0), (100.0, 130.0)]
-    # 先生成两局数据，再先切时间上更晚的 run1、后切 run0（乱序 → 守卫回退）
     for i in (0, 1):
         for ch, ch_lines in zip(CHANNELS, _run_lines(rng, *runs[i], False)):
             _write_lines(trees[ch][0], ch_lines)
@@ -449,7 +432,7 @@ def test_fallback_counter_out_of_order_increments(tmp_path):
     after_run1 = _fallbacks()
     for ch in CHANNELS:
         _assert_cut_equal(tmp_path, trees, ch, runs[0])
-    assert _fallbacks() == after_run1 + 3   # 三通道各回退一次
+    assert _fallbacks() == after_run1 + 3
     assert after_run1 >= before
 
 
@@ -460,7 +443,7 @@ def test_fallback_counter_poisoned_increments_on_later_cuts(tmp_path):
     lines = [
         json.dumps({"ev": "clock_map", "t": T0}),
         json.dumps({"ev": "frame", "t": 12.0, "targets": []}),
-        '{"ev": "frame", "t": 13.0, "targets": [',   # 完整坏行 → 毒化
+        '{"ev": "frame", "t": 13.0, "targets": [',
         json.dumps({"ev": "frame", "t": 14.0, "targets": []}),
     ]
     _write_lines(src, lines)
@@ -468,7 +451,6 @@ def test_fallback_counter_poisoned_increments_on_later_cuts(tmp_path):
     kept1 = _freeze(src, dst1, "target", T0 - 100.0, T0 + 100.0)
     first_cut = _fallbacks()
     assert kept1 == 2
-    # 首扫发现毒化不算回退；之后的每次切窗都是全量回退
     dst2 = tmp_path / "f2.jsonl"
     kept2 = _freeze(src, dst2, "target", T0 - 100.0, T0 + 100.0)
     assert kept2 == kept1
@@ -478,7 +460,6 @@ def test_fallback_counter_poisoned_increments_on_later_cuts(tmp_path):
 
 
 def test_fallback_counter_no_false_positive_ordered(tmp_path):
-    # 良好顺序（局间距 >10s）的增量切窗不得回退。
     _reset_state()
     base = _fallbacks()
     src = tmp_path / "target_poll_out_ok.jsonl"
@@ -491,3 +472,58 @@ def test_fallback_counter_no_false_positive_ordered(tmp_path):
         kept = _freeze(src, dst, "target", T0 + start - 10.0, T0 + end + 5.0)
         assert kept > 0
     assert _fallbacks() == base
+
+
+def test_cut_selects_camera_with_window_frames_not_clock_map(tmp_path):
+    _reset_state()
+    service = tcs.TelemetryCaptureService(data_root=tmp_path)
+    session = service.sessions_root / "session-test"
+    session.mkdir(parents=True)
+    service._session_dir = session
+
+    target = session / "target_poll_out_0101_000000.jsonl"
+    _write_lines(target, [
+        json.dumps({"ev": "clock_map", "t": T0}),
+        json.dumps({"ev": "frame", "t": 15.0, "targets": []}),
+    ])
+    stale_camera = session / "camera_probe_out_0101_000001.jsonl"
+    _write_lines(stale_camera, [
+        json.dumps({"ev": "clock_map", "t": T0 - 5000.0}),
+        json.dumps({"ev": "cam", "t": 0.0}),
+    ])
+    matching_camera = session / "camera_probe_out_0101_000002.jsonl"
+    _write_lines(matching_camera, [
+        json.dumps({"ev": "clock_map", "t": T0}),
+        json.dumps({"ev": "cam", "t": 15.0}),
+    ])
+    input_log = session / "input_log.jsonl"
+    _write_lines(input_log, [
+        json.dumps({"ev": "clock_map", "qpc": 0, "t": 0.0, "t_unix": T0}),
+        json.dumps({"ev": "m", "qpc": 15_000_000, "t": 15.0,
+                    "dx": 1, "dy": 0, "btn": []}),
+    ])
+
+    selected = {}
+
+    def run_finalize(argv, *, label):
+        if label == "cleaner.py":
+            outdir = Path(argv[argv.index("--outdir") + 1])
+            source = Path(argv[1]).name
+            (outdir / "rounds_index.json").write_text(json.dumps({
+                "sources": [{"source": source, "rounds": [{"round": 1}]}],
+            }), encoding="utf-8")
+            return "ok"
+        if label == "merge_channels.py":
+            selected["camera"] = Path(argv[argv.index("--camera") + 1]).name
+            return "ok"
+        raise AssertionError(label)
+
+    service._child_argv = lambda name: [name]
+    service._run_finalize_step = run_finalize
+    try:
+        result = service._cut_run_window_inner(
+            1, int((T0 + 10.0) * 1000), int((T0 + 20.0) * 1000))
+        assert result == "ok"
+        assert selected["camera"] == matching_camera.name
+    finally:
+        _reset_state()

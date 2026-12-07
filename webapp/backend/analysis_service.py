@@ -29,14 +29,11 @@ log = logging.getLogger(__name__)
 from . import history_trends, kovaak_run_store, queue
 from .contracts import STALE_ANALYSIS_VERSIONS
 from .kovaak_run_projection import public_kovaak_run
-from .source_requirements import validate_source_requirements
+from .source_requirements import MISSING_VIDEO, REPLAY_ONLY_MODES, validate_source_requirements
 from .workspace import copy_path_to_path, remove_session_workspace, session_dir
 
 RESULT_SCHEMA_VERSION = "coach_product_command_result.v1"
 
-# 按局遥测切窗在途时，给「冻结 → cleaner/merge → watcher 导入 → 配对」一个
-# 有界落地窗口（与 mp4/raw-input 在收尾侧阻塞等待的语义对齐，只是这里放
-# 在分析创建侧）：无在途切窗的 run 零开销直接过。
 _TELEMETRY_CUT_WAIT_SECONDS = 15.0
 _TELEMETRY_CUT_POLL_SECONDS = 0.4
 
@@ -53,8 +50,6 @@ async def _wait_for_in_flight_telemetry_cut(run_id: int, owner_id: str) -> None:
     def _wait_elapsed_ms() -> float:
         return (time.monotonic() - wait_started) * 1000.0
 
-    # wait_run_cut 返回 False=切窗已完成/不存在，True=超时仍在途（仅埋点，
-    # 等待流程与返回前一致：都继续进入就绪轮询）。
     cut_settled = await asyncio.to_thread(
         telemetry_capture_service.wait_run_cut, run_id, _TELEMETRY_CUT_WAIT_SECONDS,
     )
@@ -233,13 +228,6 @@ def _challenge_shape_for_run(
     return shape
 
 
-# ── Coach 判断制第一段：分类证据包（只读，不入队不开跑）────────────────
-#
-# [2026-10-04] 拍板：Coach 是全产品唯一分析入口，分类改为 Coach 判断制。
-# 第一段把场景名字线索、冻结旁车遥测操作特征、Stats/Raw 挑战形状粗分类与
-# 字段图例组装成自描述证据包返回给 Coach；知识跟数据走（字段图例随包传输，
-# 不进系统提示词）。Coach 看完证据在第二段用 analysis.create_from_run 的
-# aim_family 显式发起分析，并用 scenario_memory.set 记住该图。
 
 SCENARIO_EVIDENCE_SCHEMA_VERSION = "scenario_evidence.v1"
 
@@ -436,8 +424,6 @@ async def build_scenario_evidence(run_id: int, owner_id: str) -> dict[str, Any]:
         snapshot = await kovaak_run_store.build_analysis_input_snapshot(run_id, owner_id)
     except (LookupError, ValueError) as exc:
         raise ProductCommandError("input_unavailable", str(exc), kind="unavailable") from exc
-    # 与 create_analysis_from_run 相同的层序：记忆 > 旁车观测 > 形状。
-    # Coach 在证据包里看到的 current_resolution 与随后分析固化的结论一致。
     snapshot = _apply_scenario_override_resolution(snapshot)
     snapshot = await asyncio.to_thread(_apply_telemetry_observed_resolution, snapshot)
     snapshot = _apply_challenge_shape_resolution(run, snapshot)
@@ -740,8 +726,6 @@ def _apply_telemetry_observed_resolution(snapshot: dict[str, Any]) -> dict[str, 
     except (OSError, ValueError):
         return snapshot
     except Exception:  # noqa: BLE001 - [2026-10-05] 特征计算其余异常同样让位，但
-        # 必须留痕：冻结运行时上此计算曾静默失败（快照无 scenario_observed_
-        # profile），下游分析随之降级且无迹可查。
         log.exception("scenario observed profile computation failed")
         return snapshot
     if profile is None:
@@ -781,8 +765,6 @@ async def _run_may_be_reclassified(owner_id: str, run_id: int) -> bool:
     )
     scenario_hash = header.get("scenario_hash") if isinstance(header, Mapping) else None
     if not isinstance(scenario_hash, str) or not scenario_hash:
-        # CSV-only run（KovaaK 不产 .perf）：hash 从 Stats CSV 的 Hash 键带出
-        # （与 .perf 同源同值，本机对账实证）。
         stats_summary = run.get("stats_summary")
         if isinstance(stats_summary, Mapping):
             candidate = stats_summary.get("scenario_hash")
@@ -799,13 +781,6 @@ def _analysis_type_for_snapshot(snapshot: Mapping[str, Any]) -> str:
     if not isinstance(resolution, Mapping):
         return "flicking"
     family = resolution.get("aim_family")
-    # static_clicking 必须映射为 "flicking"：worker 分发端 static native 分支
-    # 无条件先行（2026-10-04 精选档案层退役），native 分析器产出固定为
-    # "flicking"，而 static_clicking 的 baseline 分支对 static_clicking 不可达
-    # （被 native 分支短路）。若这里发 "static_clicking"，落盘校验
-    # analysis_result.v2 analysis_type 与请求比对必炸 → 分析永不落盘、用户
-    # 侧永远"排队中"（1.3.9 冷启动首分析 P0，20261005-191602 报障包定罪）。
-    # 家族身份由 result.scenario.aim_family / resolution 携带，不靠请求类型。
     return {
         "dynamic_clicking": "dynamic_clicking",
         "continuous_tracking": "continuous_tracking",
@@ -885,7 +860,7 @@ def _freeze_video_source(path: Path) -> dict[str, object]:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(chunk)
             after = os.fstat(stream.fileno())
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise ProductCommandError(
             "source_unavailable",
             "Video source unavailable",
@@ -930,7 +905,7 @@ async def create_analysis_from_run(
     profile_default: Mapping[str, object] | None = None,
     manual_override: Mapping[str, object] | None = None,
     managed_video_source: Path | None = None,
-    managed_video_fingerprint: Mapping[str, object] | None = None,
+    managed_video_error: str | None = None,
     locale: str = "zh-CN",
     aim_family: str | None = None,
     classification_basis: str | None = None,
@@ -968,12 +943,6 @@ async def create_analysis_from_run(
             "classification_basis must be a string of at most 200 characters",
         )
     existing = await queue.get_run_analysis_states(owner_id, run_id)
-    # A done analysis is the reusable answer for this Run unless the
-    # user-confirmed scenario memory (or an explicit Coach family judgement)
-    # may have reclassified it since. Stale algorithm versions are never the
-    # answer: a code upgrade changed what the analysis should say (e.g.
-    # tracking.generic_visual.v1's inflated in-target metrics), so those
-    # rebuild instead of pinning pre-upgrade results.
     completed = next(
         (
             item for item in existing
@@ -986,12 +955,6 @@ async def create_analysis_from_run(
         completed is not None
         and (aim_family is not None or await _run_may_be_reclassified(owner_id, run_id))
     )
-    # [fix 2026-10-04] 复用判定 = done 且 force 未设且（非 reclassifiable 或
-    # 解析后快照的类型与 completed.analysis_type 相同）。force=True 是用户
-    # 纠正场景类型后的显式重跑，必须产出新分析，两条复用路都跳过；类型
-    # 一致性由下方 reclassifiable 分支用解析后快照核对（override 会改
-    # aim_family，raw snapshot 判型会判错）。无 override 且类型本来就一致的
-    # 日常重复调用维持纯复用快路径，不额外构建 snapshot。
     if completed is not None and not force and not reclassified:
         session_id = int(completed["id"])
         return {
@@ -1024,23 +987,16 @@ async def create_analysis_from_run(
         if any_owner is not None:
             raise ProductCommandError("forbidden", "无权访问此 Run")
         raise ProductCommandError("not_found", "KovaaK run 不存在", kind="unavailable")
-    # 快照冻结前给在途的按局遥测切窗一个有界落地窗口（无在途零开销）。
-    # 事实核对（仅注释）：分析创建没有 finalization 门——全程不检查
-    # run.finalization_state；遥测档（telemetry_multimodal）只要
-    # external_telemetry+stats+performance+canonical_window 就绪即可选档，
-    # 不要求视频，与 mp4 导出收尾链路解耦。
     await _wait_for_in_flight_telemetry_cut(run_id, owner_id)
     try:
         snapshot = await kovaak_run_store.build_analysis_input_snapshot(run_id, owner_id)
     except (LookupError, ValueError) as exc:
         raise ProductCommandError("input_unavailable", str(exc), kind="unavailable") from exc
+    run_window_mismatch = kovaak_run_store.capture_window_mismatch(run)
     snapshot = _apply_scenario_override_resolution(snapshot)
-    # 旁车观测层：旁车 JSONL 读取较重，放线程避免阻塞事件循环。
     snapshot = await asyncio.to_thread(_apply_telemetry_observed_resolution, snapshot)
     snapshot = _apply_challenge_shape_resolution(run, snapshot)
     if aim_family is not None:
-        # Coach 判断制第二段：显式家族判断压轴固化（用户确认记忆最高优先，
-        # scenario_override 已在记忆层应用时不被覆盖）。
         resolution = snapshot.get("scenario_resolution")
         if not isinstance(resolution, Mapping) or (
             resolution.get("classification_source") != "scenario_override"
@@ -1079,10 +1035,6 @@ async def create_analysis_from_run(
                 ],
             )
     if reclassified and not force:
-        # [fix 2026-10-04] 补 not force：显式重跑即使类型一致也不复用。
-        # The override leaves the done analysis stale only when it changes the
-        # dispatch: a same-family confirmation (or an exact reviewed hash
-        # keeping priority) keeps the done analysis as this Run's answer.
         completed_session = await queue.get_session(int(completed["id"]))
         if (
             completed_session is not None
@@ -1096,44 +1048,6 @@ async def create_analysis_from_run(
                 "reused": True,
             }
 
-    run_video = snapshot["sources"].get("video")
-    run_video_source = None
-    if managed_video_source is None and isinstance(run_video, Mapping):
-        run_video_path = run_video.get("path")
-        run_video_fingerprint = run_video.get("fingerprint")
-        if (
-            isinstance(run_video_path, str)
-            and Path(run_video_path).is_file()
-            and isinstance(run_video_fingerprint, Mapping)
-        ):
-            run_video_source = Path(run_video_path)
-    video_fingerprint = None
-    if managed_video_source is not None:
-        video_fingerprint = (
-            dict(managed_video_fingerprint)
-            if isinstance(managed_video_fingerprint, Mapping)
-            else await asyncio.to_thread(_freeze_video_source, managed_video_source)
-        )
-        run_video_fingerprint = (
-            run_video.get("fingerprint") if isinstance(run_video, Mapping) else None
-        )
-        preserves_run_identity = (
-            isinstance(run_video, Mapping)
-            and isinstance(run_video_fingerprint, Mapping)
-            and run_video_fingerprint.get("sha256") == video_fingerprint.get("sha256")
-            and run_video_fingerprint.get("size") == video_fingerprint.get("size")
-        )
-        snapshot["sources"]["video"] = {
-            **(dict(run_video) if preserves_run_identity else {}),
-            "basename": managed_video_source.name,
-            "fingerprint": video_fingerprint,
-            "path": str(managed_video_source.resolve()),
-            "availability": "available",
-            "format_version": "mp4",
-        }
-    elif run_video_source is not None and isinstance(run_video, Mapping):
-        video_fingerprint = dict(run_video["fingerprint"])
-
     source_gate = validate_source_requirements(snapshot)
     if not source_gate["ready"]:
         missing = ", ".join(str(item) for item in source_gate["missing"])
@@ -1143,9 +1057,55 @@ async def create_analysis_from_run(
             kind="unavailable",
         )
     selected_mode = source_gate["selected_mode"]
-    if not isinstance(selected_mode, str):  # guarded by ready; keeps the queue contract strict
+    if not isinstance(selected_mode, str):
         raise ProductCommandError("input_unavailable", "Run has no supported analysis tier", kind="unavailable")
     snapshot["source_requirements_version"] = "automatic_quality_tier.v1"
+    replay_only = selected_mode in REPLAY_ONLY_MODES
+
+    run_video = snapshot["sources"].get("video") or {}
+    run_video_source = (
+        Path(run_video["path"]) if run_video.get("availability") == "available" else None
+    )
+    if managed_video_source is not None:
+        try:
+            video_fingerprint = await asyncio.to_thread(_freeze_video_source, managed_video_source)
+        except ProductCommandError as exc:
+            if not replay_only:
+                raise
+            log.warning("analysis replay unavailable run_id=%s code=%s", run_id, exc.code)
+            managed_video_error = exc.code
+            managed_video_source = None
+        else:
+            stored_fingerprint = (run.get("video_summary") or {}).get("fingerprint")
+            same_mismatched_run_video = (
+                run_window_mismatch
+                and isinstance(stored_fingerprint, Mapping)
+                and stored_fingerprint.get("sha256") == video_fingerprint["sha256"]
+                and stored_fingerprint.get("size") == video_fingerprint["size"]
+            )
+            if same_mismatched_run_video:
+                managed_video_error = "run_window_mismatch"
+                managed_video_source = None
+            else:
+                run_video_fingerprint = run_video.get("fingerprint") or {}
+                preserves_run_identity = (
+                    run_video_fingerprint.get("sha256") == video_fingerprint["sha256"]
+                    and run_video_fingerprint.get("size") == video_fingerprint["size"]
+                )
+                snapshot["sources"]["video"] = {
+                    **(run_video if preserves_run_identity else {}),
+                    "basename": managed_video_source.name,
+                    "fingerprint": video_fingerprint,
+                    "path": str(managed_video_source),
+                    "availability": "available",
+                    "format_version": "mp4",
+                }
+    if managed_video_error and run_video_source is None and not run_window_mismatch:
+        snapshot["sources"]["video"] = {
+            **run_video,
+            "availability": "unavailable",
+            "reason": managed_video_error,
+        }
 
     try:
         session_id = await queue.enqueue(
@@ -1162,7 +1122,7 @@ async def create_analysis_from_run(
             input_snapshot=snapshot,
             status="uploading",
             require_no_active=not allow_parallel,
-            video_receipt=run.get("video_receipt"),
+            video_receipt=(None if run_window_mismatch else run.get("video_receipt")),
             locale=locale,
         )
     except queue.ActiveSessionExists as exc:
@@ -1173,11 +1133,6 @@ async def create_analysis_from_run(
             kind="unavailable",
             result_ref=f"analysis:{active['id']}" if active is not None else None,
         ) from exc
-    # [fix 2026-10-05] Coach 显式判型的持久化：分析创建成功即把该图的家族判断
-    # 写入 scenario-overrides（confirmed_by=coach），兑现「判一次记住」。此前
-    # 只有用户确认路径（Coach sidecar scenario_memory.set）会落盘，Coach 自己
-    # 证据判型的结论从不持久化 → 同图下一次落入观测特征兜底（实机 1005：TF180
-    # 中性问法被判 target_switching）。失败只记日志，绝不影响已创建的分析。
     if aim_family is not None:
         resolution = snapshot.get("scenario_resolution")
         scenario_hash = (
@@ -1202,74 +1157,54 @@ async def create_analysis_from_run(
         managed_video = ""
         managed_csv = ""
         workspace = session_dir(session_id)
-        # 视频别名是回放资产、不是分析输入：遥测/视频档照常冻结，input_native
-        # 也建别名——档位收敛后 input_native 接手了"有视频但无遥测"的局，MP4
-        # 仍要能给人看（PRD §14）。
-        uses_video = selected_mode in {
-            "multimodal", "video_fallback", "telemetry_multimodal", "input_native",
-        }
-        if uses_video and managed_video_source is not None:
-            video_destination = workspace / "video.mp4"
-            try:
-                # 源视频整文件复制放线程池：数百 MB 级复制不能占住事件循环。
+        video_destination = workspace / "video.mp4"
+        try:
+            if managed_video_source is not None:
+                video_destination.unlink(missing_ok=True)
                 await asyncio.to_thread(
                     copy_path_to_path, managed_video_source, video_destination,
                 )
-            except OSError as exc:
-                try:
-                    # 全文件 SHA256 放线程池：数百 MB 级校验不能占住事件循环。
-                    observed_fingerprint = await asyncio.to_thread(
-                        _freeze_video_source, managed_video_source,
-                    )
-                except ProductCommandError as source_exc:
-                    raise source_exc from exc
-                if observed_fingerprint != video_fingerprint:
+                if not await asyncio.to_thread(
+                    _matches_frozen_copy,
+                    video_destination,
+                    video_fingerprint,
+                    source=managed_video_source,
+                ):
                     raise ProductCommandError(
-                        "source_unavailable",
-                        "Video source revision changed before managed copy",
-                        kind="unavailable",
-                    ) from exc
-                raise
-            if not await asyncio.to_thread(
-                _matches_frozen_copy,
-                video_destination,
-                video_fingerprint,
-                source=managed_video_source,
-            ):
-                raise ProductCommandError(
-                    "source_unavailable",
-                    "Video source revision changed before managed copy",
-                    kind="unavailable",
-                )
-            managed_video = str(video_destination)
-        elif uses_video and run_video_source is not None:
-            video_destination = workspace / "video.mp4"
-            workspace.mkdir(parents=True, exist_ok=True)
-            # Re-analysis of an already-analysed run may retry into a workspace that
-            # still holds a prior (partial) freeze; os.link is not idempotent. Reuse an
-            # existing matching hard link instead of failing with FileExistsError.
-            if not (
-                video_destination.exists()
-                and await asyncio.to_thread(
+                        "source_unavailable", "Video source revision changed before managed copy",
+                    )
+                managed_video = str(video_destination)
+            elif run_video_source is not None:
+                workspace.mkdir(parents=True, exist_ok=True)
+                run_video_fingerprint = run_video["fingerprint"]
+                if not (
+                    video_destination.exists()
+                    and await asyncio.to_thread(
+                        _matches_frozen_hard_link,
+                        video_destination, run_video_source, run_video_fingerprint,
+                    )
+                ):
+                    video_destination.unlink(missing_ok=True)
+                    os.link(run_video_source, video_destination)
+                if not await asyncio.to_thread(
                     _matches_frozen_hard_link,
                     video_destination, run_video_source, run_video_fingerprint,
-                )
-            ):
-                if video_destination.exists():
-                    video_destination.unlink()
-                os.link(run_video_source, video_destination)
-            if not await asyncio.to_thread(
-                _matches_frozen_hard_link,
-                video_destination,
-                run_video_source,
-                run_video_fingerprint,
-            ):
-                raise ProductCommandError(
-                    "source_unavailable",
-                    "Run video revision changed before managed link",
-                    kind="unavailable",
-                )
-            managed_video = str(video_destination)
+                ):
+                    raise ProductCommandError(
+                        "source_unavailable", "Run video revision changed before managed link",
+                    )
+                managed_video = str(video_destination)
+        except (OSError, ProductCommandError) as exc:
+            if not replay_only:
+                raise
+            log.warning(
+                "analysis replay setup failed run_id=%s session_id=%s code=video_unavailable cause=%s",
+                run_id, session_id, exc.code if isinstance(exc, ProductCommandError) else type(exc).__name__,
+            )
+            try:
+                video_destination.unlink(missing_ok=True)
+            except OSError:
+                log.warning("analysis replay cleanup failed session_id=%s", session_id)
         if selected_mode == "video_fallback":
             run_stats = snapshot["sources"].get("stats")
             stats_path = run_stats.get("path") if isinstance(run_stats, Mapping) else None
@@ -1337,8 +1272,8 @@ async def create_analysis_from_run(
         "input_mode": selected_mode,
         "limitations": [
             item for item in source_gate["missing"]
-            if isinstance(item, str)
-        ],
+            if isinstance(item, str) and item != MISSING_VIDEO
+        ] + ([MISSING_VIDEO] if not managed_video else []),
     }
 
 
@@ -1390,6 +1325,7 @@ async def execute_trusted_analysis_create(
     profile_default: Mapping[str, object] | None = None,
     manual_override: Mapping[str, object] | None = None,
     managed_video_source: Path | None = None,
+    managed_video_error: str | None = None,
     idempotency_key: str | None = None,
     allow_parallel: bool = False,
     force: bool = False,
@@ -1402,15 +1338,6 @@ async def execute_trusted_analysis_create(
     if not isinstance(owner_id, str) or not owner_id.strip():
         return _failure_result(command_id, "invalid_owner", "owner is required")
 
-    video_fingerprint = None
-    if managed_video_source is not None:
-        try:
-            # 全文件 SHA256 放线程池：数百 MB 级校验不能占住事件循环。
-            video_fingerprint = await asyncio.to_thread(
-                _freeze_video_source, managed_video_source,
-            )
-        except ProductCommandError as exc:
-            return _failure_result(command_id, exc.code, exc.message, kind=exc.kind)
     try:
         created = await create_analysis_from_run(
             owner_id,
@@ -1420,7 +1347,7 @@ async def execute_trusted_analysis_create(
             profile_default=profile_default,
             manual_override=manual_override,
             managed_video_source=managed_video_source,
-            managed_video_fingerprint=video_fingerprint,
+            managed_video_error=managed_video_error,
             allow_parallel=allow_parallel,
             force=force,
             locale=locale,

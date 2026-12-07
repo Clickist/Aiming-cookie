@@ -1,11 +1,7 @@
-// 批 3（task4 + task5）en 分片：与 dict/task45.zh.ts 键集保持一致，聚合处
-// en-US.ts 的 satisfies 强制校验。翻译口径见 .zcode/i18n-conventions.md。
 export const task45En = {
-  // 通用分隔符（批 3 新增，HistoryClient/DataView 共用）
   "common.separator.semicolon": "; ",
   "common.separator.comma": ", ",
 
-  // components/task4/HistoryClient.tsx —— 历史页（批 3）
   "history.page.title": "History",
   "history.page.backToCoach": "Back to Coach",
   "history.filter.ariaLabel": "Filter by scenario name",
@@ -29,7 +25,6 @@ export const task45En = {
   "history.notice.runDiscoveryDesktopBody": "The browser can show analysis records; open History in the desktop app to see auto-captured runs.",
   "history.notice.runUnavailableTitle": "Runs temporarily unavailable",
   "history.notice.runUnavailableBody": "The desktop service returned no training runs; this doesn't mean \"no records\". Refresh once the service recovers.",
-  // Finalization transparency (issue #5 A+D): real stages and real counts only, no speculative progress.
   "history.finalization.organizing": "Organizing {n} runs",
   "history.notice.runsReady": "Training runs are ready to analyze",
   "history.coachPill.idle": "Ask Coach to analyze",
@@ -97,7 +92,6 @@ export const task45En = {
   "history.discovery.emptyRunsTitle": "No other training records yet",
   "history.discovery.emptyRunsBody": "Confirmed or analyzed runs are kept here.",
 
-  // components/task5/AnalysisWorkspace.tsx —— 分析工作台（批 3）
   "analysis.coach.askCoreIssue": "What's the core issue in this analysis?",
   "analysis.familyStatus.supported": "Officially supported",
   "analysis.familyStatus.descriptive": "Descriptive results",
@@ -149,7 +143,6 @@ export const task45En = {
   "analysis.notice.loadWarningTitle": "The analysis service was briefly unavailable",
   "analysis.notice.loadWarningBody": "Saved analyses are still on this machine; the page keeps what was loaded and refreshes automatically once the service recovers.",
 
-  // components/task5/DiagnosisView.tsx —— 诊断视图（批 3）
   "analysis.diagnosis.levelSymptom": "Symptom",
   "analysis.diagnosis.levelPhysical": "Physical cause",
   "analysis.diagnosis.levelTraining": "Training direction",
@@ -180,7 +173,6 @@ export const task45En = {
   "analysis.diagnosis.noMetricsBody": "This analysis produced no explainable metrics; the full status is kept in the data view.",
   "analysis.diagnosis.scopeTitle": "Scope of this analysis",
 
-  // components/task5/DataView.tsx —— 数据视图（批 3）
   "analysis.data.group.switchSpeed": "Switching speed",
   "analysis.data.group.movementQuality": "Movement quality",
   "analysis.data.group.stabilityControl": "Stability control",
@@ -291,10 +283,12 @@ export const task45En = {
   "analysis.data.loadMore": "Load more ({shown} / {total} shown)",
   "analysis.data.loadingMore": "Loading",
 
-  // components/task5/VideoView.tsx —— 视频视图（批 3）
   "analysis.video.noEvidenceTitle": "No visual evidence available",
   "analysis.video.noEvidenceBody": "This run wasn't recorded: this input-native analysis contains only input kinematics and event alignment — no empty player is shown, and no visual conclusions are inferred.",
   "analysis.video.unavailableTitle": "Visual evidence is currently unavailable",
+  "analysis.video.evidenceFallbackTitle": "Evidence windows could not be read",
+  "analysis.video.evidenceFallback": "{reason}. Replay loops use detected peaks instead.",
+  "analysis.video.fallbackLoopSectionAria": "Peak-based replay loops",
   "analysis.video.unavailableBody": "Input-native results are kept. The video may have been removed manually, or the local media service is temporarily unavailable.",
   "analysis.video.retryEvidence": "Retry visual evidence",
   "analysis.video.inputOnlyTitle": "This analysis tier is input-based",
@@ -321,9 +315,6 @@ export const task45En = {
   "analysis.video.speedDockAria": "Loop pace (synced with global speed)",
   "analysis.video.speedStepAria": "Loop pace {step}×",
   "analysis.video.speedStepTitle": "Slow-motion review at {step}× (same source as global speed)",
-  // ---- B3 backend catalog companion (own block; backend codes/enums -> dict) ----
-  // /api/coach/runtime-status code (ready/warming_up, backend health.py);
-  // backend message is locale-cataloged per request, keys map code -> copy.
   "coachRuntime.status.ready": "Coach engine is ready",
   "coachRuntime.status.warmingUp": "Coach engine is warming up; the first reply may be slower (it will connect to the resident sidecar or take a cold-start path)",
 } as const;

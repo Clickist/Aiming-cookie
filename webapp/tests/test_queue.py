@@ -606,7 +606,7 @@ async def test_heartbeat_ignores_wrong_worker_or_non_running():
 @pytest.mark.asyncio
 async def test_recover_stale_requeues_when_attempts_remain():
     sid = await queue.enqueue("u1", "/a", "/a.csv")
-    await queue.claim_next(TEST_WORKER)  # attempts=1, max=3
+    await queue.claim_next(TEST_WORKER)
     await _rewrite_session(sid, lease_expires_at="2000-01-01 00:00:00")
     stats = await queue.recover_stale_jobs(now="2026-07-10 12:00:00")
     assert stats["requeued"] == 1
@@ -615,7 +615,6 @@ async def test_recover_stale_requeues_when_attempts_remain():
     assert s["status"] == "queued"
     assert s["attempts"] == 1
     assert s["worker_id"] is None
-    # can be claimed again
     claimed = await queue.claim_next(TEST_WORKER)
     assert claimed["id"] == sid
     assert claimed["attempts"] == 2
@@ -683,21 +682,22 @@ async def test_requeue_failed_session_for_retry(tmp_path):
         await queue.requeue_for_retry(retry_id)
     assert ei2.value.code == "missing_video"
 @pytest.mark.asyncio
-async def test_retry_preserves_input_native_video_alias(tmp_path):
+async def test_retry_preserves_input_native_video_alias():
     """input_native 的重试也要带上回放视频。
 
     回放与档位解耦后 input_native 的 session 有 video.mp4 别名；重试若沿用
     旧集合（只 copy video_fallback/multimodal/telemetry_multimodal），重试
     产物会丢掉回放。
     """
-    video = tmp_path / "v.mp4"
-    video.write_bytes(b"x" * 16)
     sid = await queue.enqueue(
         "u1", "", "",
         input_mode="input_native",
         input_snapshot={"schema_version": "analysis_input_snapshot.v2"},
         status="uploading",
     )
+    video = queue.session_dir(sid) / "video.mp4"
+    video.parent.mkdir(parents=True)
+    video.write_bytes(b"x" * 16)
     assert await queue.set_session_input_paths(sid, "u1", str(video), "")
     assert await queue.finish_upload(sid)
     await queue.claim_next(TEST_WORKER)
@@ -920,16 +920,16 @@ async def test_reconcile_invalidates_profile_using_tombstone_owner_before_cleanu
         "schema_version": "profile_contribution.v1",
         "source_kind": "deterministic",
         "dimensions": [{
-            "dimension_key": "static_clicking.terminal_control",
+            "dimension_key": "static_clicking.corrective_count",
             "scope": "exact_scenario",
             "scenario_profile_ref": "scenario:sixshot@1",
-            "metric_ref": "metric:terminal_control",
+            "metric_ref": "metric:static_clicking.corrective_count@v1",
             "metric_value": 0.4,
-            "unit": "normalized_error",
+            "unit": "count",
             "expected_direction": "lower_better",
             "confidence": "high",
             "comparability": "comparable",
-            "supporting_metric_refs": ["metric:terminal_control"],
+            "supporting_metric_refs": ["metric:static_clicking.corrective_count@v1"],
             "counterexample_refs": [],
             "candidate_hypothesis_refs": [],
         }],
@@ -1345,7 +1345,6 @@ async def test_product_state_run_summary_failure_leaves_a_log_trail(
     ), "run summary read failure must leave a log trail instead of vanishing silently"
 
 
-# ---- session 缓存（_all_sessions 派生缓存）----
 
 
 @pytest.mark.asyncio
@@ -1371,22 +1370,18 @@ async def test_all_sessions_cache_skips_rereading_unchanged_files(
         queue._all_sessions("cache-owner")
         return calls["read_json"] - before
 
-    # enqueue 已写时预热缓存：热扫描零解析。
     first = queue._all_sessions("cache-owner")
     assert len(first) == 2
     assert calls["read_json"] == 0, "writes pre-warm the cache; scans must not re-parse"
 
-    # 冷启动（缓存为空）→ 恰好每文件一次解析。
     queue._SESSION_CACHE.clear()
     cold = queue._all_sessions("cache-owner")
     assert len(cold) == 2
     assert calls["read_json"] == 2
 
-    # 再次扫描：指纹未变 → 仍然零解析。
     assert len(queue._all_sessions("cache-owner")) == 2
     assert scan_reads() == 0, "unchanged files must be served from cache"
 
-    # 模拟外部进程改写其中一个 session 文件 → 只重读该文件。
     await _rewrite_session(cold[0]["id"], status="failed")
     assert scan_reads() == 1, "exactly the rewritten file must be re-parsed"
     third = queue._all_sessions("cache-owner")
@@ -1441,7 +1436,6 @@ async def test_cache_tracks_external_deletion_and_creation() -> None:
     assert queue._all_sessions("life-owner") == []
     assert sid not in queue._SESSION_CACHE, "deleted files must be evicted"
 
-    # 绕过 queue 直写一个 session 文件（模拟其他进程播种）→ 下次扫描可见。
     raw = {
         "id": 4242,
         "user_id": "life-owner",

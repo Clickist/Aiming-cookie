@@ -7,12 +7,11 @@ import test from "node:test";
 
 const dataRoot = mkdtempSync(join(tmpdir(), "coach-provider-routes-"));
 process.env.DATA_ROOT = dataRoot;
-// 官方档（aiming-cookie-relay）的 base_url 走环境变量注入（源码不含真实地址）；
-// 不设则官方档不注入、建档 502。占位地址即可，计费请求由 stubBillingFetch 拦截。
 process.env.AC_RELAY_BASE_URL = "http://127.0.0.1:3000/v1";
 
 import { findStoredProfile, loadProfile, loadProviderStore } from "../src/provider-store.ts";
 import { DESKTOP_TEST_TOKEN } from "./desktop-token-env.ts";
+import { ProviderAuthOperationManager } from "../src/provider-auth.ts";
 import { createSidecarServer } from "../src/sidecar-server.ts";
 
 function request(
@@ -55,8 +54,8 @@ function request(
   });
 }
 
-function withServer(run: (server: http.Server) => Promise<void>): Promise<void> {
-  const server = createSidecarServer();
+function withServer(run: (server: http.Server) => Promise<void>, authOperations?: ProviderAuthOperationManager): Promise<void> {
+  const server = createSidecarServer({ authOperations });
   return new Promise((resolve, reject) => {
     server.listen(0, "127.0.0.1", async () => {
       try {
@@ -84,7 +83,6 @@ async function listedProfiles(server: http.Server): Promise<ProfileView[]> {
   return (res.json as { profiles: ProfileView[] }).profiles;
 }
 
-/** Tests share one DATA_ROOT; start from a known empty store. */
 async function clearProfiles(server: http.Server): Promise<void> {
   for (const profile of await listedProfiles(server)) {
     const res = await request(server, "DELETE", `/v1/provider-profiles/${profile.id}`);
@@ -111,6 +109,37 @@ test("GET /v1/provider-profiles returns an empty list before any profile is save
     assert.equal(res.statusCode, 200);
     assert.deepEqual((res.json as { profiles: unknown[] }).profiles, []);
   });
+});
+
+test("device authorization persists an xAI credential and immediately returns the current profile", async () => {
+  const authOperations = new ProviderAuthOperationManager({
+    loadProviders: async () => [{
+      id: "xai", name: "xAI",
+      auth: { oauth: {
+        name: "device flow",
+        login: async () => ({
+          type: "oauth", access: "synthetic-access", refresh: "synthetic-refresh", expires: Date.now() + 3600000,
+        }),
+        refresh: async (credential) => credential,
+        toAuth: async () => ({}),
+      } },
+    }],
+  });
+  await withServer(async (server) => {
+    await clearProfiles(server);
+    const { id } = await createProfile(server, { kind: "builtin", provider_id: "xai", model_id: "grok-4.3" });
+    const base = `/v1/provider-profiles/${id}/auth`;
+    const started = await request(server, "POST", `${base}/authorize`, JSON.stringify({ mode: "oauth" }));
+    assert.equal(started.statusCode, 202);
+    const operationId = (started.json as { id: string }).id;
+    const polled = await request(server, "GET", `/v1/auth/operations/${operationId}`);
+    assert.equal((polled.json as { status: string }).status, "succeeded");
+    const saved = await request(server, "POST", `${base}/take-result`, JSON.stringify({ operation_id: operationId }));
+    assert.equal(saved.statusCode, 200);
+    assert.equal((saved.json as { credential_configured: boolean }).credential_configured, true);
+    assert.equal(findStoredProfile(loadProviderStore(), id)?.credential?.type, "oauth");
+    assert.deepEqual((await listedProfiles(server)).find((profile) => profile.id === id), saved.json);
+  }, authOperations);
 });
 
 test("POST /v1/provider-profiles persists a builtin profile and returns the projection", async () => {
@@ -146,7 +175,6 @@ test("POST /v1/provider-profiles keeps the user display name for builtin profile
     if (stored.kind !== "builtin") assert.fail("expected a builtin profile");
     assert.equal(stored.name, "我的 DeepSeek");
 
-    // 无 name 的旧式请求体不硬性要求命名：投影回落 provider_id。
     const unnamed = await request(server, "POST", "/v1/provider-profiles", BUILTIN_BODY);
     assert.equal(unnamed.statusCode, 201);
     assert.equal((unnamed.json as Record<string, unknown>).name, "opencode-go");
@@ -194,7 +222,6 @@ test("POST /v1/provider-profiles appends a second profile and keeps the first ac
     assert.equal(profiles.length, 2);
     assert.equal(profiles[0]?.is_default, true);
     assert.equal(profiles[1]?.is_default, false);
-    // 添加不改变 active：coach 回合仍解析第一档。
     assert.equal(loadProfile()?.model_id, "deepseek-v4-flash");
   });
 });
@@ -265,8 +292,6 @@ test("PUT /v1/provider-profiles/{id} updates that profile", async () => {
       provider_id: "opencode-go",
       model_id: "deepseek-v4-flash",
     });
-    // C2 白名单（2026-10-01）：内置档整档更新同样校验模型名 ∈ 当前目录，
-    // deepseek 目录合法模型为 deepseek-v4-flash / deepseek-v4-pro。
     const updated = await request(server, "PUT", `/v1/provider-profiles/${created.id}`, JSON.stringify({
       kind: "builtin",
       provider_id: "deepseek",
@@ -297,7 +322,6 @@ test("PUT /v1/provider-profiles/{id} rejects a builtin model outside the current
       (updated.json as { detail: string }).detail,
       "所选模型不可用，请选择当前 Provider 目录中的模型",
     );
-    // 拒绝不得改动已存档。
     assert.equal(loadProfile()?.model_id, "deepseek-v4-flash");
   });
 });
@@ -328,7 +352,6 @@ test("POST /v1/provider-profiles/model rejects a relay model outside the single-
       model_id: "deepseek-v4.1-flash",
       api_key: "member-jwt",
     });
-    // 模型锁（契约 §0）：官方档只认 deepseek-v4.1-flash，清单外名单拒绝且不落盘。
     const res = await request(server, "POST", "/v1/provider-profiles/model", JSON.stringify({
       schema_version: "coach_provider_model_switch.v1",
       model_id: "deepseek-v4-pro",
@@ -421,7 +444,6 @@ test("PUT /v1/provider-profiles/{id}/auth/api-key only touches the addressed pro
       api_key: "second-key",
     }));
     assert.equal(res.statusCode, 200);
-    // 只有被指定的档写入 credential；active 档保持无凭证。
     assert.equal(loadProfile()?.credential, undefined);
     const listed = await request(server, "GET", "/v1/provider-profiles");
     const profiles = (listed.json as { profiles: Array<{ id: number; is_default: boolean; has_api_key: boolean }> }).profiles;
@@ -549,8 +571,6 @@ test("POST /v1/provider-profiles/custom/models proxies the custom /models endpoi
     assert.equal(res.statusCode, 200);
     assert.deepEqual(res.json, {
       models: [
-        // 1003 起 discovery 响应携带目录 reasoning 元数据；model-a/b 不在
-        // pi 目录内 → 默认会思考 + 全五档（与运行时兜底同语义）。
         { model_id: "model-a", context_window: 32768, max_tokens: 4096, reasoning: true, reasoning_efforts: ["minimal", "low", "medium", "high", "off"] },
         { model_id: "model-b", context_window: null, max_tokens: null, reasoning: true, reasoning_efforts: ["minimal", "low", "medium", "high", "off"] },
       ],
@@ -594,7 +614,6 @@ test("POST /v1/provider-profiles/custom/models with profile_id discovers via the
     assert.deepEqual(res.json, {
       models: [{ model_id: "relay-model-x", context_window: 131072, max_tokens: null, reasoning: true, reasoning_efforts: ["minimal", "low", "medium", "high", "off"] }],
     });
-    // 档内凭证就地发现：key 不出 sidecar，URL 取档 base_url。
     assert.equal(seen.length, 1);
     assert.ok(seen[0]!.url.startsWith("https://relay.example/v1"));
     assert.equal(seen[0]!.auth, "Bearer stored-key");
@@ -651,10 +670,16 @@ test("POST /v1/provider-profiles/model switches the active profile model and per
     assert.equal(status.ok, true);
     assert.equal(status.status, "unconfigured");
     assert.equal(status.model?.model_id, "deepseek-v4-pro");
-    // 0.83.0 起 opencode-go 目录把该条目改名带 (New) 后缀，投影忠实反映。
-    assert.equal(status.model?.model_name, "DeepSeek V4 Pro (New)");
+    const catalog = await request(server, "GET", "/v1/providers/catalog");
+    assert.equal(catalog.statusCode, 200);
+    const { providers } = catalog.json as { providers: Array<{
+      provider_id: string; models: Array<{ model_id: string; model_name: string }>;
+    }> };
+    const catalogModel = providers.find((provider) => provider.provider_id === "opencode-go")
+      ?.models.find((model) => model.model_id === "deepseek-v4-pro");
+    assert.ok(catalogModel);
+    assert.equal(status.model?.model_name, catalogModel.model_name);
 
-    // Re-reading through a fresh request must still see the switched model.
     const listed = await request(server, "GET", "/v1/provider-profiles");
     const profile = (listed.json as { profiles: Array<{ model_id: string }> }).profiles[0];
     assert.equal(profile.model_id, "deepseek-v4-pro");
@@ -687,9 +712,7 @@ test("POST /v1/provider-profiles/model rejects a model outside the provider cata
     await request(server, "POST", "/v1/provider-profiles", BUILTIN_BODY);
     const res = await request(server, "POST", "/v1/provider-profiles/model", MODEL_SWITCH_BODY("not-a-real-model"));
     assert.equal(res.statusCode, 400);
-    // 目录外的模型：提示换模型，而不是透传底层原因。
     assert.equal((res.json as { detail: string }).detail, "所选模型不可用，请选择当前 Provider 目录中的模型");
-    // The failed switch must not touch the persisted profile.
     const listed = await request(server, "GET", "/v1/provider-profiles");
     assert.equal((listed.json as { profiles: Array<{ model_id: string }> }).profiles[0].model_id, "deepseek-v4-flash");
   });
@@ -743,7 +766,6 @@ test("POST /v1/provider-profiles/model with profile_id switches that profile and
     const profiles = await listedProfiles(server);
     assert.equal(profiles.find((profile) => profile.id === first.id)?.model_id, "deepseek-v4-flash");
     assert.equal(profiles.find((profile) => profile.id === second.id)?.model_id, "deepseek-v4-pro");
-    // 指定档切换不改变 active：coach 回合仍用第一档。
     assert.equal(loadProfile()?.model_id, "deepseek-v4-flash");
   });
 });
@@ -766,9 +788,6 @@ test("POST /v1/provider-profiles/model with an unknown profile_id returns 404", 
 test("POST /v1/provider-profiles/model switches a stored profile without discovered capabilities", async () => {
   await withServer(async (server) => {
     await clearProfiles(server);
-    // 走真实创建链路：custom profile 不带 context_window/max_tokens（端点
-    // /models 未回报）也能创建；默认能力下模型可解析，切换须成功，
-    // 且回退默认值只注入 resolve 层，不得写进落盘文档。
     const created = await request(server, "POST", "/v1/provider-profiles", JSON.stringify({
       kind: "custom_openai_compatible",
       name: "Local Lab",
@@ -820,7 +839,6 @@ test("PUT /v1/provider-profiles/{id} without api_key keeps the stored credential
       api_key: "sk-live-onboarding-key",
     });
 
-    // OnboardingFlow 重跑连接步骤：预填现有档、不动 key（body 不带 api_key）。
     const updated = await request(server, "PUT", `/v1/provider-profiles/${created.id}`, JSON.stringify({
       kind: "builtin",
       provider_id: "opencode-go",
@@ -902,7 +920,6 @@ test("PUT /v1/provider-profiles/{id} with a new api_key replaces the credential"
   });
 });
 
-// ── 官方中转档余额（点点 0912 拍板）：new-api 计费兼容端点，sidecar 算好下发 ──
 
 function stubBillingFetch(total: number, used: number, status = 200): () => void {
   const original = globalThis.fetch;
@@ -918,8 +935,6 @@ function stubBillingFetch(total: number, used: number, status = 200): () => void
 }
 
 test("member status reports logged_in false when no member credential is stored", async () => {
-  // WP-C：会员档退役了「API 计费 / 余额」路径，额度只以百分比由 /api/me 下发；
-  // 未登录是常态（不是错误）→ 200 + logged_in:false。
   await withServer(async (server) => {
     await clearProfiles(server);
     const res = await request(server, "GET", "/v1/provider-profiles/member/me");
@@ -931,8 +946,6 @@ test("member status reports logged_in false when no member credential is stored"
 });
 
 test("member exchange rejects a ticket that has no local pending device_code", async () => {
-  // 契约 §3.3-4（dc 绑定）：本地没有待用 dc（转发的链接 / 冷启动）→ 丢弃 ticket，
-  // 降级为「无 ticket」分支，且必须是 200 + 结构化 code（不是异常）。
   await withServer(async (server) => {
     await clearProfiles(server);
     const res = await request(server, "POST", "/v1/provider-profiles/member/exchange", JSON.stringify({
@@ -946,7 +959,6 @@ test("member exchange rejects a ticket that has no local pending device_code", a
 });
 
 test("member exchange without a ticket pair degrades to the no-ticket branch", async () => {
-  // 契约 §3.3-3：ticket 与 dc 必须成对；只有一个 → 忽略 ticket（不报错）。
   await withServer(async (server) => {
     await clearProfiles(server);
     const res = await request(server, "POST", "/v1/provider-profiles/member/exchange", JSON.stringify({
@@ -958,7 +970,6 @@ test("member exchange without a ticket pair degrades to the no-ticket branch", a
 });
 
 test("member logout clears the relay credential and reports the BYOK fallback", async () => {
-  // ④b：退出登录只停用订阅额度；配过 BYOK → 自动切过去，没配过 → 返回 null。
   await withServer(async (server) => {
     await clearProfiles(server);
     const member = await request(server, "POST", "/v1/provider-profiles", JSON.stringify({
@@ -989,7 +1000,6 @@ test("member logout clears the relay credential and reports the BYOK fallback", 
       fallback_profile_id: byokId,
       active_profile_id: byokId,
     });
-    // 档还在（只是凭据被清），会员状态回到未登录。
     const me = await request(server, "GET", "/v1/provider-profiles/member/me");
     assert.equal((me.json as { logged_in: boolean }).logged_in, false);
   });
@@ -1023,7 +1033,6 @@ test("GET credential returns 404 when the profile has no stored key", async () =
   });
 });
 
-// ── 模型发现存档（点点 0912 拍板）：详情页免点获取模型，获取模型只做更新 ──
 
 function stubCustomModelsFetch(): () => void {
   const original = globalThis.fetch;
@@ -1053,7 +1062,6 @@ test("stored custom model discovery persists discovered_models into the profile 
       const res = await request(server, "POST", "/v1/provider-profiles/custom/models", JSON.stringify({ profile_id: id }));
       assert.equal(res.statusCode, 200);
       assert.deepEqual((res.json as { models: Array<{ model_id: string }> }).models.map((m) => m.model_id), ["mock-model-a", "mock-model-b"]);
-      // 投影透出存档列表
       const listed = await listedProfiles(server);
       const view = listed;
       const detailed = await request(server, "GET", "/v1/provider-profiles");
@@ -1078,7 +1086,6 @@ test("PUT without discovered_models keeps the stored list; rename does not wipe 
     } finally {
       restore();
     }
-    // 改名 + 换 URL 的整档更新（不带 discovered_models）
     const updated = await request(server, "PUT", `/v1/provider-profiles/${id}`, JSON.stringify({
       kind: "custom_openai_compatible",
       name: "改名后的中转",

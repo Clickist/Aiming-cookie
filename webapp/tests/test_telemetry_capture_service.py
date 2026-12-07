@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -106,8 +108,6 @@ def _make_service(
 
     service.spawn_log = []  # type: ignore[attr-defined]
     service.spawned_children = spawned  # type: ignore[attr-defined]
-    # monkeypatch 而非裸类赋值：真实 spawn 测试与本桩共用同一进程，裸赋值会
-    # 把假实现泄漏给后续测试（[fix 2026-09-30] 新增的真实 _spawn_process 测试踩中）。
     monkeypatch.setattr(TelemetryCaptureService, "_spawn_process", fake_spawn)
     return service
 
@@ -183,7 +183,7 @@ def test_ensure_managed_watch_root_only_when_unset(
 
     monkeypatch.setattr(external_telemetry_store, "get_watch_root", lambda: Path("C:/already"))
     assert ensure_managed_watch_root() is False
-    assert len(saved) == 1  # 已配置时绝不覆盖
+    assert len(saved) == 1
 
 
 def test_ensure_managed_watch_root_repoints_stale_managed_pointer(
@@ -198,10 +198,9 @@ def test_ensure_managed_watch_root_repoints_stale_managed_pointer(
     monkeypatch.setattr(
         external_telemetry_store, "save_watch_root", lambda raw: saved.append(str(raw))
     )
-    stale = tmp_path / "old-root" / "external-capture" / "cleaned"  # 托管长相但不存在
+    stale = tmp_path / "old-root" / "external-capture" / "cleaned"
     current = tmp_path / "data" / "external-capture" / "cleaned"
     current.mkdir(parents=True)
-    # 隔离 DATA_ROOT：ensure 内部取的是 config.DATA_ROOT 下的托管根。
     monkeypatch.setattr(
         service_mod, "managed_capture_roots",
         lambda data_root=None: (tmp_path / "data" / "external-capture" / "sessions", current),
@@ -211,7 +210,6 @@ def test_ensure_managed_watch_root_repoints_stale_managed_pointer(
     assert ensure_managed_watch_root() is True
     assert saved == [str(current)]
 
-    # 自定义路径（非托管长相）缺失也不动。
     saved.clear()
     custom_missing = tmp_path / "my-custom-telemetry"
     monkeypatch.setattr(external_telemetry_store, "get_watch_root", lambda: custom_missing)
@@ -263,9 +261,7 @@ def test_lifecycle_spawn_finalize_and_pending(
     )
 
     assert service.start() is True
-    # 监控线程先观察到「游戏在场」上升沿，之后翻面才会触发下降沿收尾。
     assert _wait_until(lambda: service.diagnostics()["game_present"] is True)
-    # 三通道随启动拉起，产物指向会话目录。
     assert len(service.spawn_log) == 3  # type: ignore[attr-defined]
     target_argv = service.spawn_log[0]  # type: ignore[attr-defined]
     assert target_argv[1].endswith("target_poll2.py")
@@ -274,7 +270,6 @@ def test_lifecycle_spawn_finalize_and_pending(
     assert session_dir.parent == service.sessions_root
     assert service.spawn_log[2][1].endswith("input_logger.py")  # type: ignore[attr-defined]
 
-    # 游戏在场 → 写入原始件；退场 → 监控线程自动收尾。
     (session_dir / "target_poll_out_0906_120000.jsonl").write_text(
     json.dumps({"ev": "frame", "t": 0.0, "targets": []}) + "\n", encoding="utf-8"
     )
@@ -291,7 +286,6 @@ def test_lifecycle_spawn_finalize_and_pending(
     assert not (session_dir / "target_poll_out_0906_120000.jsonl").exists()
     assert (session_dir / "processed" / "target_poll_out_0906_120000.jsonl").exists()
 
-    # 游戏退场已收尾后再停止：无未收尾原始件 → 回到 idle。
     service.stop()
     assert service.diagnostics()["state"] == "idle"
 
@@ -308,22 +302,18 @@ def test_monitor_loop_reports_dead_child_process(
     assert service.start() is True
     assert _wait_until(lambda: service.diagnostics()["game_present"] is True)
 
-    # target_channel 崩溃退出（非零 rc），其余仍在运行。
     service.spawned_children[0].returncode = 3  # type: ignore[attr-defined]
     assert _wait_until(
         lambda: "child_exited" in str(service.diagnostics()["last_error"] or "")
     )
     last_error = service.diagnostics()["last_error"]
     assert "target" in str(last_error) and "3" in str(last_error)
-    # 诊断确实落盘（no_diagnostics 记录 file_store.write_json 调用）。
     assert any("telemetry" in rel or "capture" in rel for rel, _ in no_diagnostics)
-    # 无日志文件时 child_log_tail 保持 None（可选字段不硬造空值）。
     assert service.diagnostics()["child_log_tail"] is None
 
     service.stop()
 
 
-# --------------------------------------------------------------- [fix 2026-09-30]
 
 def test_spawn_process_merges_child_output_into_role_log(
     tmp_path: Path, stub_scripts: Path,
@@ -357,7 +347,7 @@ def test_spawn_process_role_log_open_failure_falls_back_to_devnull(
     """
     session_dir = tmp_path / "sess"
     session_dir.mkdir()
-    (session_dir / "camera.log").mkdir()  # open("a") 会 PermissionError
+    (session_dir / "camera.log").mkdir()
     service = TelemetryCaptureService(
         data_root=tmp_path / "data", scripts_dir=stub_scripts,
         game_processes_fn=lambda: [],
@@ -366,10 +356,9 @@ def test_spawn_process_role_log_open_failure_falls_back_to_devnull(
         child = service._spawn_process(
             [sys.executable, "-c", "print('ok')"], session_dir, "camera",
         )
-    # 拉起成功（子进程正常跑完），日志降级只留 warning。
     assert child.wait(timeout=30) == 0
     assert "camera" in caplog.text and "DEVNULL" in caplog.text
-    assert (session_dir / "camera.log").is_dir()  # 目录原样，未被改写
+    assert (session_dir / "camera.log").is_dir()
 
 
 def test_dead_child_reports_log_tail_truncated(
@@ -393,11 +382,9 @@ def test_dead_child_reports_log_tail_truncated(
     assert _wait_until(lambda: bool(service.diagnostics()["child_log_tail"]))
     tails = service.diagnostics()["child_log_tail"]
     assert isinstance(tails, dict)
-    # 截断到尾部 8000 字符（对齐 finalize.log 先例），且保住末尾标记。
     assert len(tails["target"]) == 8000
     assert tails["target"].endswith("TAIL-MARKER-靶点")
     assert tails["camera"] == "CAM-TAIL"
-    # 存活的 input 不出现在尾部字典里。
     assert set(tails) == {"target", "camera"}
 
     service.stop()
@@ -422,7 +409,7 @@ def test_sweep_recovers_old_sessions(
 ) -> None:
     sessions_root, cleaned_root = managed_capture_roots(tmp_path / "data")
     sessions_root.mkdir(parents=True)
-    old_dir = sessions_root / "session-260901-100000"
+    old_dir = sessions_root / "session-190901-100000"
     old_dir.mkdir()
     (old_dir / "pids.json").write_text(
         json.dumps({"target": {"pid": 999999, "ctime": 1}}), encoding="utf-8"
@@ -431,11 +418,15 @@ def test_sweep_recovers_old_sessions(
     (old_dir / "camera_probe_out_0901_100001.jsonl").write_text("", encoding="utf-8")
     (old_dir / "input_log.jsonl").write_text("", encoding="utf-8")
 
+    merge_years = []
+
     def fake_finalize_step(self, argv: list[str], *, label: str) -> str:
         if label == "cleaner.py":
             cleaned_root = Path(argv[argv.index("--outdir") + 1])
             cleaned_root.mkdir(parents=True, exist_ok=True)
             (cleaned_root / "rounds_index.json").write_text("{}", encoding="utf-8")
+        elif label == "merge_channels.py":
+            merge_years.append(argv[argv.index("--year") + 1])
         return "ok"
 
     monkeypatch.setattr(TelemetryCaptureService, "_run_finalize_step", fake_finalize_step)
@@ -447,11 +438,24 @@ def test_sweep_recovers_old_sessions(
     service._sweep_finished_sessions()
     assert (old_dir / "processed" / "target_poll_out_0901_100001.jsonl").exists()
     assert (cleaned_root / "rounds_index.json").exists()
+    assert merge_years == ["2019"]
 
 
-# ---------------------------------------------------------------------------
-# 真脚本集成：cleaner + merge 全链（合成数据，子进程运行真实脚本）。
-# ---------------------------------------------------------------------------
+
+def test_recording_year_across_new_year(tmp_path):
+    session = tmp_path / "session-191231-235950"
+    december = session / "target_poll_out_1231_235959.jsonl"
+    january = session / "target_poll_out_0101_000010.jsonl"
+    assert service_mod._recording_year(session, december) == 2019
+    assert service_mod._recording_year(session, january) == 2020
+
+    raw = tmp_path / december.name
+    raw.touch()
+    closed = datetime(2020, 1, 1, 0, 1).timestamp()
+    os.utime(raw, (closed, closed))
+    assert service_mod._recording_year(tmp_path, raw) == 2019
+    assert service_mod._recording_year(tmp_path, tmp_path / "missing") == datetime.now().year
+
 
 _HZ = 50
 
@@ -516,14 +520,10 @@ def test_real_scripts_cleaner_and_merge_end_to_end(
     assert index["sources"][0].get("rounds"), "cleaner must produce at least one round"
     assert service._last_finalize["results"] == {"target_poll_out_0906_120000": "ok"}
     assert (session_dir / "processed" / "target_poll_out_0906_120000.jsonl").exists()
-    # 合成数据的相机/点击没有真实几何一致性，merge 的精确锚验收按设计 fail-closed
-    # 拒写旁车（exit 2）——轮次照常入库、旁车缺失记录在案。真机数据的验收通过
-    # 已在研究管线实证（RUNBOOK §3.5 / merge_manifest 实链）。
     assert service._last_finalize["merge"] == {"target_poll_out_0906_120000": "exit_2"}
     assert not list(round_dir.glob("views_*.jsonl"))
 
 
-# ------------------------------------------------------------------ 按局增量切窗
 
 
 def _write_long_synthetic_session(session_dir: Path, *, duration_s: float = 40.0) -> float:
@@ -545,7 +545,6 @@ def _write_long_synthetic_session(session_dir: Path, *, duration_s: float = 40.0
             if t >= 20.0:
                 targets.append([0x2000, 1500 + 80 * (t - 20.0), 800.0, 700.0])
             if not targets:
-                # 全灭间隙：cleaner 据此分轮，帧流不能断
                 targets.append([0x9000, 0.0, 0.0, 0.0])
             f.write(json.dumps({"ev": "frame", "t": t, "targets": targets}) + "\n")
 
@@ -581,7 +580,7 @@ def test_freeze_windowed_jsonl_filters_by_epoch_and_drops_torn_tail(
         json.dumps({"ev": "frame", "t": 1.0, "targets": [[1, 1.0, 2.0, 3.0]]}),
         json.dumps({"ev": "frame", "t": 5.0, "targets": [[1, 1.0, 2.0, 3.0]]}),
         json.dumps({"ev": "frame", "t": 9.0, "targets": [[1, 1.0, 2.0, 3.0]]}),
-        '{"ev": "frame", "t": 12.0, "targ',  # 撕裂尾行（写到一半）
+        '{"ev": "frame", "t": 12.0, "targ',
     ]
     src.write_text("\n".join(lines) + "\n", encoding="utf-8")
     dst = tmp_path / "frozen.jsonl"
@@ -590,7 +589,7 @@ def test_freeze_windowed_jsonl_filters_by_epoch_and_drops_torn_tail(
         src, dst, "target", epoch + 4.0, epoch + 6.0,
     )
 
-    assert kept == 2  # 锚 + t=5 一帧；t=1/9 出窗、撕裂行丢弃
+    assert kept == 2
     records = [json.loads(line) for line in dst.read_text(encoding="utf-8").splitlines()]
     assert records[0]["ev"] == "clock_map"
     assert records[1]["t"] == 5.0
@@ -607,8 +606,8 @@ def test_freeze_windowed_jsonl_skips_single_bad_record_without_truncating(
     lines = [
         json.dumps({"ev": "clock_map", "t": epoch}),
         json.dumps({"ev": "frame", "t": 4.0, "targets": [[1, 1.0, 2.0, 3.0]]}),
-        json.dumps({"ev": "frame", "targets": "not-a-list"}),   # 坏记录：缺 t
-        json.dumps({"ev": "frame", "t": "oops", "targets": []}),  # 坏记录：t 非数值
+        json.dumps({"ev": "frame", "targets": "not-a-list"}),
+        json.dumps({"ev": "frame", "t": "oops", "targets": []}),
         json.dumps({"ev": "frame", "t": 5.0, "targets": [[1, 1.0, 2.0, 3.0]]}),
     ]
     src.write_text(chr(10).join(lines) + chr(10), encoding="utf-8")
@@ -616,7 +615,7 @@ def test_freeze_windowed_jsonl_skips_single_bad_record_without_truncating(
 
     kept = _freeze_windowed_jsonl(src, dst, "target", epoch + 3.0, epoch + 6.0)
 
-    assert kept == 3  # 锚 + t=4 + t=5；两条坏行跳过而非截断
+    assert kept == 3
     records = [json.loads(line) for line in dst.read_text(encoding="utf-8").splitlines()]
     assert [r.get("t") for r in records[1:]] == [4.0, 5.0]
 
@@ -636,15 +635,13 @@ def test_request_run_cut_windowed_real_scripts_e2e(
     epoch = _write_long_synthetic_session(session_dir)
     service._session_dir = session_dir
 
-    # 游戏不在场：切窗直接跳过（退场全量收尾负责）。
     assert service.request_run_cut(901, int((epoch + 18) * 1000), int((epoch + 28) * 1000)) is False
 
     service._game_present = True
     assert service.request_run_cut(902, int((epoch + 18) * 1000), int((epoch + 28) * 1000)) is True
     assert service_mod.run_cut_pending(902) is True
-    assert service_mod.wait_run_cut(902, 60.0) is False  # 完成后登记清除
+    assert service_mod.wait_run_cut(902, 60.0) is False
 
-    # 幂等去重：同 run 第二次不再切。
     assert service.request_run_cut(902, int((epoch + 18) * 1000), int((epoch + 28) * 1000)) is False
 
     incr_indexes = list((service.cleaned_root / "incr").glob("cut-run902-*/rounds_index.json"))
@@ -654,14 +651,10 @@ def test_request_run_cut_windowed_real_scripts_e2e(
     assert source["t0_epoch"] == pytest.approx(epoch, abs=1e-3)
     rounds = source["rounds"]
     assert rounds, "窗口内必须有轮次"
-    # 前垫 10s → 窗口起点 epoch+8：第一轮从窗口首帧起（中途截入），第二轮生于 t=20。
     assert [round["t_start"] for round in rounds] == pytest.approx([8.0, 20.0], abs=0.2)
     assert rounds[0]["t_end"] == pytest.approx(15.0, abs=0.2)
-    # 全量收尾路径未被触碰（增量与全量产物分家）。
     assert not (service.cleaned_root / "rounds_index.json").exists()
-    # 冻结原料用后即清。
     assert not list((session_dir / "cuts").glob("*/*.jsonl"))
-    # 合成数据 merge 验收按设计 fail-closed（exit_2）→ 旁车缺失如实记账。
     assert service._run_cuts[902] == "merge_unavailable"
     assert service._last_cut["run_id"] == 902
     diag = service.diagnostics()
@@ -678,18 +671,15 @@ def test_run_cut_rejection_reasons_are_counted(
     assert service.start() is True
     assert _wait_until(lambda: service.diagnostics()["game_present"] is True) is False
 
-    # 游戏不在场：game_absent。
     assert service.request_run_cut(1, 0, 1) is False
     assert service.diagnostics()["run_cut_rejections"] == {"game_absent": 1}
 
-    # 游戏在场但会话目录没有任何 target 产出件：no_session_outputs。
     game_state["procs"] = ["game"]
     assert _wait_until(lambda: service.diagnostics()["game_present"] is True)
     assert service.request_run_cut(1, 0, 1) is False
     rejections = service.diagnostics()["run_cut_rejections"]
     assert rejections == {"game_absent": 1, "no_session_outputs": 1}
 
-    # 产出件出现后守卫放行（线程路径由集成测试覆盖，这里只验拒绝面）。
     session_dir = service._session_dir
     assert session_dir is not None
     (session_dir / "target_poll_out_0906_120000.jsonl").write_text("", encoding="utf-8")
@@ -697,14 +687,8 @@ def test_run_cut_rejection_reasons_are_counted(
     assert service.diagnostics()["run_cut_rejections"] == {
         "game_absent": 1, "no_session_outputs": 1,
     }
-    # [fix 2026-10-17 全量 teardown error] 受理即登记的切窗线程是 fire-and-forget
-    # 后台线程，finally 里还要落盘 diagnostics；测试不等它就返回时，fixture 收尾
-    # （monkeypatch 还原真实 file_store + isolated_db rmtree）会与其 mkstemp/
-    # replace 竞争（tmp 在 rmtree 列目后被 replace 消失 → unlink 失败）。用生产
-    # 等待门真实等线程收尾：event 在 diagnostics 落盘与登记清除之后才 set，返回
-    # False（=已完成并清除登记）即本线程的写入已全部结束。
     assert service_mod.wait_run_cut(2, 10.0) is False
-    assert service._run_cuts.get(2) == "no_target_data"  # 线程 outcome 已落账
+    assert service._run_cuts.get(2) == "no_target_data"
 
     service.stop()
 
@@ -720,8 +704,6 @@ def test_diagnostics_reports_live_child_log_tails_and_session_outputs(
 
     session_dir = service._session_dir
     assert session_dir is not None
-    # 子进程活着（_FakeChild poll() = None）但在日志里循环打附着失败：
-    # 旧实现此刻 child_log_tail=None，完全不可见。
     (session_dir / "target.log").write_text(
         "[wait] 附着失败: offsets not found\n[wait] 15s 后重试...\n",
         encoding="utf-8",
@@ -730,7 +712,6 @@ def test_diagnostics_reports_live_child_log_tails_and_session_outputs(
     diag = service.diagnostics()
     assert diag["child_log_tail"] is not None
     assert "附着失败" in diag["child_log_tail"]["target"]
-    # input_log_bytes（P1-15 加性字段）：僵尸通道（文件在但字节停涨）的指纹。
     assert diag["session_outputs"] == {
         "target_files": 0,
         "camera_files": 0,
@@ -738,7 +719,6 @@ def test_diagnostics_reports_live_child_log_tails_and_session_outputs(
         "input_log_bytes": 0,
     }
 
-    # input 产出件出现后清单如实反映。
     (session_dir / "input_log.jsonl").write_text("", encoding="utf-8")
     outputs = service.diagnostics()["session_outputs"]
     assert outputs["input_log"] is True
@@ -762,13 +742,11 @@ def test_diagnostics_attach_causes_from_child_log_tail(
 
     session_dir = service._session_dir
     assert session_dir is not None
-    # 尾部有多个 token 时取最后一个；前面出现过被拒、后面恢复了不算被拒。
     (session_dir / "target.log").write_text(
         "OpenProcess(12940) failed err=5 cause=open_process_denied\n"
         "[wait] 15s 后重试...\n",
         encoding="utf-8",
     )
-    # 未知码不收录（不编造归因）。
     (session_dir / "camera.log").write_text(
         "cause=some_future_code\n", encoding="utf-8",
     )
@@ -776,7 +754,6 @@ def test_diagnostics_attach_causes_from_child_log_tail(
     diag = service.diagnostics()
     assert diag["attach_causes"] == {"target": "open_process_denied"}
 
-    # 无任何 token：字段为空 dict（加性字段恒在，消费方免 None 判断）。
     (session_dir / "target.log").write_text("all good\n", encoding="utf-8")
     (session_dir / "camera.log").write_text("all good\n", encoding="utf-8")
     assert service.diagnostics()["attach_causes"] == {}
@@ -799,7 +776,6 @@ def test_diagnostics_attach_causes_include_dead_child_tails(
         "OpenProcess(12940) failed err=5 cause=open_process_denied\n",
         encoding="utf-8",
     )
-    # 子进程死亡：终态尾部进 _child_log_tails（{role}.log 现场读之外的兜底）。
     service._dead_children.add("target")
     service._child_log_tails["target"] = (
         "OpenProcess(12940) failed err=5 cause=open_process_denied\n")
@@ -837,7 +813,6 @@ def test_no_session_outputs_rejection_records_attach_denied(
         "no_session_outputs": "target:open_process_denied",
     }
 
-    # 最近一次拒绝无 cause 说明时，旧说明必须清掉（说明描述最近一次拒绝）。
     (session_dir / "target.log").write_text("attached, writing...\n", encoding="utf-8")
     assert service.request_run_cut(2, 0, 1) is False
     assert service.diagnostics()["run_cut_rejection_details"] == {}
@@ -865,7 +840,6 @@ def test_request_run_cut_rejection_writes_run_meta_receipt(
         scenario="W4 Receipt",
     ))
 
-    # 游戏不在场：game_absent 拒绝 → run meta 带码。
     assert service.request_run_cut(run["id"], 0, 1) is False
     stored = asyncio.run(kovaak_run_store.get_kovaak_run(
         run["id"], config.DESKTOP_LOCAL_PROFILE,
@@ -873,7 +847,6 @@ def test_request_run_cut_rejection_writes_run_meta_receipt(
     assert stored["telemetry_cut_state"] == "rejected"
     assert stored["telemetry_cut_error"] == "game_absent"
 
-    # 游戏在场但零产出：no_session_outputs 覆盖回执。
     game_state["procs"] = ["game"]
     assert _wait_until(lambda: service.diagnostics()["game_present"] is True)
     assert service.request_run_cut(run["id"], 0, 1) is False
@@ -886,7 +859,6 @@ def test_request_run_cut_rejection_writes_run_meta_receipt(
     service.stop()
 
 
-# ------------------------------------------------------- [rb P1-16 2026-10-11]
 
 def _manual_session_service(
     tmp_path: Path, stub_scripts: Path, monkeypatch: pytest.MonkeyPatch,
@@ -916,26 +888,21 @@ def test_child_death_restarts_in_same_session_within_budget(
     dead.returncode = 1
     service._check_children_alive()
 
-    # 拉起发生：新替身入列（fake_spawn 按 spawned 数分配 pid），死亡登记与
-    # 尾部缓存清空，pids 落盘。
     restarted = service._children["target"]
     assert restarted is not dead
     assert restarted.pid != dead.pid
     assert "target" not in service._dead_children
     assert "target" not in service._child_log_tails
     assert (session_dir / "pids.json").is_file()
-    # 拉起 argv 指向同一会话目录（增量切窗/退场收尾继续看到该通道产出件）。
     restart_argv = service.spawn_log[-1]  # type: ignore[attr-defined]
     assert restart_argv[1].endswith("target_poll2.py")
     assert str(session_dir) in restart_argv
-    # 簿记：窗口内 1 次，诊断可见。
     assert service._restarts_total == 1
     diagnostics = service.diagnostics()
     assert diagnostics["restart_exhausted"] is False
     assert diagnostics["child_restarts_total"] == 1
     last = diagnostics["last_child_restart"]
     assert last["role"] == "target" and last["ok"] is True and last["cause"] is None
-    # 拉起成功不改写 child_exited 的既有 _last_error（死亡现场仍可诊断）。
     assert "child_exited" in str(diagnostics["last_error"])
 
 
@@ -954,13 +921,11 @@ def test_child_death_exhausts_restart_budget_and_stays_down(
         if round_index < 2:
             assert service._children["target"] is not current
         else:
-            # 预算耗尽：第 3 具尸体原地保留，不再拉起。
             assert service._children["target"] is current
     diagnostics = service.diagnostics()
     assert diagnostics["restart_exhausted"] is True
     assert diagnostics["child_restarts_total"] == 2
     assert "restart_exhausted" in str(diagnostics["last_error"])
-    # 死亡现场日志尾部仍可诊断（死亡登记不被超限抹掉）。
     assert "target" in service._dead_children
 
 
@@ -989,7 +954,6 @@ def test_restart_window_slides_old_attempts_expire(
     service._restarts_total = 1
     service._children["target"].returncode = 1
     service._check_children_alive()
-    # 窗内只有本次 → 拉起放行。
     assert service.diagnostics()["restart_exhausted"] is False
     assert service._restarts_total == 2
     assert len(service._restart_epochs) == 1
@@ -1027,15 +991,10 @@ def test_failed_restart_attempts_consume_budget(
     assert "restart_exhausted" in str(diagnostics["last_error"])
     last = diagnostics["last_child_restart"]
     assert last["ok"] is False and "disk full" in str(last["cause"])
-    # 失败通道不重试同一具尸体：死亡登记保留，monitor 轮询不会热循环。
     assert service._dead_children == {"target", "camera"}
     assert set(service._children) == {"target", "camera"}
 
 
-# ---------------------------------------------------------------------------
-# 系统评审 2026-10-16 #3 回归：按局冻结必须保留 flag 补采行（真实 freeze +
-# 真实 cleaner 交叉对照，不是白名单镜像断言）。
-# ---------------------------------------------------------------------------
 
 
 def test_freeze_windowed_jsonl_keeps_flag_and_death_rows_for_target_channel(
@@ -1069,7 +1028,7 @@ def test_freeze_windowed_jsonl_keeps_flag_and_death_rows_for_target_channel(
 
     kept = _freeze_windowed_jsonl(src, dst, "target", epoch + 4.0, epoch + 6.0)
 
-    assert kept == 5  # 锚 + 两帧 + flag + death；blind_watch/scale 照旧丢弃
+    assert kept == 5
     events = [
         json.loads(line)["ev"]
         for line in dst.read_text(encoding="utf-8").splitlines()
@@ -1093,10 +1052,6 @@ def _write_flag_repro_target(path: Path, epoch: float) -> None:
         for i in range(int(8.0 * _HZ)):
             t = i / _HZ
             if gap_lo <= t <= gap_hi:
-                # 0x1000 坐标缺席：由移动填充目标补位帧流。填充必须能活过
-                # cleaner 的静态幽灵门（path > MIN_MOVE），否则会被先丢、间隙
-                # 变全灭（> DEAD_GAP 0.05s）而把局切成两轮——生命边界断言就
-                # 不在同一轮里了。填充不写 dc 列（4 列条目），不进 dc 账本。
                 targets = [[0x9000, 1000 + 600 * (t - gap_lo), 2000.0, 700.0]]
             else:
                 targets = [[0x1000, 500 + 300 * t, 1000.0, 700.0,
@@ -1145,7 +1100,6 @@ def test_cut_freeze_preserves_flag_backed_death_boundary_for_cleaner(
     frozen = tmp_path / "frozen" / raw.name
     frozen.parent.mkdir(parents=True, exist_ok=True)
     kept = _freeze_windowed_jsonl(raw, frozen, "target", epoch - 1.0, epoch + 20.0)
-    # 全窗冻结：403 = 锚 + 400 帧 + flag + death（丢 flag 的旧实现是 402）。
     assert kept == 403, "整窗冻结必须逐行保留 flag 补采行"
 
     index_full = _run_real_cleaner(raw, tmp_path / "cleaned-full")
@@ -1156,11 +1110,9 @@ def test_cut_freeze_preserves_flag_backed_death_boundary_for_cleaner(
     assert full["deaths_source"] == "flag"
     stats_full = full["per_addr_cut_stats"]["0x1000"]
     stats_cut = cut["per_addr_cut_stats"]["0x1000"]
-    # 全量路径基线：死亡行有步证、落成生命边界。
     assert stats_full["reorg_ok"] is True
     assert stats_full["death_rows_rejected_unbacked"] == 0
     assert stats_full["reorg_lives"] == 2
-    # 交叉对照：冻结件进 cleaner 必须得到同一结论（修复点）。
     assert cut["deaths_source"] == "flag"
     assert stats_cut["reorg_ok"] is True
     assert stats_cut["death_rows_rejected_unbacked"] == 0
@@ -1168,18 +1120,10 @@ def test_cut_freeze_preserves_flag_backed_death_boundary_for_cleaner(
     lives_full = full["rounds"][0]["targets"][0]["lives"]
     lives_cut = cut["rounds"][0]["targets"][0]["lives"]
     assert [life["death_event"] for life in lives_full] == [True, False]
-    assert lives_cut == lives_full  # 权威死亡边界 t_end=4.0 两路一致
-    # 口径边界：减法口径死亡总数不受 flag 丢弃影响，两路一致。
+    assert lives_cut == lives_full
     assert cut["deaths_summary"]["total"] == full["deaths_summary"]["total"] == 1
 
 
-# ---------------------------------------------------------------------------
-# 系统评审 2026-10-16 #1 回归：切窗回执与 run meta 读改写并发。
-# 生产合同：run meta 的读改写全部收敛到 runtime 事件循环线程（切窗线程的
-# 回执经单次投递回环执行、有界等待生效后才放行 completion barrier）；投递
-# 失败/超时绝不回退跨线程直写（那会重新引入丢更新与 queued future 后到双
-# 写），只记明确 cause——pending 未写必须可见，不静默装正常。
-# ---------------------------------------------------------------------------
 
 
 def test_cut_receipt_from_worker_thread_never_loses_loop_update(
@@ -1234,7 +1178,6 @@ def test_cut_receipt_from_worker_thread_never_loses_loop_update(
 
     async def scenario() -> None:
         loop = asyncio.get_running_loop()
-        # 修前无 set_receipt_loop（直写路径=被测缺陷）；修后附真环走投递路径。
         if hasattr(service, "set_receipt_loop"):
             service.set_receipt_loop(loop)
         thread = threading.Thread(
@@ -1242,8 +1185,6 @@ def test_cut_receipt_from_worker_thread_never_loses_loop_update(
         thread.start()
         forced_interleave = await asyncio.to_thread(save_reached.wait, 2.0)
         if forced_interleave:
-            # 切窗线程已持有旧快照并被钉住：loop 此刻完成 finalization 落盘，
-            # 再放行旧快照写回——旧行为在这之后把 finalized 倒回 discovered。
             await kovaak_run_store.set_run_finalization_state(
                 run_id, profile, "finalized")
             release.set()
@@ -1251,7 +1192,6 @@ def test_cut_receipt_from_worker_thread_never_loses_loop_update(
         thread.join(timeout=5.0)
         assert not thread.is_alive(), "切窗回执不得挂死工作线程"
         if not forced_interleave:
-            # 回执已先经事件循环生效（future 返回即已落盘），finalization 后行。
             await kovaak_run_store.set_run_finalization_state(
                 run_id, profile, "finalized")
 
@@ -1291,7 +1231,6 @@ def test_cut_run_window_receipt_applied_before_completion_barrier(
         loop = asyncio.get_running_loop()
         if hasattr(service, "set_receipt_loop"):
             service.set_receipt_loop(loop)
-        # loop 侧先完成 finalization，再起切窗线程：barrier 放行时两者都在。
         await kovaak_run_store.set_run_finalization_state(
             run_id, profile, "finalized")
         event = threading.Event()
@@ -1377,7 +1316,7 @@ def test_cut_receipt_never_falls_back_to_direct_write_when_loop_unavailable(
         run_case(closed_loop, expected_cause="delivery_loop_unavailable",
                  timeout_patched=False)
 
-        stalled_loop = asyncio.new_event_loop()  # 从不 run_forever：投递永挂
+        stalled_loop = asyncio.new_event_loop()
         try:
             run_case(stalled_loop, expected_cause="delivery_pending",
                      timeout_patched=True)
@@ -1395,3 +1334,28 @@ def test_cut_receipt_never_falls_back_to_direct_write_when_loop_unavailable(
             live_loop.call_soon_threadsafe(live_loop.stop)
             loop_thread.join(timeout=5.0)
             live_loop.close()
+
+
+def test_cut_bundle_keeps_step_pid_logs_exit_and_timeout(tmp_path, stub_scripts, monkeypatch):
+    service = TelemetryCaptureService(data_root=tmp_path, scripts_dir=stub_scripts)
+    service._session_dir = tmp_path
+    (stub_scripts / "cleaner.py").write_text(
+        'import os\nprint(f"clean:{os.getpid()}")\n', encoding="utf-8",
+    )
+    (stub_scripts / "merge_channels.py").write_text(
+        'import os, sys, time\n'
+        'print(f"merge:{os.getpid()}", file=sys.stderr)\n'
+        'if sys.argv[-1] == "--timeout": time.sleep(10)\n'
+        'sys.exit(3)\n', encoding="utf-8",
+    )
+    with service._cut_finalize_runner(bundle=True) as step:
+        assert step(service._child_argv("cleaner.py"), label="cleaner.py") == "ok"
+        merge = service._child_argv("merge_channels.py")
+        assert step(merge, label="merge_channels.py") == "exit_3"
+        log = (tmp_path / "finalize.log").read_text(encoding="utf-8")
+        header1, pid1, header2, pid2 = log.splitlines()
+        assert (header1, header2) == ("===== cleaner.py exit=0", "===== merge_channels.py exit=3")
+        assert pid1.removeprefix("clean:") == pid2.removeprefix("merge:")
+        monkeypatch.setattr(service_mod, "_FINALIZE_TIMEOUT_SECONDS", 0.2)
+        assert step(merge + ["--timeout"], label="merge_channels.py") == "error"
+        assert "timeout" in service._last_error.lower()

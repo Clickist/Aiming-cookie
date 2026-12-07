@@ -41,6 +41,7 @@ import { KovaaKConnectionPanel } from "@/components/kovaak/KovaaKConnectionPanel
 import { KovaaKDirectoriesPanel } from "@/components/kovaak/KovaaKDirectoriesPanel";
 import { KnowledgeSettingsSection } from "@/components/task6/KnowledgeSettingsSection";
 import { ProviderSettingsSection } from "@/components/task6/ProviderSettingsSection";
+import { CloseToTraySetting } from "@/components/task6/CloseToTraySetting";
 import type {
   AnalysisCleanupSettingsV1,
   CalibrationProfileV1,
@@ -81,7 +82,6 @@ const STORAGE_COLORS = [
   "var(--outline-variant)",
 ];
 
-// 「最近采集事件」最多展示的局数（新→旧）。
 const RECENT_CAPTURE_EVENTS_LIMIT = 8;
 
 type AppUpdateCheckState =
@@ -91,20 +91,22 @@ type AppUpdateCheckState =
   | { phase: "available"; update: DesktopUpdate }
   | { phase: "error" };
 
-// 设置页的「应用更新」：与启动静默检查共用 lib/updater 的同一端点与验签；
-// 安装期间锁住按钮，成功时进程直接重启（不会回到 idle）。
-function AppUpdatePanel() {
+export function AppUpdatePanel({
+  desktopRuntime = isDesktopRuntime,
+  readVersion = getVersion,
+  checkUpdate = checkForDesktopUpdate,
+}: {
+  desktopRuntime?: typeof isDesktopRuntime;
+  readVersion?: typeof getVersion;
+  checkUpdate?: typeof checkForDesktopUpdate;
+} = {}) {
   const t = useT();
   const [appVersion, setAppVersion] = useState<string | null>(null);
   const [checkState, setCheckState] = useState<AppUpdateCheckState>({ phase: "idle" });
-  const [installing, setInstalling] = useState(false);
-  // 下载进度（update-download-progress 视觉稿）：只在安装中上屏，Finished 后
-  // 切「安装中」直到进程重启。Progress 事件高频：最新值进 ref，rAF 合帧再落
-  // state，防渲染风暴；Finished 是终态直接落 state（重启随时可能发生）。
+  const [installPhase, setInstallPhase] = useState<"ready" | "installing" | "failed" | "restart-required" | "restart-failed">("ready");
   const [progress, setProgress] = useState<DesktopUpdateProgress | null>(null);
   const progressRef = useRef<DesktopUpdateProgress | null>(null);
   const frameRef = useRef<number | null>(null);
-  // Coach 回合活跃时禁装（安装会重启应用打断回复），卡片内同步说明。
   const coachRunActive = useCoachRunActive();
 
   const flushProgress = useCallback(() => {
@@ -112,7 +114,6 @@ function AppUpdatePanel() {
     setProgress(progressRef.current);
   }, []);
 
-  // 卸载时取消在途渲染帧，不对已卸载组件 setState。
   useEffect(
     () => () => {
       if (frameRef.current != null) cancelAnimationFrame(frameRef.current);
@@ -121,9 +122,9 @@ function AppUpdatePanel() {
   );
 
   useEffect(() => {
-    if (!isDesktopRuntime()) return undefined;
+    if (!desktopRuntime()) return undefined;
     let cancelled = false;
-    void getVersion()
+    void readVersion()
       .then((version) => {
         if (!cancelled) setAppVersion(version);
       })
@@ -131,25 +132,25 @@ function AppUpdatePanel() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [desktopRuntime, readVersion]);
 
   const checkNow = useCallback(async () => {
     setCheckState({ phase: "checking" });
     try {
-      const update = await checkForDesktopUpdate();
+      const update = await checkUpdate();
       setCheckState(update ? { phase: "available", update } : { phase: "latest" });
     } catch {
       setCheckState({ phase: "error" });
     }
-  }, []);
+  }, [checkUpdate]);
 
   const installNow = useCallback(async () => {
     if (checkState.phase !== "available") return;
-    setInstalling(true);
+    setInstallPhase("installing");
     setProgress(null);
     progressRef.current = null;
     try {
-      await checkState.update.install((p) => {
+      const result = await checkState.update.install((p) => {
         progressRef.current = p;
         if (p.finished) {
           if (frameRef.current != null) cancelAnimationFrame(frameRef.current);
@@ -159,20 +160,29 @@ function AppUpdatePanel() {
         }
         if (frameRef.current == null) frameRef.current = requestAnimationFrame(flushProgress);
       });
-      // 安装成功时进程会重启；走到这里说明重启未发生，恢复为可重试。
-      setInstalling(false);
+      setInstallPhase(result.status);
     } catch {
       setProgress(null);
       progressRef.current = null;
-      setInstalling(false);
+      setInstallPhase("failed");
     }
   }, [checkState, flushProgress]);
 
-  if (!isDesktopRuntime()) {
+  const restartRequired = installPhase === "restart-required" || installPhase === "restart-failed";
+  const restartNow = useCallback(async () => {
+    if (checkState.phase !== "available" || !restartRequired || coachRunActive) return;
+    try {
+      await checkState.update.restart();
+    } catch {
+      setInstallPhase("restart-failed");
+    }
+  }, [checkState, restartRequired, coachRunActive]);
+
+  if (!desktopRuntime()) {
     return <p className="task6-muted">{t("settings.update.browserOnly")}</p>;
   }
-  // 下载进度派生值（视觉稿口径）：百分比向下取整、固定 1 位小数 MB、
-  // 总大小未知时不显示百分比（进度条走不确定态）。
+  const installing = installPhase === "installing";
+  const installFailed = installPhase === "failed";
   const liveProgress = installing ? progress : null;
   const downloadDone = liveProgress?.finished ?? false;
   const downloadRatio = liveProgress?.contentLength
@@ -185,14 +195,13 @@ function AppUpdatePanel() {
       : liveProgress.contentLength != null
         ? `${formatDownloadedMb(liveProgress.downloadedBytes)} / ${formatDownloadedMb(liveProgress.contentLength)}`
         : formatDownloadedMb(liveProgress.downloadedBytes);
-  // 线框形态（0912 完美复刻）：第一行 = 「应用更新」+ 状态 chip；
-  // 第二行 = 当前版本（居左）+ 行尾「检查更新」。chip 状态词与面板状态
-  // 一一对应：未检查/检查中/已是最新/下载中/安装中/有新版本/检查失败。
   const chip =
     checkState.phase === "latest" ? { tone: "ok", label: t("settings.update.chipLatest") }
     : checkState.phase === "checking" ? { tone: "idle", label: t("settings.update.chipChecking") }
     : checkState.phase === "error" ? { tone: "idle", label: t("settings.update.chipError") }
     : checkState.phase !== "available" ? { tone: "idle", label: t("settings.update.chipIdle") }
+    : restartRequired ? { tone: "new", label: t("settings.update.chipRestartRequired") }
+    : installFailed ? { tone: "idle", label: t("settings.update.chipInstallFailed") }
     : installing
       ? downloadDone ? { tone: "new", label: t("settings.update.chipInstalling") }
         : downloadPct != null
@@ -210,12 +219,15 @@ function AppUpdatePanel() {
           {t("settings.update.currentVersion")}{appVersion ? t("settings.update.versionSuffix", { version: appVersion }) : ""}
           {checkState.phase === "checking" ? t("settings.update.checkingSuffix") : null}
           {checkState.phase === "error" ? t("settings.update.errorSuffix") : null}
+          {installPhase === "restart-failed" ? ` · ${t("update.prompt.noteRestartFailed")}`
+            : restartRequired ? t("settings.update.restartRequiredSuffix") : null}
+          {installFailed ? t("settings.update.installFailedSuffix") : null}
           {installing ? (downloadDone ? t("settings.update.installingSuffix") : t("settings.update.downloadingSuffix")) : null}
           {coachRunActive ? t("update.prompt.noteCoachBusy") : null}
         </p>
         <div className="task6-inline-actions">
           <Button
-            disabled={checkState.phase === "checking" || installing}
+            disabled={checkState.phase === "checking" || installing || restartRequired}
             onClick={() => void checkNow()}
             size="compact"
             variant="secondary"
@@ -223,15 +235,20 @@ function AppUpdatePanel() {
             {t("settings.update.checkButton")}
           </Button>
           {checkState.phase === "available" && !installing ? (
-            <Button disabled={coachRunActive} onClick={() => void installNow()} size="compact">
-              {t("settings.update.updateTo", { version: checkState.update.version })}
-            </Button>
+            restartRequired ? (
+              <Button disabled={coachRunActive} onClick={() => void restartNow()} size="compact">
+                {t("settings.update.restartNow")}
+              </Button>
+            ) : (
+              <Button disabled={coachRunActive} onClick={() => void installNow()} size="compact">
+                {installFailed ? t("update.prompt.retry") : t("settings.update.updateTo", { version: checkState.update.version })}
+              </Button>
+            )
           ) : null}
         </div>
       </div>
       {liveProgress ? (
         <div className="task6-app-update-progress">
-          {/* contentLength 未知 → 不确定态滑动；已知 → 按比例出条，完成即满条。 */}
           <div className="task6-update-bar" data-indeterminate={downloadRatio == null || undefined}>
             <i style={downloadRatio != null ? { width: `${(downloadRatio * 100).toFixed(1)}%` } : undefined} />
           </div>
@@ -255,9 +272,6 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1024 ** index).toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
 }
 
-// 存储位置卡（自定义数据根，2026-09-28）：生效根由 Rust 壳解析，切换重启才生效、
-// 迁移在重启时后台执行。这里只做三件事：读状态、写位置（先二次确认再写指针）、
-// 迁移进行中轮询进度。位置被拒时只上屏壳的稳定码译出的本地化文案（不伪造成功）。
 function StorageLocationCard({
   ask,
   notify,
@@ -274,7 +288,6 @@ function StorageLocationCard({
     try {
       setStatus(await getStorageLocationStatus());
     } catch {
-      // 读取失败保留上一份已知状态，不把卡片变成错误页（下面的行按可用数据渲染）。
     }
   }, []);
 
@@ -282,8 +295,6 @@ function StorageLocationCard({
     void load();
   }, [load]);
 
-  // 迁移只在重启时执行：记录处于 planned/running 才需要轮询（done/partial/failed
-  // 后停止，重启提示本身是静态事实，轮询它也变不出新信息）。
   const migration = status?.migration ?? null;
   const migrationActive = migration?.phase === "planned" || migration?.phase === "running";
   useEffect(() => {
@@ -297,8 +308,6 @@ function StorageLocationCard({
     notify((await copyTextToClipboard(status.effectiveRoot)) ? t("settings.storage.location.copied") : t("settings.storage.location.copyFailed"));
   };
 
-  // 位置被拒（盘符不存在 / 无写权限 / 空间不足 / 嵌套）时红字上屏，指针不写：
-  // 文案由 lib/storage-location 把壳的稳定码译成本地语言。
   const reportFailure = (failure: unknown) => {
     setError(failure instanceof Error ? failure.message : t("settings.storage.location.errorUnknown"));
   };
@@ -315,8 +324,6 @@ function StorageLocationCard({
     }
   };
 
-  // 更改位置：选文件夹 → 二次确认（说明迁移语义）→ 写指针；重启后自动迁移。
-  // Coach 回合活跃时劝返：写指针提示重启，装/重启会打断在途回合。
   const changeLocation = async () => {
     if (getCoachRunActive()) {
       notify(t("settings.storage.location.coachBusy"));
@@ -341,7 +348,6 @@ function StorageLocationCard({
     );
   };
 
-  // 恢复默认位置：同一确认与迁移流程，方向相反。
   const restoreLocation = async () => {
     if (getCoachRunActive()) {
       notify(t("settings.storage.location.coachBusy"));
@@ -380,7 +386,6 @@ function StorageLocationCard({
         : t("settings.storage.location.migrationRunningPercent", { ...values, percent });
     }
     if (migration.phase === "partial") {
-      // 部分条目被占用（os error 32/33）留在 pending：数据没丢，重启自动续迁。
       return t("settings.storage.location.migrationPartial", {
         count: migration.pendingEntries.length,
       });
@@ -417,10 +422,6 @@ function StorageLocationCard({
   );
 }
 
-// [ac P0-5 2026-10-11] 分析产物总量上限清理卡（点点拍板 Steam 方案，层 2+3）：
-// 上限默认 10GB，超限从最旧的分析产物开始删；设置里可见可关（禁止静默），
-// 最近一次自动清理的「删了哪些、释放多少」在此留痕展示。只清 Analysis
-// artifacts——Run 录像与 Raw trace 是用户证据，本卡绝不触碰。
 function AnalysisCleanupCard({ notify }: { notify: (message: string) => void }) {
   const t = useT();
   const [settings, setSettings] = useState<AnalysisCleanupSettingsV1 | null>(null);
@@ -531,12 +532,10 @@ function AnalysisCleanupCard({ notify }: { notify: (message: string) => void }) 
   );
 }
 
-/** 「8月27日」短日期；解析失败返回 null（不渲染，不硬造）。 */
 function formatDay(iso: string | null | undefined): string | null {
   if (!iso) return null;
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return null;
-  // 日期格式跟随当前 locale（批 1 formatHistoryDate 同款改法）。
   return new Intl.DateTimeFormat(getLocale() === "en-US" ? "en-US" : "zh-CN", { month: "long", day: "numeric" }).format(date);
 }
 
@@ -549,10 +548,6 @@ function incompleteReasonLabel(value: IncompleteCaptureItemV1["reason"]): string
   return value === "interrupted_finalization" ? t("settings.storage.reasonInterrupted") : t("settings.storage.reasonUncategorized");
 }
 
-// 分区切换化（点点拍板线框）：左栏切换项，点击只显示对应屏。
-// 0912 点点拍板：高级屏取消——诊断包挪回自动采集，外部遥测导入界面下线。
-// i18n 批 4（§2c）：label 是字典键（MessageKey），渲染时经 t() 解析。
-// 性能（点点拍板）：自动录像编码路径只读展示，紧跟自动采集屏。
 const NAV_ITEMS = [
   { id: "general", label: "settings.nav.general" },
   { id: "llm-provider", label: "settings.nav.llmProvider" },
@@ -565,8 +560,6 @@ const NAV_ITEMS = [
 
 type SettingsSectionId = (typeof NAV_ITEMS)[number]["id"];
 
-// 旧分区锚点 id → 新屏的别名：历史页等处的 /settings#kovaak-directories
-// 深链仍要落到对应屏（旧分区现为新屏内的小节）。
 const HASH_SECTION_ALIASES: Record<string, SettingsSectionId> = {
   "app-update": "general",
   advanced: "capture",
@@ -583,17 +576,10 @@ const HASH_SECTION_ALIASES: Record<string, SettingsSectionId> = {
   theme: "general",
 };
 
-// Consecutive unavailable polls before the settings UI leaves the last
-// known good capture status; single blips (~1/1000 polls) must not flash red.
 const CAPTURE_UNAVAILABLE_POLL_LIMIT = 3;
 
-// FE-1（1010 性能审计）：设置页三路轮询原为 1s（≈180 请求/分钟，无条件、
-// 不分 tab、不随 document.hidden 暂停）。降到 3s 档；tab 不可见/窗口最小化
-// 时整路暂停，恢复可见立即补一拍保住状态点新鲜度。
 const SETTINGS_POLL_INTERVAL_MS = 3_000;
 
-// The first settings load must not block on a slow native control channel:
-// after this long the snapshot keeps capture null and the 1 s poller fills it in.
 const CAPTURE_STATUS_FIRST_LOAD_TIMEOUT_MS = 3_000;
 
 type SettingsSnapshot = {
@@ -619,10 +605,18 @@ export function SettingsWorkspace() {
   const { preference, setPreference } = useTheme();
   const { locale, setLocale: applyLocale } = useLocale();
   const [profiles, setProfiles] = useState<ProviderProfile[]>([]);
+  const authorizationRevision = useRef(0);
+  const applyAuthorizedProfile = useCallback((saved: ProviderProfile) => {
+    authorizationRevision.current += 1;
+    const replace = (items: ProviderProfile[]) => items.map((profile) => profile.id === saved.id ? saved : profile);
+    if (settingsSnapshot) {
+      settingsSnapshot = { ...settingsSnapshot, profiles: replace(settingsSnapshot.profiles) };
+    }
+    setProfiles(replace);
+  }, []);
   const [catalog, setCatalog] = useState<ProviderCatalogV1 | null>(null);
   const [calibration, setCalibration] = useState<CalibrationProfileV1 | null>(null);
   const [capture, setCapture] = useState<CaptureStatusV1 | null>(null);
-  // 性能栏（点点拍板）：窗口自动录像状态（编码路径），仅桌面运行时轮询。
   const [windowCapture, setWindowCapture] = useState<DesktopWindowCaptureStatus | null>(null);
   const [storage, setStorage] = useState<StorageResponse | null>(null);
   const [incomplete, setIncomplete] = useState<IncompleteCaptureItemV1[]>([]);
@@ -635,7 +629,6 @@ export function SettingsWorkspace() {
   const [fov, setFov] = useState("");
   const [activeNav, setActiveNav] = useState<SettingsSectionId>(NAV_ITEMS[0].id);
   const [captureConsent, setCaptureConsent] = useState(false);
-  // 采集源状态点（点点 0912 拍板）：外部遥测源不健康时状态点一并转橙。
   const [externalTelemetry, setExternalTelemetry] = useState<ExternalTelemetryConfigV1 | null>(null);
   const [diagnosticExporting, setDiagnosticExporting] = useState(false);
   const [diagnosticUploading, setDiagnosticUploading] = useState(false);
@@ -657,10 +650,6 @@ export function SettingsWorkspace() {
     }
   };
 
-  // 一键上传诊断包到 logs.aimingcookie.com；成功回显编号给开发者对账，
-  // 失败不阻塞用户——提示改用「导出运行日志」走本地文件降级。
-  // 「未配置」与「上传失败」分开提示：前者是构建缺 token（重试无用，找开发者），
-  // 后者是网络/服务问题（可重试）。两者混用会让构建问题被读成网络问题。
   const uploadCaptureDiagnostics = async () => {
     setDiagnosticUploading(true);
     try {
@@ -684,7 +673,6 @@ export function SettingsWorkspace() {
     }
   };
 
-  // 「打开文件位置」：只发条目 id/kind，本地路径由后端解析（path-free 合同）。
   const reveal = async (request: Parameters<typeof revealStorageItem>[0]) => {
     try {
       await revealStorageItem(request);
@@ -693,8 +681,6 @@ export function SettingsWorkspace() {
     }
   };
 
-  // 分区切换：左栏点按只显示对应屏；右屏滚动位置随之归零，
-  // 不把上一屏的滚动深度带给下一屏。
   const selectSection = (id: SettingsSectionId) => {
     setActiveNav(id);
     if (contentRef.current) contentRef.current.scrollTop = 0;
@@ -713,8 +699,7 @@ export function SettingsWorkspace() {
   }, []);
 
   const refreshRemote = useCallback(async () => {
-    // 存储与未完成采集是重扫描端点：与其余请求一次性并行发出，到货后各自
-    // 分区独立上屏，不再阻塞 Provider / Profile 首屏（数据先到先显示）。
+    const revision = authorizationRevision.current;
     const heavyPromise = desktop
       ? Promise.all([getStorage(), listIncompleteCaptures()])
         .then(([nextStorage, nextIncomplete]) => {
@@ -725,7 +710,6 @@ export function SettingsWorkspace() {
           }
         })
         .catch(() => {
-          // 重数据拉取失败时保留上一份已知内容，不阻塞其余分区展示。
         })
       : null;
     const captureTimeout = new Promise<null>((resolve) => {
@@ -738,7 +722,10 @@ export function SettingsWorkspace() {
       desktop ? Promise.race([getCaptureStatus(), captureTimeout]) : Promise.resolve(null),
       desktop ? listKovaakRuns().then((result) => result.runs) : Promise.resolve<KovaaKRunListItem[]>([]),
     ]);
-    setProfiles(profileResult.profiles);
+    const nextProfiles = revision !== authorizationRevision.current && settingsSnapshot
+      ? settingsSnapshot.profiles
+      : profileResult.profiles;
+    setProfiles(nextProfiles);
     setCatalog(catalogResult);
     setCalibration(calibrationResult);
     setCmPer360(calibrationResult.values.cm_per_360?.toString() ?? "");
@@ -747,7 +734,7 @@ export function SettingsWorkspace() {
     setRuns(runResult);
     setLoadError(catalogResult === null);
     settingsSnapshot = {
-      profiles: profileResult.profiles,
+      profiles: nextProfiles,
       catalog: catalogResult,
       calibration: calibrationResult,
       capture: captureResult,
@@ -759,8 +746,6 @@ export function SettingsWorkspace() {
 
   const refresh = useCallback(async (force = false) => {
     if (!force && settingsSnapshot) {
-      // stale-while-revalidate：有缓存先渲染（立即出屏），后台静默刷新，
-      // 各分区数据先到先显示，不整页回 loading。
       applySnapshot(settingsSnapshot);
       setLoadError(settingsSnapshot.catalog === null);
       setLoading(false);
@@ -786,7 +771,6 @@ export function SettingsWorkspace() {
     let unavailableStreak = 0;
     let timer: number | undefined;
     const pollCaptureStatus = async () => {
-      // 外部遥测源健康随同一轮询刷新（状态点聚合用；失败不打扰用户）。
       void getExternalTelemetry().then(setExternalTelemetry).catch(() => undefined);
       try {
         const next = await getCaptureStatus();
@@ -799,11 +783,8 @@ export function SettingsWorkspace() {
         }
         setCapture(next);
       } catch {
-        // Polling is best effort after the initial settings load.
       }
     };
-    // FE-1（1010 性能审计）：可见时按 3s 档轮询；tab 不可见/最小化即整路暂停，
-    // 恢复可见重新起拍（状态点新鲜度取舍 1s→3s，审计施工单定档）。
     const startPolling = () => {
       window.clearInterval(timer);
       timer = window.setInterval(() => void pollCaptureStatus(), SETTINGS_POLL_INTERVAL_MS);
@@ -822,9 +803,6 @@ export function SettingsWorkspace() {
     };
   }, [desktop]);
 
-  // 性能栏（点点拍板）：自动录像编码路径只在桌面运行时存在；轮询照抄上面
-  // 采集状态模式（FE-1：3s 档 + 隐藏暂停），首查立即执行避免空屏；失败保留
-  // 上一份已知状态，不打扰用户。
   useEffect(() => {
     if (!desktop) return;
     let disposed = false;
@@ -834,7 +812,6 @@ export function SettingsWorkspace() {
         const next = await getDesktopWindowCaptureStatus();
         if (!disposed) setWindowCapture(next);
       } catch {
-        // Polling is best effort after the initial settings load.
       }
     };
     const startPolling = () => {
@@ -855,8 +832,6 @@ export function SettingsWorkspace() {
     };
   }, [desktop]);
 
-  // hash 深链入口：/settings#id 经别名映射到对应屏（scroll spy 已随
-  // 锚点长卷一起退役，左栏点击本身只写 state、不写 hash）。
   useEffect(() => {
     const syncActiveNav = () => {
       const hash = window.location.hash.slice(1);
@@ -901,10 +876,8 @@ export function SettingsWorkspace() {
   };
 
   const latestStatsCalibration = runs.find((run) => run.stats_calibration)?.stats_calibration ?? null;
-  // Profile 卡输入框的灰字占位 = Stats 已读取值；没有读取值才是「未设置」。
   const statsCm360Placeholder = latestStatsCalibration?.cm_per_360 != null ? String(latestStatsCalibration.cm_per_360) : t("settings.profile.unsetPlaceholder");
   const statsFovPlaceholder = latestStatsCalibration?.fov != null ? String(latestStatsCalibration.fov) : t("settings.profile.unsetPlaceholder");
-  // 三态按钮判定：与已存值不一致=有未保存输入（橙「保存」）；一致且存在覆盖=「删除」。
   const profileDirty = cmPer360 !== (calibration?.values.cm_per_360?.toString() ?? "") || fov !== (calibration?.values.fov?.toString() ?? "");
   const profileHasInput = Boolean(cmPer360 || fov);
   const profileOverrideActive = !profileDirty && Boolean(calibration?.configured);
@@ -921,18 +894,12 @@ export function SettingsWorkspace() {
       .slice(0, RECENT_CAPTURE_EVENTS_LIMIT),
     [runs],
   );
-  // 采集源状态点（点点 0912 拍板）：任一采集源（采集服务/外部遥测）异常即整点转橙。
   const externalBroken = externalTelemetry?.activation === "failed"
     || externalTelemetry?.activation === "runtime_unavailable";
-  // [rb P1-16 2026-10-11] 遥测通道拉起预算耗尽 = 死亡通道缺席到下一会话，
-  // 是用户必须看见的明确失败（禁止恒绿假象）：状态点一并转橙。
   const telemetryRestartExhausted = capture?.telemetry_capture?.restart_exhausted === true;
   const captureIssue = (capture ? capture.runtime_health !== "healthy" : false) || externalBroken || telemetryRestartExhausted;
-  // 性能栏：编码路径展示映射（null=未在录制，未知枚举值原样透出）。
   const encoderPathDisplay = describeEncoderPath(windowCapture ? windowCapture.encoderPath : null);
 
-  // 清理行：attached 录像/Raw 的 Run + 行内 size/文件名事实（不可得为 null，
-  // 该片段不渲染）；大小已知时按大小降序，未知者按原顺序垫底。
   const cleanupRows = useMemo(() => runs
     .filter((run) => run.video_artifact_ref || run.trace_quality.state === "attached")
     .map((run) => {
@@ -955,22 +922,17 @@ export function SettingsWorkspace() {
     [incomplete],
   );
 
-  // 线框顺序：浅色 / 深色 / 跟随系统。
   const themeOptions = [
     { value: "light", label: t("settings.theme.light") },
     { value: "dark", label: t("settings.theme.dark") },
     { value: "system", label: t("settings.theme.system") },
   ] as const;
 
-  // 界面语言两档（i18n 收尾批）：applyLocale = setLocale，切换立即生效
-  // （订阅通知触发所有 useT 组件重渲染）并持久化到 localStorage。
   const languageOptions = [
     { value: "zh-CN", label: t("settings.language.zh") },
     { value: "en-US", label: t("settings.language.en") },
   ] as const satisfies ReadonlyArray<{ value: Locale; label: string }>;
 
-  // 渐进渲染：页面框架常驻，不再整页 return Loading。各分区（Provider /
-  // 采集 / 存储）在各自数据到达前显示局部 skeleton，数据先到先显示。
   if (loadError && !catalog && profiles.length === 0) {
     return <div className="task6-settings-page"><div className="task6-settings-state-header" onMouseDown={startWindowDraggingOnBackground}><SettingsExit onExit={() => router.push("/")} /><span>{t("settings.page.title")}</span></div><ErrorState title={t("settings.error.title")}><Button onClick={() => void refresh(true)} variant="secondary">{t("common.retry")}</Button></ErrorState></div>;
   }
@@ -978,9 +940,7 @@ export function SettingsWorkspace() {
   return (
     <div className="task6-settings-page">
       <aside className="task6-settings-nav" aria-label={t("settings.page.navAria")}>
-        {/* 背景随内容拉满整高；sticky 放内层，滚动时导航仍跟随。 */}
         <div className="task6-settings-nav-inner">
-          {/* 标题行兼作窗口拖拽区（左键空白处）：横跨顶栏拆除后的拖拽补偿。 */}
           <div className="task6-settings-nav-title-row" onMouseDown={startWindowDraggingOnBackground}>
             <SettingsExit onExit={() => router.push("/")} />
             <div className="task6-settings-nav-title">{t("settings.page.title")}</div>
@@ -1002,14 +962,11 @@ export function SettingsWorkspace() {
         </div>
       </aside>
 
-      {/* 主列本身就是满铺浅色面板（0912 拍板）：顶带（拖拽区）是面板内
-          第一行，内容滚动列在其下——滚动容器从三键下缘起。 */}
       <div className="task6-settings-main">
         <div className="task6-settings-topband" onMouseDown={startWindowDraggingOnBackground} />
         <div className="task6-settings-content" ref={contentRef}>
         {loadError ? <Notice className="task6-settings-notice" tone="warning" title={t("settings.notice.partialRefreshTitle")}>{t("settings.notice.partialRefreshBody")}</Notice> : null}
 
-        {/* 通用（置顶）：主题 / Profile 默认值 / 应用更新 三小节合一屏。 */}
         <section className="task6-settings-section" hidden={activeNav !== "general"} id="general" tabIndex={-1}>
           <div className="task6-settings-section-header">
             <span className="task6-settings-section-title">{t("settings.nav.general")}</span>
@@ -1019,8 +976,6 @@ export function SettingsWorkspace() {
             <Panel>
               <h3 className="task6-profile-group-title">{t("settings.theme.title")}</h3>
               <p className="task6-card-desc">{t("settings.theme.desc")}</p>
-              {/* 线框形态：三张横排主题预览卡——上半是目标主题配色预览块，
-                  下方是名称；选中卡描边 accent。预览块用字面色表达目标主题。 */}
               <div className="task6-theme-cards" role="radiogroup" aria-label={t("settings.theme.modeAria")}>
                 {themeOptions.map((mode) => (
                   <label className="task6-theme-card" data-selected={preference === mode.value || undefined} key={mode.value}>
@@ -1036,8 +991,6 @@ export function SettingsWorkspace() {
             <Panel>
               <h3 className="task6-profile-group-title">{t("settings.language.title")}</h3>
               <p className="task6-card-desc">{t("settings.language.desc")}</p>
-              {/* 语言两档单选：视觉复用知识库向导来源选择的 task6-mode-card
-                  单选卡（i18n 收尾批，零新增 CSS）；语言名固定各自语言书写。 */}
               <div className="task6-theme-cards" role="radiogroup" aria-label={t("settings.language.choiceAria")}>
                 {languageOptions.map((option) => (
                   <label className="task6-mode-card" data-selected={locale === option.value || undefined} key={option.value}>
@@ -1048,6 +1001,11 @@ export function SettingsWorkspace() {
               </div>
             </Panel>
           </div>
+          {desktop ? (
+            <div className="task6-settings-subsection">
+              <CloseToTraySetting locale={locale} />
+            </div>
+          ) : null}
           <div className="task6-settings-subsection">
             <Panel>
               <h3 className="task6-profile-group-title">{t("settings.profile.defaultsTitle")}</h3>
@@ -1062,8 +1020,6 @@ export function SettingsWorkspace() {
                   <FieldControl id="task6-profile-fov" inputMode="decimal" max="180" min="0.01" onChange={(event) => setFov(event.target.value)} placeholder={statsFovPlaceholder} step="any" type="number" value={fov} />
                 </div>
               </div>
-              {/* 三态按钮（点点 0912 拍板）：灰「保存」（无输入，禁用）→ 橙「保存」
-                  （有未保存输入，点击写入覆盖）→ 「删除」（已覆盖，点击退回 Stats 读取值）。 */}
               <div className="task6-card-actions">
                 {profileOverrideActive ? (
                   <Button onClick={() => void deleteProfileCalibration().catch(() => setFeedback(t("settings.feedback.profileDeleteFailed")))} size="compact" variant="primary">{t("settings.profile.delete")}</Button>
@@ -1086,6 +1042,7 @@ export function SettingsWorkspace() {
             <span className="task6-settings-section-note">{t("settings.providerSection.note")}</span>
           </div>
           <ProviderSettingsSection
+            onAuthorizedProfile={applyAuthorizedProfile}
             catalog={catalog}
             loading={loading}
             notify={setFeedback}
@@ -1094,8 +1051,6 @@ export function SettingsWorkspace() {
           />
         </section>
 
-        {/* 知识库（kb-sdk WP-12，线框 2026-09-20）：官方档置顶 + 已装包列表 + 导入向导。
-            与 Provider 相邻——两者同属「Coach 回答的来源」（Provider 定模型、知识库定口径）。 */}
         <section className="task6-settings-section" hidden={activeNav !== "knowledge"} id="knowledge" tabIndex={-1}>
           <div className="task6-settings-section-header">
             <span className="task6-settings-section-title">{t("settings.nav.knowledge")}</span>
@@ -1109,7 +1064,6 @@ export function SettingsWorkspace() {
             <span className="task6-settings-section-title">{t("settings.nav.capture")}</span>
             <span className="task6-settings-section-note">{t("settings.capture.note")}</span>
           </div>
-          {/* 0912 点点拍板：只留开关行（合并 KovaaK 状态）与最近采集事件；细节行退役。 */}
           <div className="task6-settings-subsection">
             <Panel>
               <div className="task6-settings-section-header">
@@ -1125,8 +1079,6 @@ export function SettingsWorkspace() {
               {!desktop ? <Notice className="task6-settings-notice" tone="warning" title={t("settings.capture.browserTitle")}>{t("settings.capture.browserBody")}</Notice> : null}
               {desktop && capture === null ? <Loading>{t("settings.capture.loading")}</Loading> : null}
               {capture?.availability === "unavailable" ? <Notice className="task6-settings-notice" tone="error" title={t("settings.capture.unavailableTitle")}>{capture.error?.message ?? t("settings.capture.unavailableBody")}</Notice> : null}
-              {/* [rb P1-16] 拉起预算耗尽是明确失败：不进投影、只靠状态点转色
-                  就是「活 UI 恒绿」的审计伤口，必须有一行可见的失败说明。 */}
               {telemetryRestartExhausted ? <Notice className="task6-settings-notice" tone="error" title={t("settings.capture.restartExhaustedTitle")}>{t("settings.capture.restartExhaustedBody")}</Notice> : null}
               {capture ? (
                 <div className="task6-toggle-rows">
@@ -1175,9 +1127,6 @@ export function SettingsWorkspace() {
                       trace_error: run.trace_error,
                       finalization_state: run.finalization_state,
                     });
-                    // 线框形态：纯行（无边框壳，悬停高亮）= 语义色圆点 + 场景名 +
-                    // 行尾精简状态词；完整归因（括号里的人话）收进悬停 title。
-                    // i18n 批 1 解耦：状态归并吃结构化状态枚举，显示词只做显示。
                     const status = summarizeCaptureRunStatus(described.videoStatus, described.traceStatus);
                     return (
                       <li
@@ -1212,9 +1161,6 @@ export function SettingsWorkspace() {
           ) : null}
         </section>
 
-        {/* 性能（点点拍板）：自动录像编码路径只读展示——硬编静默降级到软编
-            （占满约一核、拖慢前台游戏）时用户必须看得见，只透出已有状态，
-            不新增降级路径。 */}
         <section className="task6-settings-section" hidden={activeNav !== "performance"} id="performance" tabIndex={-1}>
           <div className="task6-settings-section-header">
             <span className="task6-settings-section-title">{t("settings.nav.performance")}</span>
@@ -1236,7 +1182,6 @@ export function SettingsWorkspace() {
           </div>
         </section>
 
-        {/* KovaaK：本地目录 + KovaaKs 在线成绩 两张自包含卡（0912 去嵌套拍板）。 */}
         <section className="task6-settings-section" hidden={activeNav !== "kovaak"} id="kovaak" tabIndex={-1}>
           <div className="task6-settings-section-header">
             <span className="task6-settings-section-title">{t("settings.nav.kovaak")}</span>
@@ -1259,8 +1204,6 @@ export function SettingsWorkspace() {
             <span className="task6-settings-section-title">{t("settings.nav.storage")}</span>
             <span className="task6-settings-section-note">{t("settings.storage.note")}</span>
           </div>
-          {/* 0912 线框拍板：总占用与按条目清理拆成两张自包含卡。
-              2026-09-28 在总占用卡之后加一张「存储位置」卡：数据根可迁到非系统盘。 */}
           <div className="task6-settings-subsection">
             <Panel>
             {!desktop ? <Notice className="task6-settings-notice" tone="warning" title={t("settings.storage.desktopOnlyTitle")}>{t("settings.storage.desktopOnlyBody")}</Notice> : null}
@@ -1276,7 +1219,6 @@ export function SettingsWorkspace() {
                     <div key={index} style={{ width: `${width}%`, background: STORAGE_COLORS[index % STORAGE_COLORS.length] }} />
                   ))}
                 </div>
-                {/* 线框图例：每分类一行内联（色块+名称+大小·%），整排流式换行。 */}
                 <div className="task6-storage-legend">
                   {storageCategories.map(([label, bytes], index) => (
                     <span className="task6-storage-legend-item" key={label}>

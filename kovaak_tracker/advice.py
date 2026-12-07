@@ -4,10 +4,8 @@ Rules derived from ``docs/aim-kinematics-research.md`` (min-jerk golden standard
 + Becker 2020 deceleration findings + Voltaic/KovaaK community consensus). Each
 finding pairs a plain-language diagnosis with concrete scenario prescriptions.
 
-The engine is summary-driven and source-agnostic: feed it the fair-metric
-summary from :func:`pan_tracker.analyze_flicking_reference` (or any equivalent
-producing the same ``{metric: {med, p75, p90}}`` shape) for self and optionally
-a reference player.
+The engine accepts a fair-metric summary for the player and an optional
+reference player, both using the same ``{metric: {med, p75, p90}}`` shape.
 """
 from __future__ import annotations
 
@@ -32,9 +30,9 @@ class Prescription:
 @dataclass
 class Finding:
     """One diagnosed issue: signal, severity, statement, prescriptions."""
-    signal: str            # e.g. "decel_frac high"
-    severity: str          # "info" | "watch" | "fix"
-    diagnosis: str         # plain-language statement
+    signal: str
+    severity: str
+    diagnosis: str
     prescriptions: list[Prescription] = field(default_factory=list)
     claim_level: str = "deterministic_rule"
     metric_refs: list[str] = field(default_factory=list)
@@ -45,32 +43,26 @@ class Finding:
     verification: dict[str, object] = field(default_factory=dict)
 
 
-# Initial heuristic thresholds from the research draft. They are not calibrated
-# product health bands; advise() therefore emits them as experimental info only.
 _UNCALIBRATED_SPARC_V2 = frozenset({
     "native_flicking.sparc.v2",
     "flicking_fair_summary.sparc.v2",
 })
 
 
-# 施工单⑤：速度吞吐判读档下 reverse_ratio 的触发阈值分支。速度吞吐图上
-# 小幅收尾反向修正 = 正常"快中带控"技术，只有更明显的修正形态才升格为
-# 改写判读（节奏代价框架）；精瞄/中间档维持 reverse_high 原阈值。初始值
-# 未校准，与 reverse_high 同样以实验口径出（limitations 不变）。
 THRESHOLDS = {
     "decel_frac_high": 0.65,
     "decel_frac_low": 0.40,
     "linearity_high": 0.13,
-    "sparc_low_legacy_unversioned": -5.0,  # old experimental scale only; v2 is uncalibrated
+    "sparc_low_legacy_unversioned": -5.0,
     "reverse_high": 0.20,
     "reverse_high_speed_throughput": 0.35,
-    "two_stage_overlap": 0.30,  # corrective/primary overlap < this = discrete two-stage (§6.2)
+    "two_stage_overlap": 0.30,
     "peak_pos_low": 30.0,
     "peak_pos_high": 60.0,
     "path_eff_low": 0.85,
-    "peak_below_ref": 0.70,   # self peak / ref peak
-    "throughput_below_ref": 0.70,  # self TP / ref TP (§6.3)
-    "sens_high_cm360": 25.0,  # uncalibrated trigger for a reversible experiment note
+    "peak_below_ref": 0.70,
+    "throughput_below_ref": 0.70,
+    "sens_high_cm360": 25.0,
 }
 
 
@@ -89,8 +81,6 @@ _SIGNAL_METRICS = {
     "sensitivity high": ["cm_per_360"],
 }
 
-# B3 i18n：_PLAIN_MEANINGS 与各 Finding 的中文模板/处方文案已迁移到
-# ``coach/labels`` 目录（zh 侧逐字搬运，en 侧平行变体；advise 按 locale 取）。
 
 _EXPECTED_DIRECTIONS = {
     "decel_frac high": ["decel_frac toward individually calibrated target"],
@@ -391,23 +381,15 @@ def apply_reading_scope(
                 rewritten.append(
                     _speed_throughput_reverse_finding(reverse, locale),
                 )
-            # 阈值内：速度吞吐档下视为正常快中带控，直接不再触发。
             continue
         rewritten.append(finding)
     return rewritten
 
 
-# metrics where lower is better (cleaner / more stopped / shorter decel);
-# the rest are higher-is-better (faster / straighter / smoother-sparc).
 _LOWER_BETTER = {"linearity", "reverse_ratio", "endpoint_peak"}
-# non-monotone metrics: no simple better/worse (band- or context-dependent)
 _NO_VERDICT = {
     "peak_position_pct", "path_length_deg",
-    "submovement_overlap", "corrective_count",  # fluid vs two-stage is style, not strictly better
-    # decel_frac is band-shaped (initial heuristic [0.40, 0.65], per THRESHOLDS);
-    # advise() handles band diagnosis, progress._decel_frac_verdict carries
-    # the health-band monotone trend verdict. Simple lower/higher would mark
-    # a pathological brake-slam (0.30) "better" than a healthy 0.50.
+    "submovement_overlap", "corrective_count",
     "decel_frac",
 }
 

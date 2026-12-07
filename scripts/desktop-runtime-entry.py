@@ -3,30 +3,49 @@
 import sys
 
 
+def _finalize_bundle() -> None:
+    """Execute one cut's offline steps with a separate receipt for each step."""
+    import contextlib
+    import io
+    import json
+    import runpy
+    import traceback
+    from pathlib import Path
+
+    scripts = Path.cwd()
+    sys.path.insert(0, str(scripts))
+    for request in sys.stdin:
+        name, args = json.loads(request)
+        if name not in {"cleaner.py", "merge_channels.py"}:
+            raise ValueError("unknown finalize step")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        code = 0
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                sys.argv = [str(scripts / name), *args]
+                runpy.run_path(sys.argv[0], run_name="__main__")
+            except SystemExit as exc:
+                if exc.code is not None and not isinstance(exc.code, int):
+                    print(exc.code, file=stderr)
+                    code = 1
+                else:
+                    code = exc.code or 0
+            except Exception:
+                traceback.print_exc()
+                code = 1
+        print(json.dumps([code, stdout.getvalue()[-8000:], stderr.getvalue()[-8000:]]), flush=True)
+
+
 def main() -> None:
-    # The frozen exe is also reused as the one-shot CV worker child: the
-    # backend spawns it with this argv mode because "-m module" does not work
-    # under the PyInstaller bootloader.
-    if len(sys.argv) >= 2 and sys.argv[1] == "--visual-worker":
-        from webapp.backend.visual_worker_process import main as worker_main
-
-        worker_main()
-        return
-
-    # Same reuse pattern for the KovaaK telemetry capture scripts (standalone
-    # stdlib-only files under telemetry_capture/): "--telemetry-child <script>
-    # [args...]" re-enters the frozen interpreter with the script as __main__.
     if len(sys.argv) >= 3 and sys.argv[1] == "--telemetry-child":
+        if sys.argv[2] == "finalize_bundle":
+            _finalize_bundle()
+            return
         from webapp.backend.telemetry_capture_service import run_telemetry_child
 
         run_telemetry_child(sys.argv[2], sys.argv[3:])
         return
 
-    # [fix cp1252 2026-10-13] 冻结 bootloader 按系统 locale 初始化 stdio 且无视
-    # PYTHONIOENCODING（见 1013 巴西报障分诊）：主 runtime 进程先修 utf-8 再干活。
-    # 特意放在两个子进程分支之后——顶层/此处提前 import desktop_runtime 会把
-    # uvicorn/FastAPI 拖进轻量子进程；--telemetry-child 的修正已在
-    # run_telemetry_child 开头完成。
     from webapp.backend.desktop_runtime import force_utf8_stdio, main as runtime_main
 
     force_utf8_stdio()

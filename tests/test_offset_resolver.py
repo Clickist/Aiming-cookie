@@ -1,6 +1,10 @@
 # -*- coding: utf-8 -*-
 """offset_resolver 四级分辨率链单测（纯逻辑，不碰进程内存）。"""
 import json
+import struct
+import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -113,8 +117,18 @@ class TestResolutionChain:
         with pytest.raises(RuntimeError, match="自适应定位失败"):
             orr.resolve("/any/exe", digest=isolated_env.digest, proc=None)
 
+    def test_calibration_rejection_rescans_without_using_tables(self, isolated_env, monkeypatch):
+        for path in (isolated_env.bundled, isolated_env.cache):
+            _write_table(path, GOOD_DIGEST, GOOD_ENTRY)
+        monkeypatch.setenv("AIMING_COOKIE_OFFSETS_URL", "https://example.test")
+        monkeypatch.setattr(orr, "cloud_fetch", lambda *_: pytest.fail("unexpected cloud fetch"))
+        new = dict(GOOD_ENTRY, rva_guobjectarray="0x1234")
+        monkeypatch.setattr(orr, "locate_guoa", lambda *_: new)
+        _, entry, source = orr.resolve("game.exe", GOOD_DIGEST, object(), rescan=True)
+        assert (entry, source) == (new, "auto")
+        assert orr.load_table(isolated_env.cache)[GOOD_DIGEST] == new
+
     def test_cloud_error_degrades(self, isolated_env, monkeypatch):
-        # cloud_fetch 的真实契约：任何网络失败都在内部吞掉并返回 None
         monkeypatch.setenv("AIMING_COOKIE_OFFSETS_URL", "https://example.test")
         monkeypatch.setattr(orr, "cloud_fetch", lambda digest, base: None)
         with pytest.raises(RuntimeError):
@@ -129,16 +143,19 @@ class TestGuoaProbeBounds:
             base = 0
 
             def u64(self, addr):
-                return 0x40000000
+                assert addr == 0x40000000, "read beyond the only populated chunk"
+                return 0x50000000
 
             def i32(self, addr):
-                # 0x1020/0x1010=maxe, +4=nume, +8=maxc, +12=numc
-                return {0x1020: 1000, 0x1024: 1, 0x1028: 100, 0x102C: 100,
-                        0x1010: 1000, 0x1014: 1, 0x1018: 100, 0x101C: 100}[addr]
+                return 1
 
             def read(self, addr, length):
                 if length < 0:
                     raise AssertionError("negative read length=%d" % length)
+                if addr == 0x1010:
+                    return struct.pack("<Q8x4i", 0x40000000, 1000, 1, 100, 100)
+                if addr == 0x50000000:
+                    return struct.pack("<Q16x", 0x60000000)
                 return b"\x00" * length
 
         class FakeNames:
@@ -146,9 +163,105 @@ class TestGuoaProbeBounds:
             def read_class_name(p, blocks_rt, idx):
                 return None
 
-        # per_chunk=10, nume=1 → c=1 时 nume-c*per_chunk=-9。修复前会以负数
-        # 长度调 p.read 并抛 ValueError 穿透崩掉采集子进程。
         assert orr._guoa_probe_ok(FakeProc(), 0x1000, 0, FakeNames) is False
+
+
+@pytest.fixture
+def object_memory():
+    class Proc:
+        base = 0
+
+        def __init__(self):
+            self.data = bytearray(0x10000)
+
+        def read(self, addr, size):
+            if addr <= 0 or addr + size > len(self.data):
+                return None
+            return bytes(self.data[addr:addr + size])
+
+        def u64(self, addr):
+            raw = self.read(addr, 8)
+            return struct.unpack("<Q", raw)[0] if raw else None
+
+        def i32(self, addr):
+            raw = self.read(addr, 4)
+            return struct.unpack("<i", raw)[0] if raw else None
+
+    return Proc()
+
+
+@pytest.mark.parametrize("subarray", [0, 0x10])
+@pytest.mark.parametrize("stride", [0x18, 0x20])
+def test_probe_enumeration_and_index_lookup_share_layout(
+        monkeypatch, object_memory, subarray, stride):
+    if sys.platform != "win32":
+        pytest.skip("tp1 uses Win32 process APIs")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "telemetry_capture"))
+    import tp1
+
+    p = object_memory
+    monkeypatch.setattr(tp1, "RVA_GUOBJECTARRAY", 0x100)
+    header = 0x100 + subarray
+    struct.pack_into("<Q8x4i", p.data, header, 0x200, 128, 70, 2, 2)
+    struct.pack_into("<2Q", p.data, 0x200, 0x1000, 0x2000)
+    objects = [0x4000 + i * 0x40 for i in range(70)]
+    for i, obj in enumerate(objects):
+        chunk = 0x1000 if i < 64 else 0x2000
+        struct.pack_into("<Q", p.data, chunk + i % 64 * stride, obj)
+        struct.pack_into("<i", p.data, obj + 0x18, i + 1)
+    names = SimpleNamespace(read_class_name=lambda _p, _blocks, idx: 0 < idx <= 70)
+    assert orr._guoa_probe_ok(p, 0x100, 0, names)
+    items, count = tp1.parse_object_array(p)
+    assert count == 70 and list(items()) == objects
+    assert tp1.current_object_array(p).header == header
+    assert tp1.chunk_layout(p) == (0x200, 64, stride, 70)
+    addr = tp1.make_item_addr(p)
+    assert [p.u64(addr(i)) for i in range(count)] == objects
+
+    # Enough valid names for the old probe, too few readable objects for tp1.
+    for i in range(30, 64):
+        struct.pack_into("<Q", p.data, 0x1000 + i * stride, 0)
+    assert not orr._guoa_probe_ok(p, 0x100, 0, names)
+    with pytest.raises(RuntimeError, match="布局未匹配"):
+        tp1.parse_object_array(p)
+
+
+def test_bad_live_cache_falls_through_and_is_replaced(isolated_env, monkeypatch, object_memory):
+    bad = dict(GOOD_ENTRY, rva_guobjectarray="0x100", rva_blocks_expect=None)
+    _write_table(isolated_env.cache, GOOD_DIGEST, bad)
+    monkeypatch.setattr(orr, "locate_guoa", lambda *_: GOOD_ENTRY)
+    _, entry, source = orr.resolve("game.exe", GOOD_DIGEST, object_memory)
+    assert (entry, source) == (GOOD_ENTRY, "auto")
+    assert orr.load_table(isolated_env.cache)[GOOD_DIGEST] == GOOD_ENTRY
+
+
+@pytest.mark.parametrize("pids,layout_failure", [([11, 22], False), ([11, 11], True)])
+def test_wait_reattaches_after_pid_change_or_layout_failure(monkeypatch, pids, layout_failure):
+    if sys.platform != "win32":
+        pytest.skip("target_poll2 uses Win32 process APIs")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "telemetry_capture"))
+    import target_poll2 as poll
+
+    attached = []
+    live = iter(pids)
+
+    def attach(pid, *, rescan):
+        attached.append((pid, rescan))
+        return SimpleNamespace(pid=pid, base=0)
+
+    def parse(_):
+        if layout_failure and len(attached) == 1:
+            raise poll.ObjectArrayLayoutError("bad layout")
+        return iter, 0
+
+    monkeypatch.setattr(poll.t, "find_pid", lambda: next(live))
+    monkeypatch.setattr(poll.t, "Proc", attach)
+    monkeypatch.setattr(poll.t, "parse_object_array", parse)
+    monkeypatch.setattr(poll, "calibrate", lambda *_: len(attached) == 2)
+    monkeypatch.setattr(poll.time, "sleep", lambda _: None)
+    monkeypatch.setattr(sys, "argv", ["target_poll2", "--wait"])
+    poll.main()
+    assert attached == [(pids[0], False), (pids[1], layout_failure)]
 
 
 class TestCacheWrite:
@@ -158,7 +271,7 @@ class TestCacheWrite:
                              dict(GOOD_ENTRY, rva_guobjectarray="0xABCD"))
         table = json.load(open(isolated_env.cache, encoding="utf-8"))
         assert table[isolated_env.digest]["rva_guobjectarray"] == "0xABCD"
-        assert "cd" * 32 not in table   # 坏条目被清理
+        assert "cd" * 32 not in table
 
 
 class TestCloudFetch:

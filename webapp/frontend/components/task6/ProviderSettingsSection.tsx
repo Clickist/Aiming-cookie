@@ -31,6 +31,7 @@ import {
   OFFICIAL_RELAY_PROVIDER_ID,
   useCustomModelDiscovery,
 } from "@/lib/provider-helpers";
+import { pollProviderAuthOperation } from "@/lib/provider-auth-completion";
 import {
   WIZARD_STEP_COUNT,
   buildWizardPayload,
@@ -64,7 +65,6 @@ import { IconEye, IconEyeOff, IconPencil, IconTrash } from "@/ui/icons";
 import { Button, Dialog, Field, FieldControl, Loading, Notice, Panel, Status } from "@/ui/primitives";
 
 
-/** 授权页等外链：桌面端 opener 唤默认浏览器（WebView2 拦 _blank）。 */
 function handleExternalClick(event: { preventDefault(): void }, url: string): void {
   void import("@/lib/desktop").then(({ isDesktopRuntime, openExternalUrl }) => {
     if (isDesktopRuntime()) {
@@ -74,24 +74,17 @@ function handleExternalClick(event: { preventDefault(): void }, url: string): vo
   });
 }
 
-/** 会员档的账号中心入口（订阅管理与退款都在网页账单子页；客户端无支付界面）。 */
 const ACCOUNT_BILLING_URL = `${ACCOUNTS_BASE_URL}/account/billing`;
-/** 已验证待订阅的订阅入口（与付费墙同一落点；客户端内无支付界面）。 */
 const TRIAL_SUBSCRIBE_URL = `${ACCOUNTS_BASE_URL}/pay`;
 
-/** 会员态模块级缓存（点点 0927：重进设置/切档回来不重载——详情先用上次数据
- * 立即呈现，后台静默刷新后就地更新，无空白期）。组件卸载不清空。 */
 let memberMeCache: MemberMe | null = null;
 
-/** 订阅池下方的加油包小行（没买过包时不出现——线框：零负担）。 */
 function boosterSubline(me: MemberMe): string {
   const boost = me.pools.boost;
   if (!boost || boost.remaining <= 0) return "";
   return `${MEMBER_COPY.boosterRow} · ${MEMBER_COPY.boosterRemain(boost.pct)}`;
 }
 
-// Raycast 式先验后存：干跑结果绑定提交时的表单指纹，
-// 表单任何变动都会让旧结论失效并回到未验证态。
 type DraftCheck =
   | { phase: "idle" }
   | { phase: "checking"; fingerprint: string }
@@ -107,9 +100,6 @@ type ConfirmAction = {
 
 const WIZARD_STEP_LABELS = ["settings.provider.wizardStepType", "settings.provider.wizardStepCredential"] as const satisfies readonly MessageKey[];
 
-// 向导力度下拉的全部可选档（与 composer CoachModelMenu 的 EFFORT_OPTIONS 同
-// 键同序）；1003 起按模型真支持档（目录 reasoning_efforts）过滤渲染，写死
-// 全量会在不支持的模型上说谎——pi clamp 静默收敛令选中档≠实际运行档。
 const WIZARD_EFFORT_OPTIONS: ReadonlyArray<{ value: ProviderReasoningEffort; label: MessageKey }> = [
   { value: "off", label: "coach.effort.off" },
   { value: "minimal", label: "coach.effort.minimal" },
@@ -118,10 +108,6 @@ const WIZARD_EFFORT_OPTIONS: ReadonlyArray<{ value: ProviderReasoningEffort; lab
   { value: "high", label: "coach.effort.high" },
 ];
 
-/** 会员档未建档时的合成档案（未登录也可选中查看会员模板）。
- *  i18n 批 4：合成档案在调用时构造，name 经 t() 取「Aiming Cookie（推荐）」
- *  （复用批 1 键 member.provider.relayLabel）——合成档案只用于本进程渲染，
- *  不会入库，调用时取词即随语言。 */
 function syntheticOfficialProfile(): ProviderProfile {
   return {
     id: -1,
@@ -181,21 +167,20 @@ function relativeTime(value: string | null | undefined): string {
   return t("settings.provider.relativeDays", { n: Math.floor(hours / 24) });
 }
 
-/** 第 1 步「下一步」的门槛：所选内置类型须在目录可用（自定义恒可用）。
- * 第 2 步的门槛在按钮自身：「测试」要求凭据/端点齐备，「完成」要求 payload
- * 齐备（含测试成功后选定的模型）。 */
 function wizardStepReady(step: WizardStep, draft: WizardDraft, builtinAvailable: boolean): boolean {
   if (step === 1) return isWizardCustom(draft.typeId) || builtinAvailable;
   return true;
 }
 
 export function ProviderSettingsSection({
+  onAuthorizedProfile,
   profiles,
   catalog,
   loading,
   refresh,
   notify,
 }: {
+  onAuthorizedProfile: (saved: ProviderProfile) => void;
   profiles: ProviderProfile[];
   catalog: ProviderCatalogV1 | null;
   loading: boolean;
@@ -203,13 +188,11 @@ export function ProviderSettingsSection({
   notify: (message: string) => void;
 }) {
   const t = useT();
-  // 当前使用的档 = 默认档（与 Coach 实际解析一致），无默认时回退第一档。
   const activeProfile = useMemo(
     () => profiles.find((profile) => profile.is_default) ?? profiles[0] ?? null,
     [profiles],
   );
   const [selectedId, setSelectedId] = useState<number | null>(null);
-  // 官方档（Aiming Cookie 官方）是常驻内置条目：不依赖用户档案存在，永远置顶可选。
   const [officialSelected, setOfficialSelected] = useState(false);
   const relayArchive = useMemo(
     () => profiles.find((profile) => isOfficialRelayProfile(profile)) ?? null,
@@ -225,22 +208,15 @@ export function ProviderSettingsSection({
   const [nameDraft, setNameDraft] = useState<string | null>(null);
   const [baseUrlDraft, setBaseUrlDraft] = useState<string | null>(null);
   const [credentialDraft, setCredentialDraft] = useState("");
-  // Key 掩码行编辑态（点点 0912：点 Key 文字进入粘贴，回车/失焦即存，Esc 取消）。
   const [keyEditing, setKeyEditing] = useState(false);
-  // 眼睛的「显示 Key」（点点 0912 拍板）：点眼睛拉取存档明文切换显示。
   const [revealedKey, setRevealedKey] = useState<{ id: number; key: string } | null>(null);
   const [testingConnection, setTestingConnection] = useState(false);
   const [lastTest, setLastTest] = useState<{ passed: boolean; message: string } | null>(null);
-  // 会员档（aiming-cookie-relay）账号视图（WP-C）：登录 + 会员态。
-  // 旧的「会员计划 / API 计费」二选与余额查询已退役——额度只以百分比由
-  // `/api/me` 下发（契约 §7.1-8），key 对用户不可见。
   const [memberMe, setMemberMe] = useState<MemberMe | null>(memberMeCache);
   const [memberBusy, setMemberBusy] = useState(false);
-  // 已存自定义档详情的模型发现（点「获取模型」后才有内容；内置档走目录刷新）。
   const [detailModels, setDetailModels] = useState<
     { phase: "idle" | "loading" | "ready" | "error"; models: string[]; message: string | null }
   >({ phase: "idle", models: [], message: null });
-  // 内置档详情「获取模型」：重新拉取 sidecar 目录快照。
   const [detailCatalogReload, setDetailCatalogReload] = useState<ProviderCatalogV1 | null>(null);
   const [detailCatalogReloading, setDetailCatalogReloading] = useState(false);
 
@@ -252,29 +228,21 @@ export function ProviderSettingsSection({
         setMemberMe(next);
       })
       .catch(() => {
-        // 静默失败：保留现有（缓存的）展示，不打断详情区。
       });
   };
 
-  // 打开会员档详情即静默刷新一次会员态（0927 点点：每次都刷新，数据就地
-  // 更新；展示层用模块级缓存兜底，刷新期间不清空内容）。
   useEffect(() => {
     if (!officialSelected) return;
     loadMemberMe();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [officialSelected]);
 
-  // 登录 deep-link 成功后 AppShell 跳 /settings?provider=official#llm-provider：
-  // 挂载时认领 query 参数，直接打开官方档详情（验证闸试用块的收口页）。
-  // 选屏由 SettingsWorkspace 既有的 hash 深链负责。
   useEffect(() => {
     if (new URLSearchParams(window.location.search).get("provider") === "official") {
       setOfficialSelected(true);
     }
   }, []);
 
-  // 会员态广播（登录换票成功 / 退出 / 试用上报后的刷新）：官方档详情的会员
-  // 视图与试用块跟上服务端账本，不必重开设置页。
   useEffect(() => {
     const onChanged = () => loadMemberMe();
     window.addEventListener(MEMBER_STATE_CHANGED_EVENT, onChanged);
@@ -282,7 +250,6 @@ export function ProviderSettingsSection({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /** 设置页内的会员登录（①a 同链路）：起 device_code → 系统浏览器 → deep-link 回来刷新。 */
   const startMemberLoginFromSettings = () => {
     if (memberBusy) return;
     setMemberBusy(true);
@@ -299,7 +266,6 @@ export function ProviderSettingsSection({
       .finally(() => setMemberBusy(false));
   };
 
-  /** 外链统一出口（桌面端走 opener，浏览器预览新标签）。 */
   const openExternalUrl = (url: string) => {
     void import("@/lib/desktop").then(({ openExternalUrl: open }) => open(url));
   };
@@ -317,8 +283,6 @@ export function ProviderSettingsSection({
       .finally(() => setMemberBusy(false));
   };
 
-  /** 已存自定义档「获取模型」：只传 profile_id，key 留在 sidecar 就地发现并
-   *  更新存档列表（点点 0912 拍板）；成功后刷新投影，下次直接显示。 */
   const loadDetailModels = (profile: ProviderProfile) => {
     setDetailModels({ phase: "loading", models: [], message: null });
     void listStoredCustomProviderModels(profile.id)
@@ -331,18 +295,15 @@ export function ProviderSettingsSection({
       .catch(() => setDetailModels({ phase: "error", models: [], message: t("settings.provider.discoveryFailed") }));
   };
 
-  // ── 添加向导状态（模态两步：①选类型 ②名称与凭据 + 测试/完成） ──
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardStep, setWizardStep] = useState<WizardStep>(1);
   const [wizardDraft, setWizardDraft] = useState<WizardDraft>(emptyWizardDraft);
   const [wizardShowKey, setWizardShowKey] = useState(false);
   const [wizardCheck, setWizardCheck] = useState<DraftCheck>({ phase: "idle" });
   const wizardCheckAbort = useRef<AbortController | null>(null);
-  // 内置类型「获取模型」：从 sidecar 重新拉取目录（覆盖父级传入的快照）。
   const [wizardCatalogReload, setWizardCatalogReload] = useState<ProviderCatalogV1 | null>(null);
   const [wizardCatalogReloading, setWizardCatalogReloading] = useState(false);
 
-  // ── OAuth 授权流程（已有档，先保存后授权） ───────────────────
   const [authOperation, setAuthOperation] = useState<ProviderAuthOperation | null>(null);
   const [authProfileId, setAuthProfileId] = useState<number | null>(null);
   const [authPromptValue, setAuthPromptValue] = useState("");
@@ -352,7 +313,6 @@ export function ProviderSettingsSection({
   const wizardCustom = isWizardCustom(wizardDraft.typeId);
   const wizardCatalogSource = wizardCatalogReload ?? catalog;
   const wizardCatalogEntry = wizardCustom ? undefined : wizardCatalogProvider(wizardCatalogSource, wizardDraft.typeId);
-  // 第 1 步类型卡：catalog 派生完整目录 + 自定义兜底（点点 0911 线框拍板）。
   const wizardTypeList = useMemo(() => wizardTypeOptions(wizardCatalogSource), [wizardCatalogSource]);
   const wizardFingerprint = wizardCheckFingerprint(wizardDraft);
   const wizardCheckingNow = wizardCheck.phase === "checking" && wizardCheck.fingerprint === wizardFingerprint;
@@ -361,8 +321,6 @@ export function ProviderSettingsSection({
     && wizardCheck.fingerprint === wizardFingerprint;
 
   const customDiscovery = useCustomModelDiscovery({
-    // 模型列表在测试成功后才获取/展示（点点 0911 拍板）；协议确认结论
-    // customKind 由端点+Key 派生，不参与连通指纹（否则确认即解锁死循环）。
     baseUrl: wizardDraft.baseUrl,
     apiKey: wizardDraft.apiKey,
     enabled: wizardOpen && wizardCustom && wizardVerified,
@@ -377,15 +335,9 @@ export function ProviderSettingsSection({
   } = customDiscovery;
 
   const selectedCustomModel = customModels.find((model) => model.model_id === wizardDraft.modelId);
-  // 内置目录带 reasoning 元数据：仅当选中的模型确认支持推理时，向导才露出
-  // 思考力度旋钮。自定义 Provider 的发现结果没有该元数据，保持未设置（默认）。
-  // 1003：同一次 find 顺带取模型真支持档位表，下拉按它渲染（与 composer
-  // 力度菜单同源同行为）；旧 sidecar 无此字段回落全五档。
   const wizardSelectedCatalogModel = wizardCatalogEntry?.models.find((model) => model.model_id === wizardDraft.modelId);
   const wizardModelIsReasoning = !wizardCustom && wizardSelectedCatalogModel?.reasoning === true;
   const wizardModelEfforts = wizardSelectedCatalogModel?.reasoning_efforts;
-  // 「测试」与「完成」各用一份候选 payload：测试走免模型连通探测（内置不选
-  // 模型也能先测连），完成时校验并写入带模型的完整档案。
   const wizardProbePayload: ProviderProfileCreate | null = buildWizardProbePayload(wizardDraft, {
     isCustom: wizardCustom,
     customKind,
@@ -406,7 +358,6 @@ export function ProviderSettingsSection({
     profiles.map((profile) => profile.name),
   );
 
-  // 表单任何变动都会改变指纹：中止在途检查，回到未验证态并锁住完成。
   useEffect(() => {
     if (wizardCheck.phase === "checking" && wizardCheck.fingerprint !== wizardFingerprint) {
       wizardCheckAbort.current?.abort();
@@ -432,7 +383,6 @@ export function ProviderSettingsSection({
 
   const wizardSetDraft = (patch: Partial<WizardDraft>) => {
     if (patch.typeId !== undefined || patch.baseUrl !== undefined || patch.apiKey !== undefined) {
-      // 类型切换 / 自定义端点与 key 变动会令协议探测与检查结论失效。
       customDiscovery.reset();
       setWizardCheck({ phase: "idle" });
     }
@@ -441,10 +391,9 @@ export function ProviderSettingsSection({
 
   const runWizardCheck = async () => {
     if (wizardCheckingNow) {
-      wizardCheckAbort.current?.abort(); // 再次点击即取消，不阻塞离开向导。
+      wizardCheckAbort.current?.abort();
       return;
     }
-    // 冻结本次检查对应的探测候选与指纹：期间端点/Key 再变，结论也不解锁完成。
     const payload = wizardProbePayload;
     const fingerprint = wizardFingerprint;
     if (!payload || !fingerprint) return;
@@ -485,7 +434,6 @@ export function ProviderSettingsSection({
     setWizardDraft((current) => ({ ...current, apiKey: "" }));
     setWizardCheck({ phase: "idle" });
     setWizardOpen(false);
-    // 模型发现存档播种（点点 0912 拍板）：新档立即可见模型列表，无需再点获取。
     if (isCustomProviderKind(created.kind)) {
       void listStoredCustomProviderModels(created.id).catch(() => undefined);
     }
@@ -494,7 +442,6 @@ export function ProviderSettingsSection({
 
   const reloadWizardCatalog = () => {
     setWizardCatalogReloading(true);
-    // ⟳ 走强制刷新端点：内置档名单实时问上游 /models（发现层落盘后合并返回）。
     void refreshProviderCatalog()
       .then((next) => setWizardCatalogReload(next))
       .catch(() => notify(t("settings.provider.catalogRefreshFailed")))
@@ -521,7 +468,6 @@ export function ProviderSettingsSection({
       setLastTest({ passed: status.status === "ready", message: t("settings.provider.testResult", { name: profile.name, message: status.message }) });
       await refresh(true);
     } catch {
-      // 测连失败只标错误，不删档案。
       setLastTest({ passed: false, message: t("settings.provider.testFailed", { name: profile.name }) });
     } finally {
       setTestingConnection(false);
@@ -533,7 +479,6 @@ export function ProviderSettingsSection({
     setNameDraft(null);
     if (!nextName || nextName === profile.name) return;
     try {
-      // PUT 是整档更新；请求体不带新 api_key 时 sidecar 保留现有 credential。
       await updateProviderProfile(profile.id, {
         name: nextName,
         kind: profile.kind,
@@ -552,12 +497,10 @@ export function ProviderSettingsSection({
     }
   };
 
-  /** 自定义档 Base URL 编辑（线框：Base URL 行自定义可编辑，内置只读端点）。 */
   const saveBaseUrl = async (profile: ProviderProfile) => {
     const nextBaseUrl = baseUrlDraft?.trim();
     if (!nextBaseUrl || nextBaseUrl === (profile.base_url ?? "")) return;
     try {
-      // PUT 是整档更新；不带新 api_key 时 sidecar 保留现有 credential。
       await updateProviderProfile(profile.id, {
         name: profile.name,
         kind: profile.kind,
@@ -585,8 +528,6 @@ export function ProviderSettingsSection({
     try {
       if (profile.id < 0) {
         await createProviderProfile({
-          // i18n 批 4（文案入库边界，同 onboarding customProviderName 拍板）：
-          // 档案名在创建时按当前 locale 定型入库，切语言不改已存档案名。
           name: t("settings.provider.officialArchiveName"),
           kind: "builtin",
           provider_id: OFFICIAL_RELAY_PROVIDER_ID,
@@ -647,8 +588,6 @@ export function ProviderSettingsSection({
     }
   };
 
-  // OAuth 授权轮询：非终态时 900ms 后读取一次操作状态。服务端 retry_at
-  // 提供网络连续失败后的轮询倒计时，手动重试入口可提前唤醒 provider 轮询。
   useEffect(() => {
     const retryAt = authOperation?.retry_at;
     if (!retryAt) {
@@ -661,32 +600,25 @@ export function ProviderSettingsSection({
     return () => window.clearInterval(timer);
   }, [authOperation?.retry_at]);
 
-  // 一次瞬态网络失败不能停摆（鲁棒性审计 P1-14）：catch 里除 toast 外
-  // 自增 authPollTick 重排 effect——否则 state 不变、effect 不重跑，状态条永远停在「授权运行中」。
-  // 停止条件由操作自身终态兜底（服务端超时回 timed_out 终态），不会无限轮询。
   useEffect(() => {
-    if (!authOperation || isAuthTerminal(authOperation)) return;
+    if (!authOperation || authProfileId === null || isAuthTerminal(authOperation)) return;
     const timer = window.setTimeout(() => {
-      void getProviderAuthOperation(authOperation.id)
-        .then(async (next) => {
-          setAuthOperation(next);
-          if (next.status === "succeeded") {
-            setAuthCountdown(0);
-            if (authProfileId !== null) {
-              await takeProviderAuthResult(authProfileId, next.id);
-            }
-            notify(t("settings.provider.authSucceededTest"));
-            await refresh(true);
-          }
-        })
-        .catch(() => {
+      void pollProviderAuthOperation({
+        getOperation: () => getProviderAuthOperation(authOperation.id),
+        setOperation: setAuthOperation,
+        profileId: authProfileId,
+        takeResult: takeProviderAuthResult,
+        onSaved: onAuthorizedProfile,
+        clearCountdown: () => setAuthCountdown(0),
+        onSuccess: () => notify(t("settings.provider.authSucceededTest")),
+        onFailure: (operation) => {
           notify(t("settings.provider.authUnreadable"));
-          // 瞬态失败也要排下一拍：状态不变时 effect 不会重跑（P1-14 停摆根因）。
-          setAuthPollTick((tick) => tick + 1);
-        });
+          if (operation === null) setAuthPollTick((tick) => tick + 1);
+        },
+      });
     }, 900);
     return () => window.clearTimeout(timer);
-  }, [authOperation, authProfileId, notify, refresh, authPollTick]);
+  }, [authOperation, authProfileId, notify, onAuthorizedProfile, authPollTick, t]);
 
   const selectedAuthModes = officialSelected
     ? catalog?.providers.find((provider) => provider.provider_id === OFFICIAL_RELAY_PROVIDER_ID)?.auth_modes
@@ -703,15 +635,10 @@ export function ProviderSettingsSection({
     ? previewCustomRequestUrl(customKind, wizardDraft.baseUrl)
     : previewBuiltinRequestUrl(wizardCatalogSource, wizardDraft.typeId);
 
-  // 0911 点点：官方档常驻置顶，未连接（无档案）也可选中查看详情（登录/填 Key）。
-  // 无存档时用合成档案渲染完整官方详情（0912 线框：官方档永远有详情）。
   const detail = officialSelected ? (relayArchive ?? syntheticOfficialProfile()) : selectedProfile;
-  // AC 验证闸试用态（与 MemberCenter 同源：/me 的 trial 字段宽松解析）。
   const trial = memberMe ? parseTrialState(memberMe) : null;
   const lastKeeper = profiles.length <= 1;
-  // 官方档（线框 B 形态）：无 Base URL/API Key 常规连接行，走计费/套餐模板。
   const officialDetail = officialSelected || (detail ? isOfficialRelayProfile(detail) : false);
-  // 内置档详情「获取模型」刷新后的目录快照优先于父级传入的快照。
   const detailCatalogSource = detailCatalogReload ?? catalog;
   const detailCatalogEntry = officialSelected
     ? detailCatalogSource?.providers.find((provider) => provider.provider_id === OFFICIAL_RELAY_PROVIDER_ID)
@@ -722,15 +649,12 @@ export function ProviderSettingsSection({
   const reloadDetailCatalog = () => {
     if (!detail || isCustomProviderKind(detail.kind)) return;
     setDetailCatalogReloading(true);
-    // ⟳ 走强制刷新端点：内置档名单实时问上游 /models（发现层落盘后合并返回）。
     void refreshProviderCatalog()
       .then((next) => setDetailCatalogReload(next))
       .catch(() => notify(t("settings.provider.catalogRefreshFailed")))
       .finally(() => setDetailCatalogReloading(false));
   };
 
-  // Key 掩码行（0912 拍板两段语义）：眼睛=显示/隐藏存档明文 Key；点 Key 文字
-  // =进入粘贴编辑（回车/失焦即存、Esc 取消）。非 api_key 档回退只读掩码文本。
   const renderKeyMaskRow = (profile: ProviderProfile) => {
     if (!selectedAuthModes.includes("api_key")) {
       return <span className="task6-mono">{profile.credential_configured ? "••••••••" : t("settings.provider.stateUnconfigured")}</span>;
@@ -794,10 +718,8 @@ export function ProviderSettingsSection({
         <Loading>{t("settings.provider.loadingSettings")}</Loading>
       ) : (
         <div className="task6-provider-master">
-          {/* 0912 线框拍板：列表与详情是两张自包含卡，不再共裹一块大板。 */}
           <Panel className="task6-provider-list-card">
             <div aria-label={t("settings.provider.listAria")} className="task6-provider-list">
-            {/* 官方档常驻置顶（0911 点点）：未连接也在首位；连接状态来自自动测活。 */}
             <button
               aria-current={officialSelected || undefined}
               className="task6-provider-list-item"
@@ -826,7 +748,6 @@ export function ProviderSettingsSection({
                 data-unconfigured={!relayArchive || undefined}
               />
             </button>
-            {/* 官方存档由置顶行承载，不再重复渲染用户档案行（0912 去重）。 */}
             {profiles.filter((profile) => !isOfficialRelayProfile(profile)).map((profile) => (
               <button
                 aria-current={!officialSelected && detail?.id === profile.id ? "true" : undefined}
@@ -850,7 +771,6 @@ export function ProviderSettingsSection({
                   <span className="task6-provider-list-name">{profile.name}</span>
                   <span className="task6-provider-list-type">{isCustomProviderKind(profile.kind) ? t("settings.provider.custom") : t("settings.provider.builtin")}</span>
                 </span>
-                {/* 行尾绿点＝连接正常，红点＝探测不通（线框；数据来自自动测活）。 */}
                 <span aria-hidden="true" className="task6-provider-dot" data-ready={profile.status === "ready"} />
               </button>
             ))}
@@ -874,14 +794,11 @@ export function ProviderSettingsSection({
                     <div className="task6-provider-head">
                       <span className="task6-provider-name-plain">{t("member.provider.relayLabel")}</span>
                       <span className="task6-provider-head-gap" />
-                      {/* 设为当前收进卡右上角 ghost 小钮（点点 0912 拍板 b）。 */}
                       {relayArchive && !relayArchive.is_default ? (
                         <Button disabled={switchingProvider} onClick={() => void makeActive(relayArchive.id)} size="compact" variant="ghost">{t("settings.provider.makeActive")}</Button>
                       ) : null}
                     </div>
 
-                    {/* 会员专属模板（WP-C）：套餐 / 余量 / 登录与退出。不显示
-                        Base URL、API key，也没有任何余额金额——额度只出百分比。 */}
                     {memberMe ? (
                       <>
                         <div className="task6-provider-plan" data-member="true">
@@ -898,10 +815,6 @@ export function ProviderSettingsSection({
                               : t("settings.provider.noSubscription")}
                           </p>
                         </div>
-                        {/* AC 验证闸试用块（点点 0926：官方档详情也要把免费额度
-                            说清）：未订阅且 /me 带 trial 态才渲染——试用中=剩余
-                            次数+说明+去跑一局；已验证=可订阅+订阅入口。已订阅
-                            （会员视图不变）与无试用态都不渲染。 */}
                         {!memberMe.member && trial ? (
                           trial.verified ? (
                             <div className="task6-provider-plan" data-member="true" data-trial-verified="true">
@@ -987,7 +900,6 @@ export function ProviderSettingsSection({
                       {nameDraft === null ? (
                         isCustomProviderKind(detail.kind) ? (
                           <>
-                            {/* 0912 点点拍板：只有自定义档允许改名（铅笔图标）；内置档名字只读。 */}
                             <button
                               className="task6-provider-name-edit"
                               onClick={() => setNameDraft(detail.name)}
@@ -1025,9 +937,7 @@ export function ProviderSettingsSection({
                       )}
                       <span className="task6-provider-chip">{isCustomProviderKind(detail.kind) ? t("settings.provider.customProtocolChip") : t("settings.provider.builtin")}</span>
                       <span className="task6-provider-head-gap" />
-                      {/* 设为当前收进卡右上角 ghost 小钮（点点 0912 拍板 b），垃圾桶左侧。 */}
                       {!detail.is_default ? <Button disabled={switchingProvider} onClick={() => void makeActive(detail.id)} size="compact" variant="ghost">{t("settings.provider.makeActive")}</Button> : null}
-                      {/* 删除档案收进标题行垃圾桶图标（线框），确认弹窗与保留门槛不变。 */}
                       <button
                         aria-label={t("settings.provider.deleteAria")}
                         className="task6-provider-mask-btn"
@@ -1056,15 +966,12 @@ export function ProviderSettingsSection({
                             <FieldControl
                               aria-label={t("settings.provider.baseUrlAria")}
                               autoComplete="off"
-                              /* 点点 0912 拍板：行内保存钮退役，失焦/回车即存（未变更时是空操作）。 */
                               onBlur={() => void saveBaseUrl(detail)}
                               onChange={(event) => setBaseUrlDraft(event.target.value)}
                               onKeyDown={(event) => { if (event.key === "Enter") void saveBaseUrl(detail); }}
                               value={baseUrlDraft ?? detail.base_url ?? ""}
                             />
                           ) : (
-                            /* 0912 点点拍板：内置端点不可改，但用禁用输入框兜住同样几何，
-                                切换自定义档时内容不再位移。 */
                             <FieldControl
                               aria-label={t("settings.provider.baseUrlBuiltinAria")}
                               className="task6-provider-baseurl-readonly"
@@ -1082,9 +989,6 @@ export function ProviderSettingsSection({
                       </div>
                     </dl>
 
-                    {/* 模型列表（0912 线框补齐）：内置=目录只读行+⟳刷新；
-                        自定义=存档列表直接显示（点点 0912 拍板：先存一份），
-                        「获取模型」只做更新。 */}
                     <div className="task6-provider-models">
                       <div className="task6-provider-models-title">{t("settings.provider.modelsListTitle")}</div>
                       {isCustomProviderKind(detail.kind) ? (
@@ -1337,13 +1241,9 @@ export function ProviderSettingsSection({
               <p className="task6-muted">{t("settings.provider.wizardModelsAfterTest")}</p>
             )}
             {wizardModelIsReasoning ? (() => {
-              // 档位按模型真支持渲染；旧 sidecar 无 reasoning_efforts 回落全量。
               const effortChoices = wizardModelEfforts
                 ? WIZARD_EFFORT_OPTIONS.filter((option) => wizardModelEfforts.includes(option.value))
                 : WIZARD_EFFORT_OPTIONS;
-              // 编辑存量档案时已存档位可能不在支持表内（pi 运行时仍 clamp 兜底）：
-              // 保留显示防止 select 无 matching option 悄悄显示成「默认」的假
-              // 一致；用户改选其他档即自然消失。
               const storedExtra = wizardDraft.reasoningEffort && !effortChoices.some((option) => option.value === wizardDraft.reasoningEffort)
                 ? WIZARD_EFFORT_OPTIONS.find((option) => option.value === wizardDraft.reasoningEffort) ?? { value: wizardDraft.reasoningEffort, label: "coach.effort.default" as MessageKey }
                 : null;

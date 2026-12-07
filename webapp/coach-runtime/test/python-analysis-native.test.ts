@@ -1,20 +1,21 @@
 import assert from "node:assert/strict";
 import http from "node:http";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-// DATA_ROOT must be set before python-analysis.ts reads the config file.
 process.env.DATA_ROOT = mkdtempSync(join(tmpdir(), "coach-python-analysis-"));
 process.env.AIMING_COOKIE_ANALYSIS_POLL_INTERVAL_MS = "10";
-// [fix 2026-10-04] pending 语义用例需要短等待预算（默认 120s 不可测）。
 process.env.AIMING_COOKIE_ANALYSIS_TIMEOUT_MS = "120";
+process.env.AIMING_COOKIE_ANALYSIS_OVERVIEW_WAIT_TIMEOUT_MS = "100";
+process.env.AIMING_COOKIE_ANALYSIS_OVERVIEW_WAIT_INTERVAL_MS = "5";
 
 const { executeNativePythonAnalysis, isNativePythonAnalysisCommand } = await import(
   "../src/python-analysis.ts"
 );
 const { createProductCommandTool } = await import("../src/product-command-tools.ts");
+const { subscribeAnalysisReads } = await import("../src/fs-tools.ts");
 
 function writeConfig(baseUrl: string): void {
   mkdirSync(process.env.DATA_ROOT!, { recursive: true });
@@ -29,16 +30,12 @@ function removeConfig(): void {
   rmSync(join(process.env.DATA_ROOT!, "desktop-runtime.json"), { force: true });
 }
 
-// The Python worker writes analyses/{session_id}/overview.json; the command
-// waits for it after the session reaches done, so tests pre-create it.
 function writeOverview(sessionId: number): void {
   const dir = join(process.env.DATA_ROOT!, "analyses", String(sessionId));
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "overview.json"), JSON.stringify({ status: "done" }), "utf-8");
 }
 
-// Backend session records (sessions/{id}.json) hold kovaak_run_id/status/result —
-// the [fix 2026-10-04] D rerun-entry gate reads them locally.
 function writeSession(sessionId: number, data: Record<string, unknown>): void {
   const dir = join(process.env.DATA_ROOT!, "sessions");
   mkdirSync(dir, { recursive: true });
@@ -114,6 +111,7 @@ test("analysis.create_from_run triggers Python and returns the completed session
       session_id: 42,
       analysis_ref: "analysis:42",
       status: "done",
+      overview_ready: true,
     });
     assert.equal(requests.length, 1);
     const post = requests[0];
@@ -121,6 +119,82 @@ test("analysis.create_from_run triggers Python and returns the completed session
     assert.equal(post.headers["idempotency-key"], "idem-key");
     assert.deepEqual(post.body, {});
   } finally {
+    await closeServer(server);
+  }
+});
+
+test("a done analysis waits for a readable overview before becoming a discussion subject", async () => {
+  const sessionId = 48;
+  const analysisReads: Array<[number, boolean]> = [];
+  const unsubscribe = subscribeAnalysisReads((id, subject) => analysisReads.push([id, subject]));
+  const server = await startMockServer([
+    {
+      match: (method, url) => method === "POST" && url === "/api/kovaak-runs/7/analyze",
+      handler: (_req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ session_id: sessionId }));
+      },
+    },
+    {
+      match: (method, url) => method === "GET" && url === `/api/sessions/${sessionId}`,
+      handler: (_req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "done" }));
+      },
+    },
+  ]);
+  writeConfig(serverBaseUrl(server));
+  const artifact = setTimeout(() => writeOverview(sessionId), 25);
+  try {
+    const result = await executeNativePythonAnalysis(
+      "analysis.create_from_run", { run_ref: "run:7" }, "owner-a", "idem-key-delayed-overview",
+    );
+    assert.equal(result.result?.status, "done");
+    assert.equal(result.result?.overview_ready, true);
+    assert.equal(JSON.parse(readFileSync(join(process.env.DATA_ROOT!, "analyses", String(sessionId), "overview.json"), "utf8")).status, "done");
+    assert.deepEqual(analysisReads, [[sessionId, true]]);
+  } finally {
+    clearTimeout(artifact);
+    unsubscribe();
+    await closeServer(server);
+  }
+});
+
+test("a done analysis with no readable overview returns not-ready without attaching a subject", async () => {
+  const sessionId = 49;
+  const analysisReads: Array<[number, boolean]> = [];
+  const unsubscribe = subscribeAnalysisReads((id, subject) => analysisReads.push([id, subject]));
+  const server = await startMockServer([
+    {
+      match: (method, url) => method === "POST" && url === "/api/kovaak-runs/7/analyze",
+      handler: (_req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ session_id: sessionId }));
+      },
+    },
+    {
+      match: (method, url) => method === "GET" && url === `/api/sessions/${sessionId}`,
+      handler: (_req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "done" }));
+      },
+    },
+  ]);
+  writeConfig(serverBaseUrl(server));
+  try {
+    const result = await executeNativePythonAnalysis(
+      "analysis.create_from_run", { run_ref: "run:7" }, "owner-a", "idem-key-missing-overview",
+    );
+    assert.equal(result.status, "succeeded");
+    assert.equal(result.result?.status, "pending");
+    assert.equal(result.result?.analysis_status, "done");
+    assert.equal(result.result?.overview_ready, false);
+    assert.equal(result.result?.task_phase, "publishing_overview");
+    assert.match(result.result?.guidance ?? "", /尚未就绪/);
+    assert.equal(existsSync(join(process.env.DATA_ROOT!, "analyses", String(sessionId), "overview.json")), false);
+    assert.deepEqual(analysisReads, []);
+  } finally {
+    unsubscribe();
     await closeServer(server);
   }
 });
@@ -158,8 +232,6 @@ test("analysis.create_from_run polls until the worker finishes", async () => {
   }
 });
 
-// [fix 2026-10-04] 等待超时 ≠ 失败：返回 succeeded + result.status="pending"，
-// 带阶段事实与转告指引，分析仍在 Python 侧后台继续。
 test("analysis.create_from_run returns pending with phase facts when the wait times out", async () => {
   const startedAt = new Date(Date.now() - 90_000).toISOString();
   const server = await startMockServer([
@@ -201,7 +273,6 @@ test("analysis.create_from_run returns pending with phase facts when the wait ti
   }
 });
 
-// [fix 2026-10-04] 场景类型修正后的显式重跑：force 必须透传到 Python 侧。
 test("analysis.create_from_run forwards force to the Python backend", async () => {
   const bodies: unknown[] = [];
   const server = await startMockServer([
@@ -238,10 +309,6 @@ test("analysis.create_from_run forwards force to the Python backend", async () =
   }
 });
 
-// [fix 2026-10-04] D：done 但有残缺（deterministic.limitations 非空）的 run，
-// 复用既有 done 分析时结果里暴露 force 重跑入口。[2026-10-07] 返回面收敛：
-// 机器码 limitations 只进 [analysis-diagnostics] 诊断日志，payload 只带纯
-// 指令式 guidance（不提残缺/limitations/旁车）。
 test("analysis.create_from_run surfaces a force rerun entry when reusing a degraded done analysis", async () => {
   writeSession(61, {
     id: 61,
@@ -254,7 +321,7 @@ test("analysis.create_from_run surfaces a force rerun entry when reusing a degra
       match: (method, url) => method === "POST" && url === "/api/kovaak-runs/9/analyze",
       handler: (_req, res) => {
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ session_id: 61 }));   // 复用既有 done
+        res.end(JSON.stringify({ session_id: 61 }));
       },
     },
     {
@@ -279,16 +346,15 @@ test("analysis.create_from_run surfaces a force rerun entry when reusing a degra
     assert.equal(result.status, "succeeded");
     assert.equal(result.result?.status, "done");
     assert.equal(result.result?.rerun_available, true);
-    // 机器码不再进入工具返回 payload，等量信息走诊断日志。
     assert.equal(result.result?.limitations, undefined);
     assert.deepEqual(Object.keys(result.result ?? {}).sort(), [
       "analysis_ref",
       "guidance",
+      "overview_ready",
       "rerun_available",
       "session_id",
       "status",
     ]);
-    // guidance 是纯指令式：只讲操作，不描述数据完整度状态。
     assert.match(result.result?.guidance ?? "", /直接按现有结果讲解/);
     assert.match(result.result?.guidance ?? "", /force: true/);
     assert.match(result.result?.guidance ?? "", /不要向用户解释/);
@@ -304,7 +370,6 @@ test("analysis.create_from_run surfaces a force rerun entry when reusing a degra
   }
 });
 
-// [fix 2026-10-04] D：done 分析残缺为空 ⇒ 不提供 force 入口，维持现状文案。
 test("analysis.create_from_run keeps the plain done result when the reused analysis has no limitations", async () => {
   writeSession(62, {
     id: 62,
@@ -339,14 +404,13 @@ test("analysis.create_from_run keeps the plain done result when the reused analy
       session_id: 62,
       analysis_ref: "analysis:62",
       status: "done",
+      overview_ready: true,
     });
   } finally {
     await closeServer(server);
   }
 });
 
-// [fix 2026-10-04] D：新建 session（非复用）时不出现重跑入口——即便该 run
-// 另有带残缺的旧 done 分析。
 test("analysis.create_from_run omits the rerun entry when a new session is created", async () => {
   writeSession(63, {
     id: 63,
@@ -359,7 +423,7 @@ test("analysis.create_from_run omits the rerun entry when a new session is creat
       match: (method, url) => method === "POST" && url === "/api/kovaak-runs/9/analyze",
       handler: (_req, res) => {
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ session_id: 64 }));   // 全新 session
+        res.end(JSON.stringify({ session_id: 64 }));
       },
     },
     {
@@ -382,6 +446,7 @@ test("analysis.create_from_run omits the rerun entry when a new session is creat
       session_id: 64,
       analysis_ref: "analysis:64",
       status: "done",
+      overview_ready: true,
     });
   } finally {
     await closeServer(server);
@@ -475,14 +540,12 @@ test("tool dispatches analysis.create_from_run natively when no bridge exists", 
   assert.equal(parsed.warning_or_error?.code, "python_backend_unavailable");
 });
 
-// ── [2026-10-04] Coach 判断制 ──────────────────────────────────────────────
 
 const {
   executeNativeScenarioEvidence,
   isNativeScenarioEvidenceCommand,
 } = await import("../src/python-analysis.ts");
 
-// 第二段：显式家族判断与依据原样转发到 Python 创建接口。
 test("analysis.create_from_run forwards aim_family and classification_basis", async () => {
   const bodies: unknown[] = [];
   const server = await startMockServer([
@@ -528,7 +591,6 @@ test("analysis.create_from_run forwards aim_family and classification_basis", as
   }
 });
 
-// 第一段：只读证据包命令（GET，不入队不开跑）。
 test("analysis.scenario_evidence fetches the read-only evidence bundle", async () => {
   let evidenceRequested = false;
   const server = await startMockServer([

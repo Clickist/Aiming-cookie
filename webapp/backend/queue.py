@@ -29,9 +29,11 @@ from .contracts import (
 )
 from . import file_store, history_trends
 from .read_models import build_record_presentation_label
+from .source_requirements import REPLAY_ONLY_MODES
 from .workspace import (
     copy_path_to_path,
     remove_session_workspace,
+    resolve_managed_session_video,
     session_dir,
     workspace_size_bytes,
 )
@@ -41,8 +43,6 @@ log = logging.getLogger(__name__)
 _LEGACY_RESULT_KEYS = frozenset(
     {"diagnosis", "figures", "narration", "notes", "timeline"},
 )
-# telemetry_multimodal：外部遥测首选档。本切片只完成 tier 选择与全链路流动，
-# 执行语义与 multimodal 等价（同一条 CV 路径），producer 切换在后续切片。
 _INPUT_MODES = frozenset({"input_native", "multimodal", "video_fallback", "telemetry_multimodal"})
 
 _QUEUE_LOCK = asyncio.Lock()
@@ -51,12 +51,6 @@ _COUNTER_PATH = "sessions/_counter.json"
 _ONBOARDING_PATH = "config/onboarding.json"
 _ANALYSES_TOMBSTONES = "sessions/_deletion_tombstones.json"
 
-# sessions/ 的内存派生缓存（可随时从文件全量重建，不是第二事实源——见
-# ARCHITECTURE §4.1「JSON 文件是唯一事实源，不与任何第二份数据库双写」）。
-# 条目不含 result：单文件含完整结果可达数百 KB，全量驻留内存会随历史无限增长；
-# 轮询热路径（claim_next / list_sessions）只需要的派生小字段随条目一起缓存。
-# 一致性：所有写入经 _save_session 落盘后同步更新缓存；扫描时按 (mtime_ns, size)
-# 指纹校验，不匹配即单文件重读（覆盖测试直写、其他进程写入），文件消失即驱逐。
 _SESSION_CACHE: dict[int, tuple[tuple[int, int], dict]] = {}
 
 
@@ -86,7 +80,6 @@ class SessionNotDeletable(Exception):
         self.message = message
 
 
-# ---- timestamp helpers ----
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -126,7 +119,6 @@ def _lease_expiry() -> str:
     return (base + timedelta(seconds=LEASE_TTL_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-# ---- session file I/O ----
 
 def _session_path(session_id: int) -> str:
     return f"{_SESSIONS_DIR}/{session_id}.json"
@@ -135,7 +127,6 @@ def _session_path(session_id: int) -> str:
 def _next_session_id() -> int:
     data = file_store.read_json(_COUNTER_PATH)
     if data is None:
-        # Scan existing session files for the max id
         max_id = 0
         for p in file_store.list_dir(_SESSIONS_DIR, "*.json"):
             try:
@@ -229,7 +220,6 @@ def _all_sessions(user_id: str | None = None) -> list[dict]:
         seen_ids.add(session_id)
         entry = cached[1]
         if user_id is None or entry.get("user_id") == user_id:
-            # 浅拷贝：调用方（如 claim_next）会就地改顶层字段，不能污染缓存。
             sessions.append(dict(entry))
     for stale_id in [sid for sid in _SESSION_CACHE if sid not in seen_ids]:
         _SESSION_CACHE.pop(stale_id, None)
@@ -272,7 +262,6 @@ def _coerce_or_normalize_v1_read(
         return out
 
 
-# ---- public API ----
 
 async def enqueue(
     user_id: str, video_path: str, csv_path: str,
@@ -341,15 +330,11 @@ async def enqueue(
             "attempt_number": 1,
             "task_state": initial_task_state,
             "task_phase": None,
-            # [fix 2026-10-04] 阶段起点：expire_stalled_analyses 按它判「本阶段
-            # 多久没前进」；缺省回退 started_at（老会话无此字段仍可清扫）。
             "phase_started_at": None,
             "failure_domain": None,
             "partial_outcome": None,
             "calibration_request": calibration_request,
             "calibration_snapshot": None,
-            # B3 i18n：提交时 locale 随 job 落盘；worker 生成诊断/时间轴文案
-            # 按此 locale（结果语言 = 生成时语言，读侧不回翻）。
             "locale": locale,
         }
         _save_session(session)
@@ -378,7 +363,6 @@ async def claim_next(worker_id: str) -> Optional[dict]:
         ]
         if not candidates:
             return None
-        # FIFO: pick the oldest queued job (created_at, then id ascending).
         candidate = min(candidates, key=lambda s: (s.get("created_at", ""), s.get("id", 0)))
         if not isinstance(candidate.get("input_snapshot"), dict):
             candidate["input_snapshot"] = None
@@ -387,8 +371,6 @@ async def claim_next(worker_id: str) -> Optional[dict]:
         candidate["status"] = "running"
         candidate["task_state"] = "running"
         candidate["task_phase"] = "preparing_training_record"
-        # [fix 2026-10-04] claim 即阶段起点：重试的第二次 attempt 不能继承
-        # 上一次的 phase_started_at，否则清扫会拿旧起点误判新 attempt 僵尸。
         candidate["phase_started_at"] = now
         candidate["attempts"] = int(candidate.get("attempts", 0)) + 1
         candidate["worker_id"] = worker_id
@@ -442,10 +424,6 @@ async def recover_stale_jobs(now: str | None = None) -> dict:
                 session["status"] = "queued"
                 session["task_state"] = "queued"
                 session["task_phase"] = "preparing_training_record"
-                # [fix 2026-10-04] 阶段时钟随 requeue 归零，下次 claim 重建。
-                # started_at 同理：claim_next 只在为空时写入，不归零会让
-                # expire_stalled_analyses 的总预算兜底拿第一次 attempt 的旧
-                # 起点误杀 requeue 后刚重启的健康 attempt。
                 session["phase_started_at"] = None
                 session["started_at"] = None
                 session["worker_id"] = None
@@ -480,12 +458,6 @@ async def recover_stale_jobs(now: str | None = None) -> dict:
     return {"requeued": requeued, "failed": failed}
 
 
-# [fix 2026-10-04] 阶段僵尸清扫（模式仿 recover_stale_jobs / expire_stale_pending_runs）。
-# recover_stale_jobs 只看 lease 过期，而挂死的分析协程会被心跳续租——lease 永不
-# 过期、作业永不终态（实机走查：卡死 13 分钟无自愈）。phase_started_at 只证
-# 阶段曾开始、不证阶段在前进，超预算即判僵尸；started_at 兜底总预算。清扫由
-# desktop_runtime 的诊断监控循环节流调用（worker 卡死时 idle 分支同样不可达，
-# 回收不能放在 worker 循环里）。
 async def expire_stalled_analyses(now: str | None = None) -> dict:
     stalled = 0
     async with _QUEUE_LOCK:
@@ -510,8 +482,6 @@ async def expire_stalled_analyses(now: str | None = None) -> dict:
                 phase_anchor is not None
                 and (now_dt - phase_anchor).total_seconds() >= phase_budget
             )
-            # 总预算兜底：阶段快速轮换会不断重置 phase_started_at，
-            # 只有任务级总时长能挡住「一直在动但永远做不完」的活僵尸。
             total_stalled = (
                 started_dt is not None
                 and (now_dt - started_dt).total_seconds() >= ANALYSIS_TOTAL_BUDGET_SECONDS
@@ -526,8 +496,6 @@ async def expire_stalled_analyses(now: str | None = None) -> dict:
                 retryable=True,
                 trace_id=None,
             )
-            # 不自动 requeue：僵尸晚到的 mark_done/mark_failed 会被既有
-            # status/worker_id 租约检查挡住（mark_done/mark_failed 双段校验）。
             session["status"] = "failed"
             session["task_state"] = "failed"
             session["task_phase"] = None
@@ -559,11 +527,9 @@ async def requeue_for_retry(session_id: int) -> dict:
                 "invalid_status",
                 f"仅 failed 状态可重试，当前为 {source['status']}",
             )
-        # Check no existing retry
         for s in _all_sessions(source["user_id"]):
             if s.get("parent_session_id") == session_id:
                 raise RetryNotAllowed("invalid_status", "this failed attempt already has a retry attempt")
-        # Check no active
         for s in _all_sessions(source["user_id"]):
             if s.get("status") in ("uploading", "queued", "running"):
                 raise RetryNotAllowed("active_analysis", "已有其它 Analysis 正在进行")
@@ -587,14 +553,11 @@ async def requeue_for_retry(session_id: int) -> dict:
             "id": new_id,
             "user_id": source["user_id"],
             "status": "uploading",
-            "video_path": source.get("video_path"),
+            "video_path": "",
+            "video_receipt": source.get("video_receipt"),
             "csv_path": source.get("csv_path"),
             "cm_per_360": source.get("cm_per_360"),
             "fov": source.get("fov"),
-            # static_clicking 不是任何分发路径可产出的请求类型（见
-            # analysis_service._analysis_type_for_snapshot）：1.3.9 期间已
-            # 中毒的失败会话会经此处原样继承坏类型，热修后点重试仍必炸。
-            # 归正为分发端真实产出，重试才能自愈。
             "analysis_type": (
                 "flicking"
                 if source.get("analysis_type") == "static_clicking"
@@ -624,7 +587,6 @@ async def requeue_for_retry(session_id: int) -> dict:
             "partial_outcome": None,
             "calibration_request": source.get("calibration_request"),
             "calibration_snapshot": None,
-            # B3 i18n：重试沿用原尝试的 locale（结果语言与首试一致）。
             "locale": source.get("locale") or "zh-CN",
         }
         _save_session(new_session)
@@ -632,16 +594,31 @@ async def requeue_for_retry(session_id: int) -> dict:
     try:
         copied_video = None
         copied_csv = None
-        # input_native 也带视频别名：回放资产与档位解耦（PRD §14）。
-        if input_mode in {
-            "video_fallback", "multimodal", "telemetry_multimodal", "input_native",
-        }:
-            if source.get("video_path"):
-                copied_video = session_dir(new_id) / "video.mp4"
-                copy_path_to_path(Path(source["video_path"]), copied_video)
-            if input_mode == "video_fallback" and source.get("csv_path"):
-                copied_csv = session_dir(new_id) / "stats.csv"
-                copy_path_to_path(Path(source["csv_path"]), copied_csv)
+        if source.get("video_path"):
+            video_destination = session_dir(new_id) / "video.mp4"
+            try:
+                if input_mode in REPLAY_ONLY_MODES:
+                    video_source = resolve_managed_session_video(session_id, source["video_path"])
+                    if video_source is None or video_destination.is_symlink():
+                        raise FileNotFoundError("managed replay missing or path invalid")
+                else:
+                    video_source = Path(source["video_path"])
+                copy_path_to_path(video_source, video_destination)
+                copied_video = video_destination
+            except OSError as exc:
+                if input_mode not in REPLAY_ONLY_MODES:
+                    raise
+                log.warning(
+                    "retry replay unavailable session_id=%s parent=%s code=video_unavailable cause=%s",
+                    new_id, session_id, type(exc).__name__,
+                )
+                try:
+                    video_destination.unlink(missing_ok=True)
+                except OSError:
+                    log.warning("retry replay cleanup failed session_id=%s", new_id)
+        if input_mode == "video_fallback" and source.get("csv_path"):
+            copied_csv = session_dir(new_id) / "stats.csv"
+            copy_path_to_path(Path(source["csv_path"]), copied_csv)
         async with _QUEUE_LOCK:
             session = _load_session(new_id)
             if session is None or session["status"] != "uploading":
@@ -670,7 +647,6 @@ async def requeue_for_retry(session_id: int) -> dict:
 async def mark_done(
     session_id: int, result: dict, llm_cost: float, *, worker_id: str,
 ) -> bool:
-    # Phase 1 (locked): load + lease check + snapshot the fields validation needs.
     async with _QUEUE_LOCK:
         session = _load_session(session_id)
         if session is None:
@@ -679,9 +655,6 @@ async def mark_done(
             return False
     if result.get("schema_version") == ANALYSIS_RESULT_V2_SCHEMA_VERSION:
         run_id = session.get("kovaak_run_id")
-        # Heavy whole-result validation runs outside _QUEUE_LOCK so heartbeat /
-        # claim / enqueue are not serialized behind it. The lease is re-checked
-        # under the lock before any write lands.
         result = validate_analysis_result_v2_for_persistence(
             result,
             owner_id=session["user_id"],
@@ -691,7 +664,6 @@ async def mark_done(
             kovaak_run_ref=f"run:{run_id}" if run_id is not None else None,
             require_local_profile=session["user_id"] == DESKTOP_LOCAL_PROFILE,
         )
-    # Phase 2 (locked): re-check the lease, then apply the terminal write.
     async with _QUEUE_LOCK:
         session = _load_session(session_id)
         if session is None:
@@ -725,6 +697,10 @@ async def mark_done(
         session["task_phase"] = None
         session["partial_outcome"] = partial_outcome
         session["calibration_snapshot"] = calibration_snapshot
+        if session.get("input_mode") in REPLAY_ONLY_MODES:
+            mp4 = ((result.get("evidence") or {}).get("sources") or {}).get("mp4") or {}
+            if mp4.get("role") == "visual_replay_only" and mp4.get("availability") == "unavailable":
+                session["video_path"] = ""
         session["result"] = result
         session["llm_cost_cny"] = llm_cost
         session["lease_expires_at"] = None
@@ -791,8 +767,6 @@ async def get_run_analysis_states(user_id: str, run_id: int) -> list[dict]:
             "status": s.get("status"),
             "kovaak_run_id": s.get("kovaak_run_id"),
             "analysis_version": s.get("_analysis_version"),
-            # [fix 2026-10-04] force 重跑判定需要：类型修正后旧 done 结果的
-            # analysis_type 与新快照不同时不再复用（见 analysis_service）。
             "analysis_type": s.get("analysis_type"),
         })
     return states
@@ -845,8 +819,6 @@ async def reconcile_stale_uploads() -> dict[str, int]:
 
 async def list_storage_sessions(user_id: str) -> list[dict]:
     sessions = _all_sessions(user_id)
-    # workspace_size_bytes 的冷路径（记账未命中）是纯读 os.walk 扫描，
-    # 放线程池避免首个 /api/storage 请求阻塞事件循环；记账命中后为 stat 级。
     sizes = await asyncio.to_thread(
         lambda: [workspace_size_bytes(s["id"]) for s in sessions],
     )
@@ -887,9 +859,6 @@ async def list_sessions(user_id: str, *, locale: str = "zh-CN") -> list[dict]:
             out.append(projected)
         return out
 
-    # [perf PY-2 2026-10-11] 整段（目录 stat 扫描 + 逐会话 run 读 + 投影）是
-    # 纯读组合，与 run 侧 list_kovaak_run_summaries 同待遇放线程池：History
-    # 5s 轮询不再把同步 IO 串到 worker/心跳共用的事件循环上。
     return await asyncio.to_thread(_build)
 
 
@@ -928,9 +897,6 @@ def _resolve_training_at(item: dict) -> str | None:
     run = kovaak_run_store.load_run(int(run_id))
     if run is None:
         return None
-    # 与 /kovaak-runs 同一口径：优先从文件名词干解析对局本地时间，解析失败回退
-    # 批次发现时间（created_at）。否则同一局在 /sessions、/tasks 与 /kovaak-runs
-    # 训练时间不同源（0911「重复卡」假象）。
     return (
         training_at_from_source_key(run.get("source_key"))
         or timestamp_to_wire_utc(run.get("created_at"))
@@ -951,7 +917,6 @@ async def delete_session(session_id: int, user_id: str) -> dict:
                 message="分析进行中，请等完成或失败后再删除",
             )
         _delete_session_file(session_id)
-        # Record tombstone
         tombstones = file_store.read_json(_ANALYSES_TOMBSTONES) or []
         tombstones.append({"analysis_session_id": session_id, "owner_id": user_id})
         file_store.write_json(_ANALYSES_TOMBSTONES, tombstones)
@@ -1020,13 +985,11 @@ async def reconcile_analysis_deletions() -> dict[str, int]:
         cleaned += 1
     file_store.write_json(_ANALYSES_TOMBSTONES, remaining)
 
-    # Rebuild profile contributions from completed sessions
     try:
         from . import aiming_profile_store
         for cached in _all_sessions():
             if cached.get("status") != "done":
                 continue
-            # 缓存条目不含 result：档案重建是低频运维路径，按需单文件读完整结果。
             session = _load_session(int(cached["id"]))
             if session is None or session.get("result") is None:
                 continue
@@ -1114,7 +1077,6 @@ async def delete_sessions_for_run(run_id: int, user_id: str) -> dict:
                 continue
             if fresh is not None:
                 _delete_session_file(session_id)
-                # 记录墓碑：与单删 Analysis 同一条对账路径。
                 tombstones = file_store.read_json(_ANALYSES_TOMBSTONES) or []
                 tombstones.append({
                     "analysis_session_id": session_id,
@@ -1162,8 +1124,6 @@ async def get_task_rows(task_ref: str, user_id: str) -> list[dict]:
 
 def _task_row(session: dict) -> dict:
     item = dict(session)
-    # 缓存条目不含 result：tasks 投影（_partial_outcome）在 done+multimodal 行仍会
-    # 读它，此处按需回填保持 wire 兼容。/tasks 非轮询热路径，成本与旧实现持平。
     item["result"] = (_load_session(int(session["id"])) or {}).get("result")
     for key in ("_summary_label", "_analysis_version"):
         item.pop(key, None)
@@ -1191,8 +1151,6 @@ async def set_task_phase(
             if session.get("status") != "running" or session.get("worker_id") != worker_id:
                 return False
         session["task_phase"] = phase
-        # [fix 2026-10-04] 每次阶段切换重置阶段起点：阶段僵尸清扫按它判「本
-        # 阶段多久没前进」，不重置会拿上一个阶段的旧起点误杀后续阶段。
         now = _utc_now()
         session["phase_started_at"] = now
         session["task_state"] = "running"

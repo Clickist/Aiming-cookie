@@ -19,6 +19,8 @@
 只读内存：所有读取走 RPM，不注入不写内存。读取失败/超界一律返回 None 并跳过该帧。
 """
 import argparse
+import ctypes
+from contextlib import contextmanager
 import json
 import os
 import struct
@@ -311,6 +313,26 @@ def check_serial(p, cal, known):
     return all(p.u64(o + 0x10) in pset for o in cal["insts"][:2])
 
 
+@contextmanager
+def _sampling_timer():
+    timer = None
+    if sys.platform == "win32":
+        try:
+            winmm = ctypes.WinDLL("winmm")
+            if winmm.timeBeginPeriod(1) == 0:
+                timer = winmm
+            else:
+                print("[run] timeBeginPeriod(1) failed; using default timer resolution")
+        except OSError as error:
+            print("[run] winmm unavailable: %s" % error)
+    try:
+        yield
+    finally:
+        if timer is not None:
+            timer.timeEndPeriod(1)
+
+
+@_sampling_timer()
 def run(p, cal, hz, secs=0.0, out_dir=None):
     """[fix 2026-08-30] 新增 secs 参数：>0 时采样 secs 秒后自动停止（--run --secs N
     定长验证用）；0 = 原行为，直到 Ctrl+C。"""

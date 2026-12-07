@@ -1,8 +1,6 @@
 """worker 接入外部遥测 producer 的行为合同（telemetry_multimodal 切片）。
 
-覆盖：遥测源 available → producer 被调用且 CV 子进程不触发；producer 抛错/
-对齐回执不达标 → 回退 CV（warnings 可观测）；无视频可回退 → outcome_only；
-无遥测源 → 行为与改动前完全一致。旁车数据为手工构造的最小 1 轮 fixture
+覆盖遥测投影、对齐回执、缺失输入的降级原因，以及无视频时的分析结果。旁车数据为手工构造的最小 1 轮 fixture
 （不依赖真实大文件；真实数据链路由 kovaak_tracker/test_telemetry_signals 覆盖）。
 """
 
@@ -182,8 +180,6 @@ def _write_frozen_external_run(
             "import_parser_version": "external_run_import.v1",
         },
         "time": {"t_start": 0.0, "t_end": 0.5, "duration": 0.5},
-        # 本局身份（真实 ingest 的 build_targets 产物子集）：冻结路径只认它，
-        # 不再回读共享 rounds_index。
         "targets": [{
             "tid": 0,
             "addr_hex": "0x0",
@@ -281,25 +277,25 @@ def _telemetry_job(ext_dir: Path, *, with_telemetry: bool = True) -> dict:
     }
 
 
-def _cv_visual() -> dict:
-    """CV 子进程产物的最小同形桩（family 分析在用例里另行 patch）。"""
+def _telemetry_visual_stub(*, enabled_families=("tracking",)) -> dict:
+    """Minimal projected telemetry for family dispatch tests."""
     return {
         "schema_version": "visual_signal_artifact.v1",
         "analysis_ref": "analysis:901",
         "canonical_time_window": dict(CANONICAL_WINDOW),
-        "visual_quality_profile_ref": "visual-quality:cv-fixture@1",
+        "visual_quality_profile_ref": "visual-quality:telemetry-fixture@1",
         "quality": {
             "status": "accepted",
-            "enabled_metric_families": ["tracking"],
+            "enabled_metric_families": list(enabled_families),
             "limitations": [],
         },
         "limitations": [],
         "safe_summary": {
             "schema_version": "visual_signal_summary.v1",
             "status": "available",
-            "producer_version": "cv_fixture.v1",
+            "producer_version": "telemetry_fixture.v1",
             "quality_status": "accepted",
-            "enabled_metric_families": ["tracking"],
+            "enabled_metric_families": list(enabled_families),
             "track_count": 1,
             "observation_count": 3,
             "target_coverage": 1.0,
@@ -350,7 +346,6 @@ async def _run_process_one(
     job: dict,
     *,
     telemetry_builder=None,
-    cv_pipeline=None,
     tracking_analysis=None,
     native_analysis=None,
     dynamic_analysis=None,
@@ -383,9 +378,6 @@ async def _run_process_one(
             "webapp.backend.worker._parse_frozen_stats_for_visual",
             return_value=MagicMock(cm_per_360=None, fov=None),
         ),
-        # 视频合同校验（冻结 MP4 指纹）不在本测范围（另有专测）；job 里的
-        # video_path 只是“可回退 CV”的标记。
-        # [perf P0-1 2026-10-11] 视频合同校验 seam 改为基线定约 + stat 复核。
         "video_contract": patch(
             "webapp.backend.worker._establish_managed_video_baseline",
             return_value=None,
@@ -398,26 +390,8 @@ async def _run_process_one(
             "webapp.backend.worker._maybe_commit_analysis_evidence",
             side_effect=identity_evidence_commit,
         ),
-        "evidence_child": patch(
-            "webapp.backend.worker.commit_continuous_tracking_evidence_isolated",
-            new=AsyncMock(side_effect=lambda job, result, *a: result),
-        ),
-        "cv_plain": patch(
-            "webapp.backend.worker.run_visual_preprocessing_isolated",
-            new=AsyncMock(),
-        ),
-        # 默认也 patch CV tracking 管线：供“CV 不被触发”断言；需要回退行为的
-        # 用例通过 cv_pipeline 参数提供 side_effect。
-        "cv_pipeline": patch(
-            "webapp.backend.worker.run_continuous_tracking_pipeline_isolated",
-            new=AsyncMock(),
-        ),
+        "spawn": patch("asyncio.create_subprocess_exec"),
     }
-    if cv_pipeline is not None:
-        always["cv_pipeline"] = patch(
-            "webapp.backend.worker.run_continuous_tracking_pipeline_isolated",
-            new=AsyncMock(side_effect=cv_pipeline),
-        )
     conditional = []
     if tracking_analysis is not None:
         conditional.append(("tracking", patch(
@@ -455,7 +429,6 @@ async def test_available_telemetry_uses_producer_without_cv():
     ext_dir = _write_frozen_external_run(_data_root())
     job = _telemetry_job(ext_dir)
 
-    # spy：保留真实 producer / adapter，仅记录调用与入参（接缝断言）。
     real_builder = worker._build_external_telemetry_visual_result
     builder_jobs: list[dict] = []
 
@@ -476,11 +449,8 @@ async def test_available_telemetry_uses_producer_without_cv():
     )
 
     assert len(builder_jobs) == 1
-    mocks["cv_plain"].assert_not_called()
-    mocks["cv_pipeline"].assert_not_called()
-    mocks["evidence_child"].assert_not_called()
+    mocks["spawn"].assert_not_called()
 
-    # 接缝：producer 产物原样进入 family adapter（绑定到 analysis:{job_id}）。
     visual = adapter_visuals[0]
     assert visual["analysis_ref"] == "analysis:901"
     assert visual["canonical_time_window"] == job["input_snapshot"]["canonical_time_window"]
@@ -497,7 +467,6 @@ async def test_available_telemetry_uses_producer_without_cv():
         key.startswith("continuous_tracking.") and metric.get("availability") == "available"
         for key, metric in metrics.items()
     ), f"available tracking metrics missing: {sorted(metrics)}"
-    # 来源标记：producer 身份按 reviewed producer 同款通道进入结果。
     assert (
         result["deterministic"]["visual_validation"]["producer_version"]
         == "telemetry_signals.v1"
@@ -517,7 +486,7 @@ async def test_producer_failure_with_video_still_lands_outcome_only():
     直接 outcome_only + external_telemetry_unavailable:<code>。"""
     ext_dir = _write_frozen_external_run(_data_root())
     job = _telemetry_job(ext_dir)
-    job["video_path"] = "managed.mp4"  # 遥测档的视频是可选增强；不影响降级落点
+    job["video_path"] = "managed.mp4"
 
     def _boom(_job):
         raise worker.TelemetryPipelineError("telemetry_projection_failed")
@@ -525,11 +494,10 @@ async def test_producer_failure_with_video_still_lands_outcome_only():
     mocks = await _run_process_one(
         job,
         telemetry_builder=_boom,
-        cv_pipeline=lambda _job: (_cv_visual(), _family_fixture()),
         tracking_analysis=lambda _job, _visual: _family_fixture(),
     )
 
-    mocks["cv_pipeline"].assert_not_called()
+    mocks["spawn"].assert_not_called()
     mocks["builder"].assert_called_once()
     result = mocks["result"]
     assert result["analysis_version"] == "scenario_outcome_only.v1"
@@ -557,12 +525,11 @@ async def test_alignment_rejected_manifest_lands_outcome_only():
     mocks = await _run_process_one(
         job,
         telemetry_builder=spy_builder,
-        cv_pipeline=lambda _job: (_cv_visual(), _family_fixture()),
         tracking_analysis=lambda _job, _visual: _family_fixture(),
     )
 
     assert len(builder_calls) == 1
-    mocks["cv_pipeline"].assert_not_called()
+    mocks["spawn"].assert_not_called()
     marker = "external_telemetry_unavailable:telemetry_alignment_not_accepted"
     result = mocks["result"]
     assert result["analysis_version"] == "scenario_outcome_only.v1"
@@ -590,12 +557,11 @@ async def test_round_rejected_verdict_lands_outcome_only():
     mocks = await _run_process_one(
         job,
         telemetry_builder=spy_builder,
-        cv_pipeline=lambda _job: (_cv_visual(), _family_fixture()),
         tracking_analysis=lambda _job, _visual: _family_fixture(),
     )
 
     assert len(builder_calls) == 1
-    mocks["cv_pipeline"].assert_not_called()
+    mocks["spawn"].assert_not_called()
     marker = "external_telemetry_unavailable:telemetry_alignment_round_rejected"
     result = mocks["result"]
     assert result["analysis_version"] == "scenario_outcome_only.v1"
@@ -607,15 +573,14 @@ async def test_round_rejected_verdict_lands_outcome_only():
 async def test_producer_failure_without_video_lands_outcome_only():
     """producer 抛错且无 video：不空转 CV，直接 outcome_only + 降级标记。"""
     ext_dir = _write_frozen_external_run(_data_root())
-    job = _telemetry_job(ext_dir)  # video_path 保持 None
+    job = _telemetry_job(ext_dir)
 
     def _boom(_job):
         raise worker.TelemetryPipelineError("telemetry_projection_failed")
 
     mocks = await _run_process_one(job, telemetry_builder=_boom)
 
-    mocks["cv_pipeline"].assert_not_called()
-    mocks["cv_plain"].assert_not_called()
+    mocks["spawn"].assert_not_called()
     result = mocks["result"]
     assert result["analysis_version"] == "scenario_outcome_only.v1"
     assert result["deterministic"]["support_status"] == "outcome_only"
@@ -634,13 +599,12 @@ async def test_without_telemetry_source_lands_outcome_only():
 
     mocks = await _run_process_one(
         job,
-        telemetry_builder=MagicMock(),  # 不该被调用；仅作断言桩
-        cv_pipeline=lambda _job: (_cv_visual(), _family_fixture()),
+        telemetry_builder=MagicMock(),
         tracking_analysis=lambda _job, _visual: _family_fixture(),
     )
 
     mocks["builder"].assert_not_called()
-    mocks["cv_pipeline"].assert_not_called()
+    mocks["spawn"].assert_not_called()
     result = mocks["result"]
     assert result["analysis_version"] == "scenario_outcome_only.v1"
     assert result["deterministic"]["support_status"] == "outcome_only"
@@ -699,7 +663,6 @@ def _native_result_stub() -> dict:
         "deterministic": {"metrics": {}, "timeline": []},
         "evidence": {
             "sources": {},
-            # contracts 校验要求 alignment 与冻结 canonical window 一致。
             "alignment": {
                 "status": "aligned",
                 "challenge_start_epoch_ms": CANONICAL_WINDOW["start_ms"],
@@ -720,10 +683,6 @@ async def test_telemetry_without_video_records_missing_mp4_and_partial_outcome()
 
     ext_dir = _write_frozen_external_run(_data_root())
     sid = await queue.enqueue("u1", "", "", input_mode="telemetry_multimodal")
-    # 真实租约：session 进入 running 且 worker_id 与 worker.WORKER_ID 匹配，
-    # 让走真实 queue.mark_done（partial_outcome 判定在其中）。session 侧补
-    # kovaak_run_id（测试 seeding，同 test_queue._rewrite_session 惯例），
-    # 使 persistence 校验的 run_ref 与 fixture snapshot 的 run:42 匹配。
     session_path = file_store._data_root() / "sessions" / f"{sid}.json"
     session = json.loads(session_path.read_text(encoding="utf-8"))
     session["kovaak_run_id"] = 42
@@ -748,7 +707,7 @@ async def test_telemetry_without_video_records_missing_mp4_and_partial_outcome()
         return_value=None,
     ), patch(
         "webapp.backend.worker.run_native_analysis",
-        return_value=(_native_result_stub(), None),  # multimodal 档带 parsed_stats
+        return_value=(_native_result_stub(), None),
     ), patch(
         "webapp.backend.worker._maybe_commit_analysis_evidence",
         side_effect=identity_evidence_commit,
@@ -756,11 +715,9 @@ async def test_telemetry_without_video_records_missing_mp4_and_partial_outcome()
         assert await worker.process_one() is True
 
     result = file_store.read_json(f"sessions/{sid}.json")["result"]
-    # evidence mp4 与 artifact manifest 一致地如实记录 missing（而非 available）。
     assert result["evidence"]["availability"]["mp4"] == "missing"
     assert result["evidence"]["sources"]["mp4"]["availability"] == "missing"
     assert result["artifact_manifest"] is not None
-    # partial 判定输入齐全（deterministic available + mp4 missing）→ 落 partial。
     session = file_store.read_json(f"sessions/{sid}.json")
     assert session["partial_outcome"] == {
         "status": "partial",
@@ -772,21 +729,18 @@ async def test_telemetry_without_video_records_missing_mp4_and_partial_outcome()
 
 @pytest.mark.asyncio
 async def test_tracking_adapter_timeout_falls_back_to_outcome_only():
-    """P2-6：本进程 tracking adapter 挂死不得超过 CV 子进程同量级时限；
-    超时沿 ContinuousTrackingAnalysisProcessError 回退 outcome_only 且可观测。"""
+    """跟枪分析超过时限时保留 outcome_only 和明确的降级原因。"""
     ext_dir = _write_frozen_external_run(_data_root())
     job = _telemetry_job(ext_dir)
 
     def slow_adapter(_job, _visual):
-        time.sleep(0.3)  # to_thread 线程内阻塞，模拟 adapter 挂死
+        time.sleep(0.3)
         return _family_fixture()
 
-    with patch.object(worker, "VISUAL_WORKER_TIMEOUT_SECONDS", 0.05):
+    with patch.object(worker, "FAMILY_ANALYSIS_TIMEOUT_SECONDS", 0.05):
         mocks = await _run_process_one(job, tracking_analysis=slow_adapter)
 
-    # 超时不触发 CV 管线：沿 outcome_only 回退链落点。
-    mocks["cv_pipeline"].assert_not_called()
-    mocks["cv_plain"].assert_not_called()
+    mocks["spawn"].assert_not_called()
     result = mocks["result"]
     assert result["analysis_version"] == "scenario_outcome_only.v1"
     assert result["deterministic"]["support_status"] == "outcome_only"
@@ -842,15 +796,6 @@ def _dynamic_family_fixture() -> dict:
     return fixture
 
 
-def _cv_visual_stub(*, enabled_families: tuple[str, ...] = ("tracking",)) -> dict:
-    """CV 子进程产物桩（形状同 _cv_visual）；enabled_families 供各 family
-    质量门调整，避免与模块级 _cv_visual 混用。"""
-    visual = _cv_visual()
-    visual["quality"]["enabled_metric_families"] = list(enabled_families)
-    visual["safe_summary"]["enabled_metric_families"] = list(enabled_families)
-    return visual
-
-
 @pytest.mark.asyncio
 async def test_baseline_dispatch_with_telemetry_uses_producer():
     """baseline 档 + 遥测源：producer 被调用（真值投影进 evidence 链），
@@ -864,12 +809,12 @@ async def test_baseline_dispatch_with_telemetry_uses_producer():
 
     mocks = await _run_process_one(
         job,
-        telemetry_builder=MagicMock(return_value=_cv_visual()),
+        telemetry_builder=MagicMock(return_value=_telemetry_visual_stub()),
         native_analysis=lambda *_args, **_kwargs: (_native_result_stub(), None),
     )
 
     mocks["builder"].assert_called_once()
-    mocks["cv_plain"].assert_not_called()
+    mocks["spawn"].assert_not_called()
     result = mocks["result"]
     assert result["analysis_version"] == "dynamic_clicking.baseline.v1"
     assert result["analysis_type"] == "dynamic_clicking"
@@ -901,7 +846,7 @@ async def test_baseline_producer_failure_lands_outcome_only_with_marker():
     )
 
     mocks["builder"].assert_called_once()
-    mocks["cv_plain"].assert_not_called()
+    mocks["spawn"].assert_not_called()
     result = mocks["result"]
     assert result["analysis_version"] == "continuous_tracking.baseline.v1"
     marker = "external_telemetry_unavailable:telemetry_projection_failed"
@@ -921,12 +866,12 @@ async def test_baseline_without_telemetry_keeps_previous_path():
 
     mocks = await _run_process_one(
         job,
-        telemetry_builder=MagicMock(),  # 不该被调用；仅作断言桩
+        telemetry_builder=MagicMock(),
         native_analysis=lambda *_args, **_kwargs: (_native_result_stub(), None),
     )
 
     mocks["builder"].assert_not_called()
-    mocks["cv_plain"].assert_not_called()
+    mocks["spawn"].assert_not_called()
     result = mocks["result"]
     assert result["analysis_version"] == "dynamic_clicking.baseline.v1"
     assert "external_telemetry_unavailable" not in str(result["warnings"])
@@ -944,12 +889,12 @@ async def test_static_native_without_telemetry_degrades_visual_without_cv():
 
     mocks = await _run_process_one(
         job,
-        telemetry_builder=MagicMock(),  # 不该被调用；仅作断言桩
+        telemetry_builder=MagicMock(),
         native_analysis=lambda *_args, **_kwargs: (_native_result_stub(), None),
     )
 
     mocks["builder"].assert_not_called()
-    mocks["cv_plain"].assert_not_called()
+    mocks["spawn"].assert_not_called()
     result = mocks["result"]
     assert result["analysis_version"] == worker.NATIVE_ANALYSIS_VERSION
     marker = "external_telemetry_unavailable:telemetry_source_unavailable"
@@ -966,12 +911,12 @@ async def test_static_native_with_telemetry_uses_producer():
 
     mocks = await _run_process_one(
         job,
-        telemetry_builder=MagicMock(return_value=_cv_visual()),
+        telemetry_builder=MagicMock(return_value=_telemetry_visual_stub()),
         native_analysis=lambda *_args, **_kwargs: (_native_result_stub(), None),
     )
 
     mocks["builder"].assert_called_once()
-    mocks["cv_plain"].assert_not_called()
+    mocks["spawn"].assert_not_called()
     result = mocks["result"]
     assert result["analysis_version"] == worker.NATIVE_ANALYSIS_VERSION
     assert not [
@@ -1007,13 +952,13 @@ async def test_dynamic_dispatch_with_telemetry_uses_producer():
         mocks = await _run_process_one(
             job,
             telemetry_builder=MagicMock(
-                return_value=_cv_visual_stub(enabled_families=("dynamic_clicking",)),
+                return_value=_telemetry_visual_stub(enabled_families=("dynamic_clicking",)),
             ),
             dynamic_analysis=lambda _job, _visual, _bundle: _dynamic_family_fixture(),
         )
 
     mocks["builder"].assert_called_once()
-    mocks["cv_plain"].assert_not_called()
+    mocks["spawn"].assert_not_called()
     result = mocks["result"]
     assert result["analysis_version"] == worker.DYNAMIC_CLICKING_ANALYSIS_VERSION
     assert result["analysis_type"] == "dynamic_clicking"
@@ -1029,8 +974,6 @@ def test_replay_ignores_overwritten_shared_rounds_index():
     targets）。producer 身份必须只来自本局 meta——与共享索引文件不存在时的
     输出规范化 JSON 逐位一致。"""
     ext_dir = _write_frozen_external_run(_data_root())
-    # 把 manifest 的 rounds_index 改指 ext 目录之外的"共享活索引"（模拟
-    # E:/ACData/external-capture/cleaned/rounds_index.json 被新局覆盖）。
     shared_index = _data_root() / "external" / "shared-rounds-index.json"
     shared_index.write_text(json.dumps({
         "format_version": 1,
@@ -1063,8 +1006,6 @@ def test_replay_ignores_overwritten_shared_rounds_index():
     job = _telemetry_job(ext_dir)
     visual_polluted = worker._build_external_telemetry_visual_result(job)
 
-    # 身份来自本局 meta：1 条轨道 tid 0、origin 0.0
-    # （污染索引是 t_start 55.5 / tid 7 / addr 0xFFFFFFFF）。
     assert set(visual_polluted["local_samples"]) == {
         "crosshair.position", "target.0.position",
     }
@@ -1072,7 +1013,6 @@ def test_replay_ignores_overwritten_shared_rounds_index():
     assert visual_polluted["safe_summary"]["track_count"] == 1
     assert visual_polluted["safe_summary"]["event_counts"]["kill"] == 1
 
-    # 同一 run、共享索引文件已不存在（上游目录演化/清理）：输出逐位一致。
     shared_index.unlink()
     visual_clean = worker._build_external_telemetry_visual_result(job)
     assert json.dumps(visual_clean, sort_keys=True) == json.dumps(
@@ -1088,8 +1028,6 @@ def test_frozen_origin_t_anchor_corrected():
     （带采集前垫）当原点，canonical 窗整体偏早（run 54095 实测偏早 7.88s：
     截入局前垃圾段、丢局末击杀、混入自然收尾段误判 kill）。"""
     ext_dir = _write_frozen_external_run(_data_root())
-    # epoch 级 canonical 窗（真实链路口径）：[1000000, 1001000)ms，旁车帧域
-    # t∈[0, 0.5]、meta t_start=0.0（前垫语义：真实局从帧 0.26 起）。
     job = _telemetry_job(ext_dir)
     window = dict(CANONICAL_WINDOW)
     window["start_ms"] = 1_000_000
@@ -1120,16 +1058,13 @@ def test_frozen_origin_t_anchor_corrected():
             }
         meta_path.write_text(json.dumps(meta), encoding="utf-8")
 
-    # 精确锚：origin_t = 1000s − 999.74s = 0.260s（不是 meta t_start=0.0）
     set_manifest_anchor(999.74)
     visual = worker._build_external_telemetry_visual_result(job)
     assert visual["video_time_mapping"]["source_pts_origin_ms"] == pytest.approx(260.0)
-    # 帧域窗 [0.26, 1.26)：真实击杀 t=0.5 → canonical 1000240ms 窗内在。
     kills = [e["start_ms"] for e in visual["event_bundle"]["events"]
              if e["event_kind"] == "kill"]
     assert kills == [1000240]
 
-    # 回落 est 锚：origin_t = 1000 − 999.75 = 0.250s（±1s 精度语义沿用既有口径）
     set_manifest_anchor(None)
     set_meta_est(999.75)
     visual_est = worker._build_external_telemetry_visual_result(job)
@@ -1137,7 +1072,6 @@ def test_frozen_origin_t_anchor_corrected():
     assert [e["start_ms"] for e in visual_est["event_bundle"]["events"]
             if e["event_kind"] == "kill"] == [1000250]
 
-    # 两种锚都缺（旧 manifest/meta）→ 无 origin_t：producer 回退 t_start=0.0
     set_meta_est(None)
     visual_legacy = worker._build_external_telemetry_visual_result(job)
     assert visual_legacy["video_time_mapping"]["source_pts_origin_ms"] == 0.0

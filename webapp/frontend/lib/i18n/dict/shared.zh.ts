@@ -1,32 +1,28 @@
-// 本文件＝批 0＋批 1 的键（冻结区：后续批次写各自分片，不改这里；分片机制见 ../zh-CN.ts 头注）。
-// zh-CN 源语言字典：键集合是 MessageKey 的唯一事实源，en-US.ts 用
-// `satisfies Record<MessageKey, string>` 强制逐键对齐（缺键/多键都过不了 tsc），
-// tests/i18n-contract.test.ts 再做运行时复核。
-//
-// 施工口径（详见 .zcode/i18n-conventions.md）：
-// - 值必须是产品现行中文文案的逐字搬运，不许顺手润色改写；
-// - 键按「模块.部件.语义」点分命名空间分组，同模块条目集中在一处区块注释下追加。
 export const sharedZh = {
-  // components/task3/UpdatePrompt.tsx —— 桌面更新提示卡（批 0 样板）
   "update.prompt.ariaLabel": "应用更新提示",
   "update.prompt.title": "发现新版本 {version}",
   "update.prompt.noteDownloading": "正在下载更新包，完成后会自动重启…",
   "update.prompt.noteDownloadedInstalling": "下载完成，正在安装并自动重启…",
+  "update.prompt.noteRestartRequired": "更新已安装，但应用未自动重启。请重启应用以完成更新。",
+  "update.prompt.noteRestartFailed": "更新已安装。重启失败，请退出 Aiming Cookie 后重新打开。",
   "update.prompt.noteFailed": "更新失败，请确认网络后在设置的「应用更新」里重试。",
   "update.prompt.noteReady": "下载官方安装包并自动重启完成升级。",
   "update.prompt.noteCoachBusy": "Coach 正在回复中；安装会重启应用并打断当前回复，回合结束后可安装。",
   "update.prompt.retry": "重试",
   "update.prompt.installNow": "立即更新",
+  "update.prompt.restartNow": "立即重启",
   "update.prompt.later": "稍后再说",
 
-  // lib/capture-events.ts —— 设置页「最近采集事件」人话映射（批 1）
   "capture.finalization.waitingInputData": "正在等待输入数据落盘",
   "capture.finalization.waitingTrainingData": "正在等待训练数据落盘",
   "capture.error.notRecording": "打这局时应用未在录制",
   "capture.error.removedByUser": "已由你移除",
+  "capture.error.windowMismatch": "记录的时间段与官方成绩不一致",
   "capture.videoError.sessionMismatch": "AC 在这局之后重启过，回放画面没有保留",
   "capture.videoError.coverageGap": "这一时间窗没有完整画面数据",
   "capture.videoError.pauseUnsupported": "暂停的对局不生成录像",
+  "capture.videoError.replayExpired": "这局训练已超出回放缓存的保留时间",
+  "capture.videoError.windowOutOfRange": "这局训练的录像时间段超出可导出范围",
   "capture.videoError.timeAlignmentUnavailable": "时间对齐失败，录像无法与输入对齐",
   "capture.videoError.hardwareInvalid": "采集硬件初始化失败",
   "capture.videoError.protocolInvalid": "采集协议错误",
@@ -41,7 +37,6 @@ export const sharedZh = {
   "capture.traceError.attachFailed": "输入轨迹写入失败",
   "capture.traceError.qualityUnknown": "输入数据质量无法判定",
   "capture.traceError.waitingSnapshot": "正在等待输入轨迹整理",
-  // telemetry 采集子进程附着被拒的稳定 cause 码（病灶 B；诊断包 attach_causes）
   "capture.attachError.openProcessDenied": "无法读取游戏数据：请勿以管理员身份运行 KovaaK；若仍失败，请将 Aiming Cookie 加入杀毒软件白名单后重启采集",
   "capture.evidence.videoRecorded": "已录制",
   "capture.evidence.traceRecorded": "已记录",
@@ -56,16 +51,12 @@ export const sharedZh = {
   "capture.status.notRecorded": "未录制",
   "capture.status.missing": "缺失",
 
-  // lib/contracts.ts —— 分析结果展示投影与历史状态词（批 1）
   "analysis.family.staticClicking": "静态点击",
   "analysis.family.dynamicClicking": "动态点击",
   "analysis.family.continuousTracking": "连续跟枪",
   "analysis.family.targetSwitching": "目标切换",
   "analysis.family.movementAiming": "移动瞄准",
   "analysis.family.unknown": "未确认分类",
-  // analysis_type 落盘值的界面词（1010 审计 P0-3 接线，History 分析行诊断类型
-  // 徽章用）：flicking 是后端对 static_clicking 的固定落盘别名，界面沿用
-  // family 词表口径；input_kinematics 是家族未识别时的基础运动学档。
   "analysis.type.flicking": "静态点击",
   "analysis.type.inputKinematics": "基础运动学",
   "analysis.switching.transitionTime": "切换耗时",
@@ -195,8 +186,6 @@ export const sharedZh = {
   "settings.storage.incomplete": "未完成采集",
   "settings.storage.orphanQuarantine": "隔离区（不可清理）",
 
-  // lib/metric-format.ts 与 lib/contracts.ts 共享的限制说明（批 1；两文件的
-  // 同码同值条目共用一个键，字典是单一事实源）
   "metric.limitation.exactScenarioGate": "仅适用于当前已审核场景、1920×1080 分辨率和单目标布局。",
   "metric.limitation.unknownMultiTargetFailClosed": "未知场景或多目标布局不生成此类结论。",
   "metric.limitation.alignmentLatencySeparate": "对齐延迟单独报告，不等同于跟随滞后。",
@@ -227,7 +216,6 @@ export const sharedZh = {
   "metric.limitation.fireModeBasis": "形态判定依据（开火模式）：{kills} 次击杀 / 按住采样 {samples} 点（每杀 {perKill}）。",
   "metric.limitation.densityBasis": "形态判定依据（无 Raw 弱判据）：{kills} 次击杀 / {seconds} 秒。",
 
-  // lib/metric-format.ts —— 事件/指标格式化与可用性标签（批 1）
   "metric.eventKind.kill": "击杀",
   "metric.eventKind.miss": "未命中",
   "metric.eventKind.peak": "速度峰值",
@@ -257,7 +245,6 @@ export const sharedZh = {
   "metric.availability.available": "可用",
   "metric.availability.limited": "受限",
   "metric.availability.unavailable": "暂不可用",
-  // lib/member.ts —— 会员档展示文案（批 1；MEMBER_COPY getter 门面引用本块）
   "member.provider.relayLabel": "Aiming Cookie（推荐）",
   "member.dropdown.hint": "账号订阅，登录即用",
   "member.waiting.title": "正在浏览器中打开登录与订阅页面…",
@@ -293,6 +280,7 @@ export const sharedZh = {
   "member.chip.planRemain": "{plan} · 余量 {pct}%",
   "member.chip.byok": "⚙ {provider}",
   "member.chip.byokConnected": "⚙ {provider} · 已连接",
+  "member.chip.byokFailed": "⚙ {provider} · 连接异常",
   "member.center.title": "用户中心",
   "member.center.memberActive": "{plan} 会员 · 生效中",
   "member.center.memberCanceled": "{plan} 会员 · 已取消",
@@ -326,7 +314,6 @@ export const sharedZh = {
   "member.ended.resubscribe": "重新订阅",
   "member.ended.resubscribeHint": "↑ 在系统浏览器打开订阅页（重新订阅后自动回到订阅额度）",
   "member.ended.planEnded": "{plan} · 已结束",
-  // components/task6/CoachPanel.tsx —— 试用在途初始化卡（2026-10-11 竞态修复）
   "trial.wait.title": "正在初始化免费试用额度…",
   "trial.wait.body": "账号已注册成功，服务端正在准备额度，就绪后自动继续。",
   "trial.wait.elapsed0": "即将就绪",
@@ -334,7 +321,6 @@ export const sharedZh = {
   "trial.wait.timeoutTitle": "免费试用额度初始化时间超出预期",
   "trial.wait.timeoutBody": "你的账号已注册成功，额度仍在服务端处理。可以稍等片刻重试，或到账号页查看状态。",
   "trial.wait.openAccount": "打开账号页",
-  // lib/coach-home.ts —— 空对话首页问候与建议 chips（批 1）
   "coach.home.greeting.morning1": "早上好，今天想练什么？",
   "coach.home.greeting.morning2": "早上好，开练前聊聊昨天的问题？",
   "coach.home.greeting.noon1": "中午好，有什么想让我看的？",
@@ -352,24 +338,19 @@ export const sharedZh = {
   "coach.home.chip.weaknessLabel": "我的弱点在哪",
   "coach.home.chip.weaknessPrompt": "结合我最近的训练数据，说说当前最大的弱点和针对性练法。",
 
-  // lib/composer.ts / lib/quote.ts / lib/discussion-bar.ts —— 输入框编排（批 1）
   "coach.analysis.fallbackLabel": "分析 #{id}",
   "coach.mention.scenarioHint": "训练场景 · 聊成绩与计划",
   "coach.quote.header": "[引用 Coach]",
   "coach.discussion.runSuffix": " · run {runId}",
 
-  // lib/provider-wizard.ts / lib/provider-helpers.ts —— Provider 向导（批 1）
   "settings.provider.wizard.customType": "自定义 OpenAI 兼容",
   "settings.provider.wizard.customProviderName": "自定义 Provider",
   "settings.provider.discovery.emptyModels": "这个 Provider 没有返回可选 Model ID，请手动填写。",
   "settings.provider.discovery.protocolFailed": "无法自动识别接口协议或读取模型列表，请选择协议后手动填写 Model ID。",
 
-  // lib/desktop.ts —— 桌面能力兜底文案（批 1；与 Rust 侧重复条目批 6 去重）
   "desktop.kovaak.scenarioUnmapped": "本机 KovaaK 没有这个场景，需要先订阅/下载。",
   "desktop.kovaak.webPreviewBlocked": "当前网页预览不能启动 KovaaK，请在桌面版中操作",
 
-  // components/kovaak/KovaakInstallGuideCard.tsx —— 「未检测到 KovaaK's」引导卡
-  // （1002 方案 A：Coach 首页空态与 History 空态共用）
   "kovaak.guide.title": "未检测到 KovaaK's",
   "kovaak.guide.body": "Aiming Cookie 的分析依赖 KovaaK's 的训练对局数据。",
   "kovaak.guide.storeLink": "前往 Steam 获取 KovaaK's",
@@ -378,7 +359,6 @@ export const sharedZh = {
   "desktop.dialog.pickVideo": "选择 MP4 录像",
   "desktop.dialog.pickCsv": "选择 KovaaK Stats CSV",
 
-  // lib/api.ts —— 知识包导入兜底错误（批 1）
   "knowledge.import.defaultError": "知识包校验未通过",
 } as const;
 

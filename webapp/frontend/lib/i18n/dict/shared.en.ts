@@ -1,29 +1,29 @@
-// 本文件＝批 0＋批 1 的英文键（冻结区：后续批次写各自分片，不改这里）。
 
-// en-US 字典：satisfies 让 tsc 强制本表与 zh-CN 键集完全一致（缺键、多键都是
-// 编译错误）。翻译口径见 .zcode/i18n-conventions.md：自然简洁的产品英文，
-// 按钮用动词短语，金额/单位/时间格式跟随原串风格。
 export const sharedEn = {
-  // components/task3/UpdatePrompt.tsx —— 桌面更新提示卡（批 0 样板）
   "update.prompt.ariaLabel": "App update notice",
   "update.prompt.title": "Version {version} is available",
   "update.prompt.noteDownloading": "Downloading the update; the app will restart automatically when it's done…",
   "update.prompt.noteDownloadedInstalling": "Download complete. Installing and restarting automatically…",
+  "update.prompt.noteRestartRequired": "The update is installed, but the app did not restart. Restart the app to finish updating.",
+  "update.prompt.noteRestartFailed": "The update is installed. Restart failed. Quit Aiming Cookie and open it again.",
   "update.prompt.noteFailed": "Update failed. Check your connection, then retry from \"App updates\" in Settings.",
   "update.prompt.noteReady": "Download the official installer and restart automatically to complete the upgrade.",
   "update.prompt.noteCoachBusy": "Coach is replying. Installing restarts the app and interrupts the current reply — you can install once the turn ends.",
   "update.prompt.retry": "Retry",
   "update.prompt.installNow": "Update now",
+  "update.prompt.restartNow": "Restart now",
   "update.prompt.later": "Later",
 
-  // lib/capture-events.ts —— 设置页「最近采集事件」人话映射（批 1）
   "capture.finalization.waitingInputData": "Waiting for input data to be written",
   "capture.finalization.waitingTrainingData": "Waiting for training data to be written",
   "capture.error.notRecording": "The app wasn't recording during this run",
   "capture.error.removedByUser": "Removed by you",
+  "capture.error.windowMismatch": "The recording covers a different time window from the official result",
   "capture.videoError.sessionMismatch": "Assetto Corsa was restarted after this run, so the replay footage wasn't kept",
   "capture.videoError.coverageGap": "No complete footage for this time window",
   "capture.videoError.pauseUnsupported": "Paused runs don't generate recordings",
+  "capture.videoError.replayExpired": "This run is older than the replay buffer",
+  "capture.videoError.windowOutOfRange": "The recording time window is outside the supported range",
   "capture.videoError.timeAlignmentUnavailable": "Time alignment failed; the recording can't be aligned with the input",
   "capture.videoError.hardwareInvalid": "Capture hardware failed to initialize",
   "capture.videoError.protocolInvalid": "Capture protocol error",
@@ -38,7 +38,6 @@ export const sharedEn = {
   "capture.traceError.attachFailed": "Failed to write the input trace",
   "capture.traceError.qualityUnknown": "Input data quality can't be determined",
   "capture.traceError.waitingSnapshot": "Waiting for the input trace to be organized",
-  // telemetry 采集子进程附着被拒的稳定 cause 码（病灶 B；诊断包 attach_causes）
   "capture.attachError.openProcessDenied": "Couldn't read game data: don't run KovaaK as administrator; if it still fails, add Aiming Cookie to your antivirus allowlist and restart capture",
   "capture.evidence.videoRecorded": "Recorded",
   "capture.evidence.traceRecorded": "Captured",
@@ -53,16 +52,12 @@ export const sharedEn = {
   "capture.status.notRecorded": "Not recorded",
   "capture.status.missing": "Missing",
 
-  // lib/contracts.ts —— 分析结果展示投影与历史状态词（批 1）
   "analysis.family.staticClicking": "Static clicking",
   "analysis.family.dynamicClicking": "Dynamic clicking",
   "analysis.family.continuousTracking": "Continuous tracking",
   "analysis.family.targetSwitching": "Target switching",
   "analysis.family.movementAiming": "Movement aiming",
   "analysis.family.unknown": "Unclassified",
-  // analysis_type 落盘值的界面词（1010 审计 P0-3 接线，History 分析行诊断类型
-  // 徽章用）：flicking 是后端对 static_clicking 的固定落盘别名，界面沿用
-  // family 词表口径；input_kinematics 是家族未识别时的基础运动学档。
   "analysis.type.flicking": "Static clicking",
   "analysis.type.inputKinematics": "Basic kinematics",
   "analysis.switching.transitionTime": "Transition time",
@@ -192,7 +187,6 @@ export const sharedEn = {
   "settings.storage.incomplete": "Incomplete captures",
   "settings.storage.orphanQuarantine": "Quarantine (not cleanable)",
 
-  // lib/metric-format.ts 与 lib/contracts.ts 共享的限制说明（批 1）
   "metric.limitation.exactScenarioGate": "Applies only to the current reviewed scenario at 1920×1080 with a single-target layout.",
   "metric.limitation.unknownMultiTargetFailClosed": "Unknown or multi-target layouts don't produce this kind of conclusion.",
   "metric.limitation.alignmentLatencySeparate": "Alignment latency is reported separately and isn't the same as tracking lag.",
@@ -223,7 +217,6 @@ export const sharedEn = {
   "metric.limitation.fireModeBasis": "Classification basis (fire mode): {kills} kills / {samples} held-button samples ({perKill} per kill).",
   "metric.limitation.densityBasis": "Classification basis (weak heuristic without raw input): {kills} kills / {seconds}s.",
 
-  // lib/metric-format.ts —— 事件/指标格式化与可用性标签（批 1）
   "metric.eventKind.kill": "Kill",
   "metric.eventKind.miss": "Miss",
   "metric.eventKind.peak": "Peak speed",
@@ -253,7 +246,6 @@ export const sharedEn = {
   "metric.availability.available": "Available",
   "metric.availability.limited": "Limited",
   "metric.availability.unavailable": "Unavailable for now",
-  // lib/member.ts —— 会员档展示文案（批 1；MEMBER_COPY getter 门面引用本块）
   "member.provider.relayLabel": "Aiming Cookie (recommended)",
   "member.dropdown.hint": "Account subscription, ready after sign-in",
   "member.waiting.title": "Opening the sign-in and subscription page in your browser…",
@@ -289,6 +281,7 @@ export const sharedEn = {
   "member.chip.planRemain": "{plan} · {pct}% left",
   "member.chip.byok": "⚙ {provider}",
   "member.chip.byokConnected": "⚙ {provider} · Connected",
+  "member.chip.byokFailed": "⚙ {provider} · Connection failed",
   "member.center.title": "Account center",
   "member.center.memberActive": "{plan} member · Active",
   "member.center.memberCanceled": "{plan} member · Canceled",
@@ -322,7 +315,6 @@ export const sharedEn = {
   "member.ended.resubscribe": "Re-subscribe",
   "member.ended.resubscribeHint": "↑ Opens the subscription page in your system browser (returns to subscription quota automatically after re-subscribing)",
   "member.ended.planEnded": "{plan} · Ended",
-  // components/task6/CoachPanel.tsx —— trial provisioning wait card (2026-10-11 race fix)
   "trial.wait.title": "Preparing your free trial credits…",
   "trial.wait.body": "Your account is registered; the server is preparing your credits and will continue automatically.",
   "trial.wait.elapsed0": "Ready soon",
@@ -330,7 +322,6 @@ export const sharedEn = {
   "trial.wait.timeoutTitle": "Trial credit setup is taking longer than expected",
   "trial.wait.timeoutBody": "Your account is registered and the server is still processing your credits. Retry in a moment, or check the account page.",
   "trial.wait.openAccount": "Open account page",
-  // lib/coach-home.ts —— 空对话首页问候与建议 chips（批 1）
   "coach.home.greeting.morning1": "Good morning! What do you want to practice today?",
   "coach.home.greeting.morning2": "Good morning! Want to talk through yesterday's issues before you start?",
   "coach.home.greeting.noon1": "Hello! Anything you'd like me to look at?",
@@ -348,24 +339,19 @@ export const sharedEn = {
   "coach.home.chip.weaknessLabel": "Where are my weaknesses",
   "coach.home.chip.weaknessPrompt": "Based on my recent training data, what's my biggest weakness right now and how should I practice for it?",
 
-  // lib/composer.ts / lib/quote.ts / lib/discussion-bar.ts —— 输入框编排（批 1）
   "coach.analysis.fallbackLabel": "Analysis #{id}",
   "coach.mention.scenarioHint": "Training scenario · Results and plans",
   "coach.quote.header": "[Quoting Coach]",
   "coach.discussion.runSuffix": " · run {runId}",
 
-  // lib/provider-wizard.ts / lib/provider-helpers.ts —— Provider 向导（批 1）
   "settings.provider.wizard.customType": "Custom OpenAI-compatible",
   "settings.provider.wizard.customProviderName": "Custom Provider",
   "settings.provider.discovery.emptyModels": "This provider returned no selectable model IDs. Enter one manually.",
   "settings.provider.discovery.protocolFailed": "Couldn't detect the API protocol or read the model list. Pick a protocol and enter the model ID manually.",
 
-  // lib/desktop.ts —— 桌面能力兜底文案（批 1；与 Rust 侧重复条目批 6 去重）
   "desktop.kovaak.scenarioUnmapped": "This scenario isn't installed in your local KovaaK. Subscribe or download it first.",
   "desktop.kovaak.webPreviewBlocked": "The web preview can't launch KovaaK. Use the desktop app.",
 
-  // components/kovaak/KovaakInstallGuideCard.tsx —— "KovaaK's not detected" guide
-  // card (1002 plan A: shared by the Coach home empty state and History empty state)
   "kovaak.guide.title": "KovaaK's not detected",
   "kovaak.guide.body": "Aiming Cookie's analyses rely on KovaaK's training match data.",
   "kovaak.guide.storeLink": "Get KovaaK's on Steam",
@@ -374,6 +360,5 @@ export const sharedEn = {
   "desktop.dialog.pickVideo": "Select an MP4 recording",
   "desktop.dialog.pickCsv": "Select a KovaaK Stats CSV",
 
-  // lib/api.ts —— 知识包导入兜底错误（批 1）
   "knowledge.import.defaultError": "Knowledge pack validation failed",
 } as const;

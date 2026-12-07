@@ -29,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -45,35 +46,20 @@ _CAMERA_GLOB = "camera_probe_out_*.jsonl"
 _INPUT_NAME = "input_log.jsonl"
 _PROCESSED_SUBDIR = "processed"
 _PIDS_FILE = "pids.json"
-# [fix 2026-09-30] 子进程合并日志 {role}.log 的死亡尾部截取上限（对齐本文件
-# finalize.log 尾部截 8000 字符的既有先例；.log 命名避免撞三个数据 glob）。
 _CHILD_LOG_TAIL_CHARS = 8000
-# [fix 病灶B 2026-10-06] tp1.Proc OpenProcess 失败消息的稳定 cause 码（机读归因）。
-# 只认已知码：未知 token 不收录、不编造解释（与前端"未知码原样显示"合同对齐）。
 _KNOWN_ATTACH_CAUSES = frozenset({"open_process_denied", "open_process_failed"})
 _ATTACH_CAUSE_RE = re.compile(r"cause=([A-Za-z0-9_]+)")
 _FINALIZE_TIMEOUT_SECONDS = 300.0
 _TERMINATE_TIMEOUT_SECONDS = 5.0
-# [fix 2026-10-17 评审#1] 切窗回执投递回 runtime 事件循环的有界等待。回执必须
-# 在 completion barrier 之前生效，但切窗线程不得无限等 loop（shutdown/卡死时
-# 有界返回）。
 _CUT_RECEIPT_TIMEOUT_SECONDS = 5.0
-# 按局增量切窗（2026-09-29）：stats 局窗口 → 冻结活文件窗口切片 → cleaner/merge
-# 增量产物落 cleaned/incr/<cut-id>/，watcher 增量索引入库——游戏不退场也能出
-# 深度遥测（对齐 mp4/raw-input 的按局收尾语义）。全量收尾仍在退场时兜底。
-_CUT_PRE_MARGIN_S = 10.0        # 前垫：接住略早于 stats 锚的出生事件
-_CUT_POST_MARGIN_S = 5.0        # 后垫：死亡/收尾余量
-_CUT_INPUT_EXTRA_MARGIN_S = 15.0  # 输入通道再放宽（对齐互相关的点击邻域）
+_CUT_PRE_MARGIN_S = 10.0
+_CUT_POST_MARGIN_S = 5.0
+_CUT_INPUT_EXTRA_MARGIN_S = 15.0
 _INCR_SUBDIR = "incr"
 
-# [rb P1-16 2026-10-11] 采集子进程死亡自动拉起（点点拍板「可以救」）：滑动窗
-# 防抖——60 秒窗口内最多拉起 2 次；超限或拉起本身失败即明确失败（稳定 cause
-# 码 + 日志 + 诊断投影，设置页状态点据此转红），绝不静默降级、也不无限重启
-# （崩溃循环会烧 CPU 且每轮都产生半截原始件）。
 _RESTART_WINDOW_SECONDS = 60.0
 _RESTART_MAX_IN_WINDOW = 2
 
-# 在途按局切窗登记（进程级）：分析侧据此给导入一个有界落地窗口。
 _RUN_CUT_EVENTS: dict[int, threading.Event] = {}
 _RUN_CUT_LOCK = threading.Lock()
 
@@ -100,6 +86,27 @@ def managed_capture_roots(data_root: Path | None = None) -> tuple[Path, Path]:
     base = Path(data_root) if data_root else config.DATA_ROOT
     root = base / "external-capture"
     return root / "sessions", root / "cleaned"
+
+
+def _recording_year(session_dir: Path, raw: Path) -> int:
+    try:
+        anchor = datetime.strptime(session_dir.name, "session-%y%m%d-%H%M%S")
+    except ValueError:
+        try:
+            anchor = datetime.fromtimestamp(raw.stat().st_mtime)
+        except OSError:
+            return datetime.now().year
+
+    # Raw filenames contain the local month and day but omit the year. A session
+    # can stay open across New Year, and a December file can close in January.
+    stamp = raw.stem.removeprefix("target_poll_out_")
+    candidates = []
+    for year in (anchor.year - 1, anchor.year, anchor.year + 1):
+        try:
+            candidates.append(datetime.strptime(f"{year}{stamp}", "%Y%m%d_%H%M%S"))
+        except ValueError:
+            continue
+    return min(candidates, key=lambda date: abs(date - anchor)).year if candidates else anchor.year
 
 
 def resolve_scripts_dir() -> Path | None:
@@ -140,10 +147,10 @@ def run_telemetry_child(script_name: str, argv: list[str]) -> None:
     """desktop-runtime-entry 的 ``--telemetry-child`` 模式。
 
     打包态 sys.executable 是 frozen 运行时本体，不能 ``python script.py``；
-    与 --visual-worker 同款先例：主程序以脚本为主入口重新执行。脚本依赖按
+    主程序以脚本为主入口重新执行。脚本依赖按
     文件名同目录解析（tp1/names），先把目录挂上 sys.path。
     """
-    _force_utf8_stdio()  # telemetry_capture/ 9 个文件的中文 print 依赖 utf-8 stdio
+    _force_utf8_stdio()
     import runpy
 
     scripts_dir = resolve_scripts_dir()
@@ -235,17 +242,13 @@ class TelemetryCaptureService:
         self.sessions_root, self.cleaned_root = managed_capture_roots(self.data_root)
         self.scripts_dir = Path(scripts_dir) if scripts_dir else resolve_scripts_dir()
         self.poll_interval = poll_interval
-        # 退场缓冲：采集脚本松开原始件句柄、游戏侧落盘收尾都需要几秒。
         self.finalize_grace_seconds = finalize_grace_seconds
-        # 收尾失败（如 WinError 32 句柄竞争）后的自动重试间隔。
         self.finalize_retry_seconds = finalize_retry_seconds
         self._game_processes_fn = game_processes_fn or find_game_processes
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._children: dict[str, subprocess.Popen] = {}
-        # 已上报死亡的子进程 role：避免每次轮询重复 log/落盘。
         self._dead_children: set[str] = set()
-        # [fix 2026-09-30] 死亡子进程的 {role}.log 尾部（diagnostics 的 child_log_tail）。
         self._child_log_tails: dict[str, str] = {}
         self._session_dir: Path | None = None
         self._game_present = False
@@ -253,25 +256,15 @@ class TelemetryCaptureService:
         self._last_error: str | None = None
         self._last_finalize: dict[str, object] = {}
         self._next_finalize_retry_epoch = 0.0
-        # 按局增量切窗簿记：run_id → outcome（去重 + 诊断可见）。
         self._run_cuts: dict[int, str] = {}
         self._last_cut: dict[str, object] = {}
-        # 最近一次切窗三通道冻结读的总耗时（毫秒，诊断可见）。
         self._last_cut_freeze_ms: float | None = None
-        # 切窗请求被前置守卫拒绝的累计计数（原因 → 次数）。守卫静默 return
-        # 会让「三通道零产出」机器在诊断里看起来一切正常，必须可见。
         self._run_cut_rejections: dict[str, int] = {}
-        # [fix 病灶B 2026-10-06] 最近一次拒绝的根因说明（原因 → "<role>:<cause>"）。
-        # no_session_outputs（附着从未成功被误标为零产出）的机读归因。
         self._run_cut_rejection_details: dict[str, str] = {}
-        # [rb P1-16 2026-10-11] 自动拉起簿记：滑动窗内的拉起时刻、生命周期累计、
-        # 当前会话是否已耗尽预算（耗尽 = 该会话不再拉起，明确失败状态）。
         self._restart_epochs: list[float] = []
         self._restarts_total = 0
         self._restart_exhausted = False
         self._last_restart: dict[str, object] | None = None
-        # [fix 2026-10-17 评审#1] 切窗回执的落盘事件循环（desktop_runtime 启动
-        # 时经 set_receipt_loop 登记），使 run meta 读改写收敛到 loop 线程。
         self._receipt_loop: asyncio.AbstractEventLoop | None = None
 
     def set_receipt_loop(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -283,7 +276,6 @@ class TelemetryCaptureService:
         """
         self._receipt_loop = loop
 
-    # ------------------------------------------------------------------ 生命周期
 
     def start(self) -> bool:
         """常驻拉起三通道 + 起监控线程。返回是否实际启动。"""
@@ -323,7 +315,6 @@ class TelemetryCaptureService:
             self._thread = None
         self._terminate_children()
         if self._session_dir is not None and any(self._session_dir.glob(_RAW_GLOB)):
-            # 运行中直接关 AC：原始件留给下次启动扫尾收尾。
             self._state = "pending_finalize"
         else:
             self._state = "idle"
@@ -331,7 +322,6 @@ class TelemetryCaptureService:
 
     def diagnostics(self) -> dict[str, object]:
         session = self._session_dir.name if self._session_dir else None
-        # 尾部现场只读一次，child_log_tail 与 attach_causes 共用同一份。
         child_log_tail = self._collect_child_log_tails()
         return {
             "version": "telemetry_capture.v1",
@@ -342,15 +332,8 @@ class TelemetryCaptureService:
             "session": session,
             "children": sorted(self._children),
             "last_error": self._last_error,
-            # [fix 2026-09-30] 死亡子进程的合并日志尾部（可选：无死亡/无日志时 None）。
-            # [fix 2026-10-03] 活着但零产出的子进程同样不可见——现在活/死都收
-            # 尾部：活着 role 现场读 {role}.log，死亡 role 用终态尾部。
             "child_log_tail": child_log_tail,
-            # [fix 病灶B 2026-10-06] 每 role 的附着被拒稳定 cause 码（从上面同一
-            # 份尾部现算：有界、无状态；只认已知码，未知/无 token 的 role 缺席）。
             "attach_causes": _scan_attach_causes(child_log_tail),
-            # [fix 2026-10-03] 会话目录三通道产出清单：零产出机器（子进程活着
-            # 但从未写数据）的指纹，与 run_cut_rejections 一起定位切窗为何空转。
             "session_outputs": self._session_output_counts(),
             "last_finalize": self._last_finalize,
             "last_cut": dict(self._last_cut) if self._last_cut else None,
@@ -359,15 +342,8 @@ class TelemetryCaptureService:
                 1 for rid in self._run_cuts if run_cut_pending(rid)
             ),
             "run_cut_rejections": dict(self._run_cut_rejections),
-            # [fix 病灶B 2026-10-06] 最近一次拒绝的根因说明（"<role>:<cause>"），
-            # 加性字段：no_session_outputs 不再只是"没产出"的悬案。
             "run_cut_rejection_details": dict(self._run_cut_rejection_details),
-            # [perf 2026-10-06 C] 切窗增量读的全量回退累计（乱序守卫/毒化文件/
-            # 截断），回退绝不静默。
             "freeze_full_scan_fallbacks": _freeze_full_scan_fallbacks(),
-            # [rb P1-16 2026-10-11] 自动拉起簿记（additive）：生命周期累计、最近
-            # 一次拉起尝试、预算是否耗尽。耗尽 = 死亡通道将缺席到下一会话，
-            # 公开投影与设置页状态点据此明确转红，不做恒绿假象。
             "child_restarts_total": self._restarts_total,
             "last_child_restart": (
                 dict(self._last_restart) if self._last_restart else None
@@ -385,10 +361,6 @@ class TelemetryCaptureService:
             "target_files": 0,
             "camera_files": 0,
             "input_log": False,
-            # [fix P1-15 2026-10-11] is_file() 对僵尸通道失明：input_logger 落盘
-            # 失败停通道后文件仍在（恒 True），只有字节停涨能暴露"活着但零产出"。
-            # 加性字段：input_log_bytes 供指纹对比（两次采样不涨 + 进程活着 =
-            # 僵尸），input_log 布尔保留不动。
             "input_log_bytes": 0,
         }
         if self._session_dir is not None:
@@ -414,7 +386,6 @@ class TelemetryCaptureService:
                 if tail:
                     tails[role] = tail
         for role, tail in self._child_log_tails.items():
-            # 死亡子进程的终态尾部兜底（活 role 现场读已覆盖则不重复写）。
             tails.setdefault(role, tail)
         return tails if tails else None
 
@@ -422,7 +393,6 @@ class TelemetryCaptureService:
         """[fix 病灶B 2026-10-06] 每 role 的附着被拒稳定 cause 码（拒绝记账用）。"""
         return _scan_attach_causes(self._collect_child_log_tails())
 
-    # ------------------------------------------------------------------ 内部
 
     def _monitor_loop(self) -> None:
         while not self._stop_event.wait(self.poll_interval):
@@ -430,13 +400,11 @@ class TelemetryCaptureService:
             try:
                 present = bool(self._game_processes_fn())
             except Exception as error:
-                # 检测失败必须落盘可见（只记内存会让错误在轮询里静默打转）。
                 log.exception("telemetry capture game detection failed")
                 self._last_error = f"game_detect_failed: {error}"
                 self._persist_diagnostics()
                 continue
             if present == self._game_present:
-                # 游戏不在场且会话仍有未归档原始件：收尾失败自动重试。
                 if (not present and self._session_dir is not None
                         and any(self._session_dir.glob(_RAW_GLOB))
                         and time.time() >= self._next_finalize_retry_epoch):
@@ -446,7 +414,6 @@ class TelemetryCaptureService:
             self._game_present = present
             self._persist_diagnostics()
             if not present:
-                # 退场缓冲：等采集脚本退出采样循环、松开原始件句柄。
                 self._stop_event.wait(self.finalize_grace_seconds)
                 self._state = "finalizing"
                 self._persist_diagnostics()
@@ -489,7 +456,6 @@ class TelemetryCaptureService:
     def _restart_child(self, role: str, returncode: int) -> None:
         """死亡通道的预算内自动拉起；超限/失败折损为稳定 cause 码（不抛出）。"""
         if self._restart_exhausted:
-            # 会话预算已耗尽：保持明确失败状态，不再尝试（cause 码维持可诊断）。
             self._last_error = f"restart_exhausted: {role} rc={returncode}"
             return
         now = time.time()
@@ -508,8 +474,6 @@ class TelemetryCaptureService:
             return
         session_dir = self._session_dir
         if session_dir is None:
-            # 无会话目录则无处落 {role}.log 与产出件；按拉起失败记因（有界：
-            # 计入预算，不让 monitor 线程每轮空转重试）。
             self._record_restart_attempt(role, returncode, now, ok=False,
                                          cause="restart_failed_no_session")
             return
@@ -556,7 +520,6 @@ class TelemetryCaptureService:
                 role, cause, len(self._restart_epochs), _RESTART_MAX_IN_WINDOW,
             )
             if len(self._restart_epochs) >= _RESTART_MAX_IN_WINDOW:
-                # 失败也吃预算：预算被失败尝试打满时同样进入明确失败状态。
                 self._restart_exhausted = True
                 self._last_error = f"restart_exhausted: {role} ({cause})"
 
@@ -567,16 +530,10 @@ class TelemetryCaptureService:
             self._last_error = f"finalize_failed: {error}"
             log.exception("telemetry capture finalize failed")
 
-    # ------------------------------------------------------------------ 按局增量切窗
 
     def _report_cut_state(
         self, run_id: int, state: str, error: str | None = None,
     ) -> None:
-        # [fix 2026-10-07 W4] 切窗状态回写 run meta（拒绝/受理/完成）。回写失败
-        # 只记日志，不碍切窗主链路。
-        # [fix 2026-10-17 评审#1] 已登记 receipt loop 时经单次投递回 loop 落盘
-        # （与其余 run meta 写方串行）；未附 loop（独立测试/无 runtime）保持
-        # 旧直写。
         try:
             from . import kovaak_run_store
 
@@ -613,7 +570,6 @@ class TelemetryCaptureService:
         except RuntimeError:
             current = None
         if current is loop:
-            # 已在事件循环上（request_run_cut 的拒绝/受理路径）：同步落盘。
             kovaak_run_store.set_run_telemetry_cut_state_sync(
                 run_id, config.DESKTOP_LOCAL_PROFILE, state, error,
             )
@@ -677,18 +633,12 @@ class TelemetryCaptureService:
             return False
         if (self._session_dir is None or not self._game_present
                 or not any(self._session_dir.glob(_RAW_GLOB))):
-            # 拒绝原因细分：会话缺失 / 游戏不在场 / 会话目录无 target 产出件。
-            # 后者 = 三通道零产出机器的指纹（b1 报障形态），必须可诊断。
             if self._session_dir is None:
                 reason = "session_missing"
             elif not self._game_present:
                 reason = "game_absent"
             else:
                 reason = "no_session_outputs"
-                # [fix 病灶B 2026-10-06] 零产出的常见根因是附着被拒（tp1
-                # OpenProcess err=5 → 子进程从未写产出件）。拒绝记账附上稳定
-                # cause 码说明；说明描述最近一次拒绝，无 cause 时清掉旧说明，
-                # 避免过期归因。既有 reason 码不动。
                 attach_denied = ",".join(
                     f"{role}:{cause}"
                     for role, cause in sorted(self._attach_causes().items())
@@ -707,7 +657,6 @@ class TelemetryCaptureService:
             self._record_run_cut_rejection("cut_staging_unavailable")
             self._report_cut_state(run_id, "rejected", "cut_staging_unavailable")
             return False
-        # 请求即登记（pending）：跨线程去重 + 诊断的 in-flight 计数都以此为准。
         self._run_cuts[run_id] = "pending"
         self._report_cut_state(run_id, "accepted")
         event = threading.Event()
@@ -721,7 +670,6 @@ class TelemetryCaptureService:
             )
             thread.start()
         except Exception as error:
-            # 启动失败必须回收登记，否则该 run 的分析每次都白等满超时。
             self._run_cuts[run_id] = "spawn_failed"
             self._last_error = f"cut_spawn_failed: {error}"
             self._record_run_cut_rejection("cut_spawn_failed")
@@ -737,7 +685,7 @@ class TelemetryCaptureService:
         self, run_id: int, window_start_ms: int, window_end_ms: int,
         event: threading.Event,
     ) -> None:
-        _lower_current_thread_priority()  # [perf 2026-10-06 A] 切窗线程让路前台
+        _lower_current_thread_priority()
         outcome = "error"
         try:
             outcome = self._cut_run_window_inner(run_id, window_start_ms, window_end_ms)
@@ -746,11 +694,6 @@ class TelemetryCaptureService:
             log.exception("telemetry run cut failed run=%s", run_id)
         finally:
             self._run_cuts[run_id] = outcome
-            # [fix 2026-10-17 评审#1] 正常路径回执先于 completion barrier 生效：
-            # 已附 receipt loop 时 _report_cut_state 阻塞到 loop 落盘完成才返
-            # 回，之后的登记清除 + event.set 放行的分析等待必然看到本次回执。
-            # 降级例外：loop 不可投递/超时/write_failed 时不写，只留 cause 级
-            # error 日志（receipt 缺失可查、不静默），barrier 照常有界放行。
             self._report_cut_state(
                 run_id, "ok" if outcome == "ok" else "failed",
                 None if outcome == "ok" else str(outcome),
@@ -776,7 +719,7 @@ class TelemetryCaptureService:
         self, run_id: int, window_start_ms: int, window_end_ms: int,
     ) -> str:
         session_dir = self._session_dir
-        assert session_dir is not None  # request_run_cut 已守卫
+        assert session_dir is not None
         cut_id = f"cut-run{run_id}-{int(time.time() * 1000)}"
         frozen_dir = session_dir / "cuts" / cut_id
         cut_dir = self.cleaned_root / _INCR_SUBDIR / cut_id
@@ -788,7 +731,7 @@ class TelemetryCaptureService:
         input_hi = hi + _CUT_INPUT_EXTRA_MARGIN_S
 
         frozen_targets: list[Path] = []
-        freeze_t0 = time.perf_counter()   # [perf 2026-10-06 C] 切窗冻结读耗时打点
+        freeze_t0 = time.perf_counter()
         for raw in sorted(session_dir.glob(_RAW_GLOB)):
             dst = frozen_dir / raw.name
             if _freeze_windowed_jsonl(raw, dst, "target", lo, hi) > 0:
@@ -797,11 +740,10 @@ class TelemetryCaptureService:
             return "no_target_data"
 
         frozen_camera = None
-        # 多附着会话会有多份相机文件（每次附着新锚新文件）；按窗口产出挑选
-        # 真覆盖本局的那个，而不是按文件名取最新（退场全量收尾沿用旧语义）。
         for camera in sorted(session_dir.glob(_CAMERA_GLOB), key=lambda p: p.name):
             dst = frozen_dir / camera.name
-            if _freeze_windowed_jsonl(camera, dst, "camera", lo, hi) > 0:
+            if _freeze_windowed_jsonl(
+                    camera, dst, "camera", lo, hi, count_event="cam") > 0:
                 frozen_camera = dst
                 break
         input_log = session_dir / _INPUT_NAME
@@ -812,50 +754,46 @@ class TelemetryCaptureService:
                 frozen_input = dst
         self._last_cut_freeze_ms = (time.perf_counter() - freeze_t0) * 1000.0
 
-        outcome = self._run_finalize_step(
-            self._child_argv("cleaner.py")
-            + [str(f) for f in frozen_targets]
-            + ["--outdir", str(cut_dir),
-               "--epoch-min", repr(lo), "--epoch-max", repr(hi),
-               # [carryover v2 2026-10-09] carryover 锚=stats 锚判据的前垫宽度，
-               # 显式传本服务的切窗前垫常量，防两处常量漂移
-               "--carryover-pre-margin", repr(_CUT_PRE_MARGIN_S)],
-            label="cleaner.py",
-        )
-        if outcome != "ok":
-            return f"cleaner_{outcome}"
-        index_path = cut_dir / "rounds_index.json"
-        if not index_path.is_file():
-            return "cleaner_no_index"
-        try:
-            index = json.loads(index_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return "cut_index_unreadable"
-        rounds_by_stem = {
-            str(source.get("source", "")): source.get("rounds") or []
-            for source in index.get("sources", []) or []
-            if isinstance(source, dict)
-        }
-        merged_any = False
-        for target in frozen_targets:
-            stem = target.stem
-            # merge 硬约束：轮目录名（=冻结件名）须带 MMDD_HHMMSS 后缀定粗锚，
-            # 因此冻结件必须保留原始文件名（见 merge_channels.find_index_and_source）。
-            if not rounds_by_stem.get(f"{stem}.jsonl"):
-                continue
-            if frozen_camera is None or frozen_input is None:
-                continue
-            merge_outcome = self._run_finalize_step(
-                self._child_argv("merge_channels.py") + [
-                    "--round-dir", str(cut_dir / stem),
-                    "--camera", str(frozen_camera),
-                    "--input", str(frozen_input),
-                    "--year", str(datetime.now().year),
-                ],
-                label="merge_channels.py",
+        with self._cut_finalize_runner(bundle=frozen_camera is not None and frozen_input is not None) as step:
+            outcome = step(
+                self._child_argv("cleaner.py")
+                + [str(f) for f in frozen_targets]
+                + ["--outdir", str(cut_dir),
+                   "--epoch-min", repr(lo), "--epoch-max", repr(hi),
+                   "--carryover-pre-margin", repr(_CUT_PRE_MARGIN_S)],
+                label="cleaner.py",
             )
-            merged_any = merged_any or merge_outcome == "ok"
-        # 冻结件只是切窗原料，产物已落 cut_dir；留着只会占盘，清掉。
+            if outcome != "ok":
+                return f"cleaner_{outcome}"
+            index_path = cut_dir / "rounds_index.json"
+            if not index_path.is_file():
+                return "cleaner_no_index"
+            try:
+                index = json.loads(index_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return "cut_index_unreadable"
+            rounds_by_stem = {
+                str(source.get("source", "")): source.get("rounds") or []
+                for source in index.get("sources", []) or []
+                if isinstance(source, dict)
+            }
+            merged_any = False
+            for target in frozen_targets:
+                stem = target.stem
+                if not rounds_by_stem.get(f"{stem}.jsonl"):
+                    continue
+                if frozen_camera is None or frozen_input is None:
+                    continue
+                merge_outcome = step(
+                    self._child_argv("merge_channels.py") + [
+                        "--round-dir", str(cut_dir / stem),
+                        "--camera", str(frozen_camera),
+                        "--input", str(frozen_input),
+                        "--year", str(_recording_year(session_dir, session_dir / target.name)),
+                    ],
+                    label="merge_channels.py",
+                )
+                merged_any = merged_any or merge_outcome == "ok"
         _remove_tree_quietly(frozen_dir)
         any_rounds = any(
             rounds_by_stem.get(f"{t.stem}.jsonl") for t in frozen_targets
@@ -886,8 +824,6 @@ class TelemetryCaptureService:
         self._children = spawned
         self._dead_children = set()
         self._child_log_tails = {}
-        # [rb P1-16] 新会话重新获得完整拉起预算：滑动窗时刻与耗尽标记一并清零
-        # （累计计数保留——它是进程生命周期诊断值，不是预算）。
         self._restart_epochs = []
         self._restart_exhausted = False
         self._last_restart = None
@@ -920,23 +856,11 @@ class TelemetryCaptureService:
     ) -> subprocess.Popen:
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         if os.name == "nt":
-            # [perf 2026-10-06 A] 采集子进程降到低于正常优先级：AC 在后台常驻
-            # 时不得与前台游戏平等抢 CPU（用户报障：开 AC 打 KovaaK's 卡顿）。
             flags |= subprocess.BELOW_NORMAL_PRIORITY_CLASS
-        # 自适应偏移表的用户缓存必须落用户数据目录：打包版内嵌表只读，写不进去
         child_env = dict(os.environ,
                          AIMING_COOKIE_OFFSETS_CACHE=str(config.DATA_ROOT / "offsets.local.json"),
-                         # [fix 2026-09-30] 子进程输出恒 utf-8：中文 Windows 默认
-                         # cp936 会把崩溃 traceback 打成乱码，日志文件按 utf-8 解不开。
                          PYTHONIOENCODING="utf-8",
-                         # [fix 2026-10-07 W1] stdout 重定向到文件时默认 8KB 块缓冲，
-                         # 采集脚本全用无 flush 的 print → {role}.log 在子进程存活期
-                         # 恒空，attach_causes/child_log_tail 全失明（10-07 报障包
-                         # 分诊盲区根因）。
                          PYTHONUNBUFFERED="1")
-        # [fix 2026-09-30] 子进程 stdout/stderr 合并落会话目录 {role}.log（此前
-        # DEVNULL 吞掉一切未捕获异常，rc=1 无从定位）。开不出来（如用户数据目录
-        # 在已拔出的移动盘）就降级回 DEVNULL + warning，绝不让拉起整体失败。
         try:
             log_stream = (session_dir / f"{role}.log").open("a", encoding="utf-8")
         except OSError as error:
@@ -956,7 +880,6 @@ class TelemetryCaptureService:
                 creationflags=flags,
             )
         finally:
-            # 子进程持有 dup 出的独立句柄；父侧句柄即可关闭，不随服务存续泄漏。
             if log_stream is not None:
                 log_stream.close()
 
@@ -1031,7 +954,7 @@ class TelemetryCaptureService:
                 continue
             if ctime <= 0:
                 continue
-            handle = kernel32.OpenProcess(0x0001 | 0x0800, False, pid)  # TERMINATE|QUERY_LIMITED
+            handle = kernel32.OpenProcess(0x0001 | 0x0800, False, pid)
             if not handle:
                 continue
             try:
@@ -1050,13 +973,10 @@ class TelemetryCaptureService:
         camera = _latest_by_name(session_dir.glob(_CAMERA_GLOB))
         input_log = session_dir / _INPUT_NAME
         use_sidecars = camera is not None and input_log.is_file()
-        year = str(datetime.now().year)
         processed_dir = session_dir / _PROCESSED_SUBDIR
         processed_dir.mkdir(exist_ok=True)
         results: dict[str, str] = {}
         merge_status: dict[str, str] = {}
-        # cleaner 一次吃本会话全部原始件（index 是覆写式单文件，逐文件跑会让
-        # 后一次覆盖前一次的 sources 覆盖），产出一个总 rounds_index.json。
         outcome = self._run_finalize_step(
             self._child_argv("cleaner.py") + [
                 str(f) for f in raw_files
@@ -1078,15 +998,13 @@ class TelemetryCaptureService:
         for target_file in raw_files:
             stem = target_file.stem
             round_dir = self.cleaned_root / stem
-            # 旁车（views/inputs）是增强不是门槛：merge fail-closed 拒绝对齐时
-            # 轮次照常入库，旁车缺失记录在案；原始件不重试（结果确定性相同）。
             if use_sidecars:
                 outcome = self._run_finalize_step(
                     self._child_argv("merge_channels.py") + [
                         "--round-dir", str(round_dir),
                         "--camera", str(camera),
                         "--input", str(input_log),
-                        "--year", year,
+                        "--year", str(_recording_year(session_dir, target_file)),
                     ],
                     label="merge_channels.py",
                 )
@@ -1097,7 +1015,6 @@ class TelemetryCaptureService:
             try:
                 os.replace(target_file, processed_dir / target_file.name)
             except OSError as error:
-                # 归档是簿记不是数据门槛（轮次此刻已入库）；失败留给自动重试。
                 self._last_error = f"archive_pending: {error}"
                 results[stem] = "ok_archive_pending"
         self._last_finalize = {
@@ -1112,12 +1029,61 @@ class TelemetryCaptureService:
             session_dir.name, results, merge_status,
         )
 
+    @contextmanager
+    def _cut_finalize_runner(self, *, bundle: bool):
+        if not bundle or "_run_finalize_step" in vars(self):
+            yield self._run_finalize_step
+            return
+
+        command = [sys.executable]
+        if not getattr(sys, "frozen", False):
+            command.append(str(Path(__file__).resolve().parents[2] / "scripts/desktop-runtime-entry.py"))
+        command.extend(["--telemetry-child", "finalize_bundle"])
+        try:
+            child = subprocess.Popen(
+                command, cwd=self.scripts_dir, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                text=True, encoding="utf-8", creationflags=_finalize_creation_flags(),
+            )
+        except OSError as error:
+            log.warning("could not start finalize bundle, using separate steps: %s", error)
+            yield self._run_finalize_step
+            return
+
+        with child, concurrent.futures.ThreadPoolExecutor(max_workers=1) as reader:
+            def step(argv, *, label):
+                if child.poll() is not None:
+                    return self._run_finalize_step(argv, label=label)
+                args = argv[len(self._child_argv(label)):]
+                try:
+                    child.stdin.write(json.dumps([label, args]) + "\n")
+                    child.stdin.flush()
+                    line = reader.submit(child.stdout.readline).result(_FINALIZE_TIMEOUT_SECONDS)
+                    if not line:
+                        rc = child.wait(timeout=_TERMINATE_TIMEOUT_SECONDS)
+                        if rc:
+                            return self._finalize_result(label, subprocess.CompletedProcess(argv, rc, "", ""))
+                        raise OSError(f"finalize bundle exited before {label} receipt")
+                    rc, out, err = json.loads(line)
+                except (OSError, ValueError, TimeoutError, subprocess.TimeoutExpired) as error:
+                    child.kill()
+                    child.wait()
+                    cause = f"{label} timeout after {_FINALIZE_TIMEOUT_SECONDS}s" if isinstance(error, TimeoutError) else str(error)
+                    self._last_error = f"finalize_step_failed: {cause}"
+                    return "error"
+                return self._finalize_result(label, subprocess.CompletedProcess(argv, rc, out, err))
+
+            try:
+                yield step
+            finally:
+                child.stdin.close()
+                if child.poll() is None:
+                    try:
+                        child.wait(timeout=_TERMINATE_TIMEOUT_SECONDS)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+
     def _run_finalize_step(self, argv: list[str], *, label: str) -> str:
         """跑单步收尾子进程；stdout/stderr 落会话 finalize.log；失败折损为返回码。"""
-        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        if os.name == "nt":
-            # [perf 2026-10-06 A] 同 _spawn_process：收尾子进程不与前台游戏抢 CPU。
-            flags |= subprocess.BELOW_NORMAL_PRIORITY_CLASS
         try:
             completed = subprocess.run(  # noqa: S603 - argv 由本模块固定拼装
                 argv,
@@ -1125,16 +1091,17 @@ class TelemetryCaptureService:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                # 子进程出口已统一为 UTF-8（1.4.15）；父进程读管道不指定 encoding 时
-                # GBK 机器按 locale 解码，收尾中文输出会 UnicodeDecodeError 打死 reader。
                 encoding="utf-8",
                 errors="replace",
                 timeout=_FINALIZE_TIMEOUT_SECONDS,
-                creationflags=flags,
+                creationflags=_finalize_creation_flags(),
             )
         except (OSError, subprocess.TimeoutExpired) as error:
             self._last_error = f"finalize_step_failed: {error}"
             return "error"
+        return self._finalize_result(label, completed)
+
+    def _finalize_result(self, label: str, completed: subprocess.CompletedProcess) -> str:
         self._append_finalize_log(label, completed)
         if completed.returncode != 0:
             self._last_error = f"finalize_step_exit={completed.returncode}"
@@ -1157,11 +1124,17 @@ class TelemetryCaptureService:
 
     def _persist_diagnostics(self) -> None:
         snapshot = self.diagnostics()
-        snapshot.pop("session", None)  # 会话名不入诊断导出（与 watcher 同款脱敏思路）
+        snapshot.pop("session", None)
         try:
             file_store.write_json("diagnostics/telemetry-capture.json", snapshot)
         except Exception:
             log.exception("telemetry capture diagnostics write failed")
+
+
+def _finalize_creation_flags() -> int:
+    if os.name == "nt":
+        return subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS
+    return 0
 
 
 def _lower_current_thread_priority() -> None:
@@ -1170,7 +1143,6 @@ def _lower_current_thread_priority() -> None:
     失败只记 debug 不阻断——降优先级是优化不是正确性依赖。
     """
     try:
-        # CURRENT_THREAD 伪句柄 = (HANDLE)-2；THREAD_PRIORITY_BELOW_NORMAL = -1
         ok = ctypes.windll.kernel32.SetThreadPriority(
             ctypes.c_void_p(-2), -1)
     except Exception as error:  # noqa: BLE001 - 非 Windows/ctypes 缺失一律不阻断
@@ -1227,14 +1199,12 @@ class _FreezeState:
 
     def __init__(self, channel: str) -> None:
         self.channel = channel
-        self.offset = 0                       # 下次增量读起始字节（行边界）
-        self.safe_epoch: float | None = None  # 已安全推进到的 epoch 判据（守卫用）
-        # 已见 clock_map 的 (字节位, stripped 原文)，按文件序——增量路径按序
-        # 重发位于记账点之前的行，保证与全量读法字节级一致。
+        self.offset = 0
+        self.safe_epoch: float | None = None
         self.clock_lines: list[tuple[int, str]] = []
-        self.anchor: float | None = None      # target/camera 锚（文件首部）
-        self.first_delta: float | None = None  # input 锚（文件首部）
-        self.poisoned = False                 # 完整坏行 → 本会话内永远全量回退
+        self.anchor: float | None = None
+        self.first_delta: float | None = None
+        self.poisoned = False
 
     def reset(self, channel: str) -> None:
         self.channel = channel
@@ -1247,7 +1217,6 @@ class _FreezeState:
 
 _FREEZE_LOCK = threading.Lock()
 _FREEZE_STATE: dict[Path, _FreezeState] = {}
-# 全量回退累计计数（诊断可见；切窗线程持 _FREEZE_LOCK 期间递增）。
 _FREEZE_FULL_SCAN_FALLBACKS = 0
 
 
@@ -1271,6 +1240,7 @@ def _freeze_safe_epoch_threshold(channel: str, hi_epoch_s: float) -> float:
 
 def _freeze_windowed_jsonl(
     src: Path, dst: Path, channel: str, lo_epoch_s: float, hi_epoch_s: float,
+    *, count_event: str | None = None,
 ) -> int:
     """把正在被采集进程追加的 JSONL 按绝对纪元窗冻结成副本。
 
@@ -1282,7 +1252,8 @@ def _freeze_windowed_jsonl(
     [perf 2026-10-06 C] 增量读：按文件记账（_FREEZE_STATE）从上次安全推进点
     继续读，clock_map 行由缓存按序重发，输出与全量重读字节级等价。offset 只
     推进到「首个数据行 epoch ≥ 本局 end（input 再减 extra margin）」处，撕裂
-    半行下次重读（=现行为等价）。全量回退（全部可观测，计入诊断
+    半行下次重读（=现行为等价）。count_event 用于按指定事件返回窗口数据行数。
+    全量回退（全部可观测，计入诊断
     freeze_full_scan_fallbacks）：首次见到该文件（正常首扫，不计）、新窗口 lo
     早于记账 safe_epoch（stats 乱序/回放）、文件被截断、poisoned 文件（完整
     坏行——全量读法在此 break 且其后永不可达，增量绝不允许越过，本会话内
@@ -1305,7 +1276,6 @@ def _freeze_windowed_jsonl(
             state = _FreezeState(channel)
             _FREEZE_STATE[key] = state
         elif not use_incremental and state.safe_epoch is not None:
-            # 有记账却不能用：乱序守卫 / poisoned / 通道不符。
             _FREEZE_FULL_SCAN_FALLBACKS += 1
             if not state.poisoned:
                 log.warning(
@@ -1318,7 +1288,6 @@ def _freeze_windowed_jsonl(
         start = state.offset if use_incremental else 0
         try:
             if key.stat().st_size < start:
-                # 文件被截断/替换（正常采集只追加，不该发生）：回退全量，可观测。
                 _FREEZE_FULL_SCAN_FALLBACKS += 1
                 log.warning(
                     "telemetry freeze truncated-file fallback path=%s", key.name)
@@ -1334,15 +1303,12 @@ def _freeze_windowed_jsonl(
             with key.open("rb") as source, \
                     dst.open("w", encoding="utf-8") as target:
                 if use_incremental:
-                    # 只保留并重发位于记账点之前的 clock_map 原文行（锚/首
-                    # delta 已在 state 内）；[start, …) 区间的旧缓存项由本次
-                    # 扫描重新入账，避免重切窗口造成重复条目。输出行序仍按
-                    # 文件位单调，与全量读法一致。
                     state.clock_lines = [
                         e for e in state.clock_lines if e[0] < start]
                     for _line_pos, stripped in state.clock_lines:
                         target.write(stripped + "\n")
-                        kept += 1
+                        if count_event is None or count_event == "clock_map":
+                            kept += 1
                 source.seek(start)
                 for raw_line in source:
                     line_start = pos
@@ -1357,20 +1323,16 @@ def _freeze_windowed_jsonl(
                         record = json.loads(stripped)
                     except ValueError:
                         if complete:
-                            # 一行完整带换行却解析失败：全量读法在此 break 且
-                            # 其后永不可达。标记 poisoned，本会话内永远回退
-                            # 全量（增量若越过会读到全量读不到的行）。
                             if not state.poisoned:
                                 state.poisoned = True
                                 log.warning(
                                     "telemetry freeze poisoned file "
                                     "(complete bad line) path=%s", key.name)
-                        break  # 采集进程写了一半的尾行：到此为止
+                        break
                     if not isinstance(record, dict):
                         if complete:
                             last_nl = pos
                         continue
-                    # 单行坏记录（缺字段/非数值）只跳过该行，绝不中断整个冻结。
                     try:
                         ev = record.get("ev")
                         if channel == "input":
@@ -1381,7 +1343,8 @@ def _freeze_windowed_jsonl(
                                     )
                                 state.clock_lines.append((line_start, stripped))
                                 target.write(stripped + "\n")
-                                kept += 1
+                                if count_event is None or count_event == ev:
+                                    kept += 1
                                 if complete:
                                     last_nl = pos
                                 continue
@@ -1396,16 +1359,11 @@ def _freeze_windowed_jsonl(
                                     state.anchor = float(record["t"])
                                 state.clock_lines.append((line_start, stripped))
                                 target.write(stripped + "\n")
-                                kept += 1
+                                if count_event is None or count_event == ev:
+                                    kept += 1
                                 if complete:
                                     last_nl = pos
                                 continue
-                            # death 行（死亡边沿）与 flag 行（坐标缺席帧的 dc
-                            # 补采，cleaner 死亡账本的步证来源）与 frame 同域
-                            # 同锚，放行。[fix 2026-10-17 评审#3] 白名单此前漏
-                            # flag：冻结件丢掉 dc 0→1 步进，cleaner 把同 tick
-                            # 的 death 行判 unbacked → 生命边界并段、
-                            # reorg_audit.ok 翻 false、T2K 失真。
                             if channel == "target" and ev not in (
                                     None, "frame", "death", "flag"):
                                 if complete:
@@ -1425,7 +1383,8 @@ def _freeze_windowed_jsonl(
                             epoch = base + float(record["t"])
                             if lo_epoch_s <= epoch <= hi_epoch_s:
                                 target.write(stripped + "\n")
-                                kept += 1
+                                if count_event is None or count_event == ev:
+                                    kept += 1
                         if complete:
                             last_nl = pos
                             if epoch is not None and threshold_pos is None \
@@ -1437,8 +1396,6 @@ def _freeze_windowed_jsonl(
                         continue
         except OSError:
             return kept
-        # 记账推进：只能推进到首个达标数据行处；未出现则推到文件末尾最后一个
-        # 完整行边界（撕裂半行留在原地，下次重读=现行为等价）。
         state.offset = threshold_pos if threshold_pos is not None else last_nl
         state.safe_epoch = threshold
         return kept

@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import datetime
 import asyncio
+import ctypes
 import json
 import logging
 import os
 import re
-import subprocess
 import sys
 import zipfile
 from pathlib import Path as FilePath
@@ -46,6 +46,7 @@ from .read_models import (
     build_product_state_v1,
     build_task_detail_v1,
     build_task_list_v1,
+    video_decode_preroll_ms,
 )
 from .contracts import (
     UnsupportedContractVersion,
@@ -127,13 +128,6 @@ from kovaak_tracker.coach import knowledge_pack
 router = APIRouter(prefix="/api")
 log = logging.getLogger(__name__)
 
-# ── B1 错误码表 ─────────────────────────────────────────────────────────────
-# HTTPException detail 从裸中文字符串升级为 {code, message[, args]}：
-# - code 是稳定标识符（<域>.<语义>，snake_case 段），前端字典键
-#   api.error.<code 转驼峰段>（lib/i18n/dict/task6.*.ts）；
-# - message 是现行中文原文逐字保留——老客户端（不认 code）与前端缺码兜底都读它；
-# - args 携带动态值（磁盘 MB、扩展名等），供前端字典 {占位符} 插值。
-# 带动态文案的 raise 用 message= 覆盖表值并传 args。
 _ERROR_TEXT: dict[str, str] = {
     "session.not_found": "session 不存在",
     "session.forbidden": "无权访问此 session",
@@ -177,7 +171,6 @@ def _request_locale(request: Request) -> str:
     request.state；直接调用本模块函数的测试路径缺 state 时回落 zh-CN）。"""
     return getattr(request.state, "locale", "zh-CN")
 
-# user_id 经 auth.get_request_user_id 校验(路径安全字符集)。
 _ALLOWED_VIDEO_EXTS = {".mp4"}
 
 
@@ -360,13 +353,54 @@ def _reveal_in_explorer(path: FilePath) -> None:
     """
     if sys.platform != "win32":
         raise OSError("reveal in file manager is only supported on Windows")
-    # explorer /select, 要求反斜杠路径；Popen 不等待资源管理器退出。
-    # Windows 合法路径可含逗号，而 explorer 会在 /select, 后的逗号处截断：
-    # 路径含 "," 时退化为打开父目录（仍定位到该文件的文件夹）。
-    if "," in str(path):
-        subprocess.Popen(["explorer", str(path.parent)])
-        return
-    subprocess.Popen(["explorer", f"/select,{path}"])
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+    co_initialize = ole32.CoInitialize
+    co_initialize.argtypes = [ctypes.c_void_p]
+    co_initialize.restype = ctypes.c_long
+    co_uninitialize = ole32.CoUninitialize
+    co_uninitialize.argtypes = []
+    co_task_mem_free = ole32.CoTaskMemFree
+    co_task_mem_free.argtypes = [ctypes.c_void_p]
+    co_task_mem_free.restype = None
+    parse_display_name = shell32.SHParseDisplayName
+    parse_display_name.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong),
+    ]
+    parse_display_name.restype = ctypes.c_long
+    open_folder_and_select = shell32.SHOpenFolderAndSelectItems
+    open_folder_and_select.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_ulong,
+    ]
+    open_folder_and_select.restype = ctypes.c_long
+
+    result = co_initialize(None)
+    if result < 0:
+        raise OSError(f"CoInitialize failed (HRESULT 0x{result & 0xFFFFFFFF:08X})")
+    pidl = ctypes.c_void_p()
+    try:
+        result = parse_display_name(str(path), None, ctypes.byref(pidl), 0, None)
+        if result < 0:
+            raise OSError(
+                f"SHParseDisplayName failed (HRESULT 0x{result & 0xFFFFFFFF:08X})"
+            )
+        result = open_folder_and_select(pidl, 0, None, 0)
+        if result < 0:
+            raise OSError(
+                "SHOpenFolderAndSelectItems failed "
+                f"(HRESULT 0x{result & 0xFFFFFFFF:08X})"
+            )
+    finally:
+        if pidl.value:
+            co_task_mem_free(pidl)
+        co_uninitialize()
 
 
 @router.post("/storage/reveal", response_model=StorageRevealResponse)
@@ -441,18 +475,13 @@ async def get_capture_status(
     _: None = Depends(require_desktop_token),
 ):
     """Aggregate native coordinator status with path-free Run attachments."""
-    # 遥测整理摘要独立于主状态读取：主投影失败时队列深度仍可透出。
     telemetry_summary = _current_telemetry_capture_summary(request)
     try:
-        # 1s 轮询专用轻投影：不做全量 summaries 投影、不触发任何 session
-        # 解析或重扫描（native status 本身 1-2ms，必须与重活拆开）。
         runs = await kovaak_run_store.list_kovaak_run_attachments(
             config.DESKTOP_LOCAL_PROFILE,
         )
         native_status = None
         if config.NATIVE_CAPTURE_CONTROL_ADDR and config.NATIVE_CAPTURE_CONTROL_SECRET:
-            # Status polls must not inherit the 65 s read timeout sized for
-            # replay exports; a slow control link would stall the settings page.
             client = _native_capture_status_client(request)
             native_status = await asyncio.to_thread(client.status)
         elif bool(config.NATIVE_CAPTURE_CONTROL_ADDR) != bool(
@@ -609,8 +638,6 @@ def _raise_product_command_error(
         "internal_error": 500,
     }
     status = (status_overrides or {}).get(code, default_statuses.get(code, 409))
-    # B1：ProductCommandError/RetryNotAllowed 已带稳定英文 code，转换点原样透传
-    # （前端字典键 api.error.<code>）；message 保留 zh 供老客户端与缺码兜底。
     raise HTTPException(status, _error_detail(code, message=message))
 
 
@@ -656,9 +683,6 @@ async def get_current_training(
     else:
         items = await training_plan_store.list_plan_items(x_user_id, current["plan_id"])
         if not items:
-            # Coach 侧 generate_draft 不物化 per-item 记录：items 注册表为空
-            # 时回退投影 plan_payload.items（plan-builder 口语化契约），否则
-            # 激活计划后顶栏训练卡会整个消失（幽灵 active 计划）。
             items = _coach_payload_items(current.get("plan_payload"))
         projection = build_current_training_v1(plan=current, items=items, locale=locale)
     return CurrentTrainingResponse(**projection)
@@ -771,14 +795,12 @@ def _kovaak_watcher_health_from_snapshot(snapshot: object) -> Optional[str]:
         return None
     watchers = [item for item in snapshot.get("watchers") or [] if isinstance(item, dict)]
     if not watchers:
-        # 自动发现失败且用户未确认过目录：运行时根本没有可盯的目录。
         return "no_candidates"
     if any(
         isinstance(item.get("supported_count"), int) and item["supported_count"] > 0
         for item in watchers
     ):
         return "ingesting"
-    # 目录 missing 或尚未识别到任何受支持文件（大概率未开启统计导出）。
     return "not_exporting"
 
 
@@ -841,8 +863,6 @@ async def _kovaak_local_directories_response_async(
     *,
     activation: str,
 ) -> KovaaKLocalDirectoriesResponse:
-    # 与 PUT 的 reconfigure 同理：构造响应要做目录解析 + 对两个目录全量
-    # iterdir/stat（含读 watcher 快照 JSON），大 stats 目录或慢盘会阻塞事件循环。
     return await asyncio.to_thread(
         lambda: _kovaak_local_directories_response(
             activation=activation,
@@ -889,8 +909,6 @@ async def save_kovaak_local_directories(
         activation = "runtime_unavailable"
     else:
         try:
-            # reconfigure 内部 join 每个 watcher 最长 2s，必须放到线程里执行，
-            # 否则会阻塞事件循环上所有并发请求。
             outcome = await asyncio.to_thread(
                 lambda: service.reconfigure(
                     stats_dirs=[stats_dir],
@@ -960,7 +978,6 @@ async def get_kovaak_run(
         run = await analysis_service.get_run(config.DESKTOP_LOCAL_PROFILE, run_id)
     except analysis_service.ProductCommandError as exc:
         status = 403 if exc.code == "forbidden" else 404
-        # 与 evidence 移除路径同码同文案（kovaak.run_*），跨端点一键一义。
         code = "kovaak.run_forbidden" if exc.code == "forbidden" else "kovaak.run_not_found"
         raise HTTPException(status, _error_detail(code, message=exc.message)) from exc
     return KovaaKRunItem(**run)
@@ -1035,11 +1052,16 @@ async def analyze_kovaak_run(
 ):
     """Freeze one owned Run through the shared product-command application handler."""
     video_source = None
+    video_error = None
     if request.video_path:
-        video_source = FilePath(_validate_local_input_path(
-            request.video_path, allowed_exts=_ALLOWED_VIDEO_EXTS, label="视频",
-            code_prefix="upload.video",
-        ))
+        try:
+            video_source = FilePath(_validate_local_input_path(
+                request.video_path, allowed_exts=_ALLOWED_VIDEO_EXTS, label="视频",
+                code_prefix="upload.video",
+            ))
+        except HTTPException as exc:
+            video_error = exc.detail["code"]
+            log.warning("analysis replay rejected run_id=%s code=%s", run_id, video_error)
     result = await analysis_service.execute_trusted_analysis_create(
         config.DESKTOP_LOCAL_PROFILE,
         run_id,
@@ -1048,6 +1070,7 @@ async def analyze_kovaak_run(
         profile_default=(request.profile_default.model_dump() if request.profile_default else None),
         manual_override=(request.manual_override.model_dump() if request.manual_override else None),
         managed_video_source=video_source,
+        managed_video_error=video_error,
         idempotency_key=idempotency_key,
         allow_parallel=request.allow_parallel,
         force=request.force,
@@ -1120,7 +1143,6 @@ async def delete_session(
     except SessionForbidden as exc:
         raise HTTPException(403, _error_detail("session.forbidden")) from exc
     except SessionNotDeletable as exc:
-        # queue 内部码是泛化的 "active"；对外转成 session 域稳定码。
         raise HTTPException(409, _error_detail("session.delete_active", message=exc.message)) from exc
     return DeleteSessionResponse(**out)
 
@@ -1145,7 +1167,7 @@ async def retry_session(
     session = await queue.get_session(
         returned_id if isinstance(returned_id, int) else session_id, locale=locale,
     )
-    if session is None:  # Defensive: retry handler succeeded only for an existing session.
+    if session is None:
         raise HTTPException(404, _error_detail("session.not_found"))
     return _session_status_response(session, locale=locale)
 
@@ -1189,8 +1211,6 @@ async def delete_calibration_profile(
     )
 
 
-# Intro Session：首启开场分析的用户自述档案 + 本地数据摘要
-# ---------------------------------------------------------------------------
 
 
 @router.get("/user-profile")
@@ -1266,8 +1286,6 @@ async def get_coach_intro_context(x_user_id: str = Depends(get_request_user_id))
         return empty
 
 
-# Coach 页:视频流 + 时间轴 markers
-# ---------------------------------------------------------------------------
 
 
 @router.get(
@@ -1387,7 +1405,6 @@ async def _session_video_decode_preroll_ms(session: dict, user_id: str) -> int:
         and stamped >= 0
     ):
         return int(round(stamped))
-    from .worker_visual_producers import video_decode_preroll_ms
 
     run_id = session.get("kovaak_run_id")
     if isinstance(run_id, int) and not isinstance(run_id, bool):
@@ -1445,8 +1462,6 @@ async def list_session_evidence_segments(
         raise HTTPException(404, _error_detail("evidence.unavailable")) from None
 
     projected: list[FrontendEvidenceSegment] = []
-    # MP4 PTS 0 sits preroll ms inside the canonical window start; without
-    # this correction every seek lands ~0.1s late.
     preroll_ms = await _session_video_decode_preroll_ms(s, x_user_id)
     for raw in list(artifact.get("evidence_segments") or [])[:64]:
         if not isinstance(raw, dict):
@@ -1515,7 +1530,6 @@ async def get_session_timeline(
     if isinstance(meta.get("fps"), (int, float)) and not isinstance(meta.get("fps"), bool):
         fps = int(meta["fps"])
 
-    # duration:优先 meta.duration_s,fallback meta.duration_frames
     duration_frames = None if is_v2 else 0
     if isinstance(meta.get("duration_frames"), (int, float)) and not isinstance(
         meta.get("duration_frames"), bool,
@@ -1564,8 +1578,6 @@ async def get_session_timeline(
     return Timeline(fps=fps, duration_frames=duration_frames, events=events)
 
 
-# --------------------------------------------------------------- 外部遥测（ExternalTelemetryRun）
-# 数据合同见 docs/EXTERNAL_TELEMETRY_IMPORT.md；上游格式 FORMAT.md v2（只读）。
 
 _EXTERNAL_RUN_ID_RE = re.compile(r"ext-[0-9a-f]{16}")
 
@@ -1716,7 +1728,6 @@ async def list_external_runs(
     limit: int = Query(100, ge=1, le=500),
     _: None = Depends(require_desktop_token),
 ):
-    # 外部库目录遍历 + 台账整读是同步 I/O，放线程池避免占住事件循环。
     metas = await asyncio.to_thread(
         external_telemetry_store.list_external_runs, limit=limit,
     )
@@ -1733,7 +1744,6 @@ async def get_external_run(
     external_run_id: str,
     _: None = Depends(require_desktop_token),
 ):
-    # id 直接拼进 DATA_ROOT 相对路径：白名单校验防路径穿越。
     if _EXTERNAL_RUN_ID_RE.fullmatch(external_run_id) is None:
         raise HTTPException(404, "external run not found")
     meta = external_telemetry_store.load_meta(external_run_id)
@@ -1742,16 +1752,9 @@ async def get_external_run(
     return ExternalRunDetailResponse(schema_version="external_run_detail.v1", run=meta)
 
 
-# 知识包管理（kb-sdk plan C6；WP-10）
-# ---------------------------------------------------------------------------
-# 官方档置顶语义由前端处理，本组端点只管理已安装的第三方包与 active 指针。
-# 激活在写完 config 后即时调用 sidecar 的 /knowledge/rematerialize 重物化，
-# 切换立刻生效；sidecar 不可达时降级，并在 warnings 里如实说明
-# 「重启应用后生效」（backend 不拥有 sidecar 进程生命周期）。
 
 
 _PACK_PARITY_TIMEOUT_SECONDS = 5.0
-# B3 i18n：知识包 warnings 双目录（settings 页直显；键＝稳定语义 id，非错误码）。
 _PACK_WARNING_TEXTS = {
     "sidecar_applied": {
         "zh-CN": "知识库切换已生效，下一次对话即使用新知识库口径",
@@ -1824,7 +1827,6 @@ def _read_pack_registry_doc(source: FilePath) -> Optional[dict]:
             ]
             if not names:
                 return None
-            # 单一包装目录时取最浅者；validate_pack 已确认布局合法。
             return json.loads(zf.read(min(names, key=lambda n: (n.count("/"), len(n)))))
     except (OSError, ValueError, KeyError, zipfile.BadZipFile):
         return None
@@ -1842,7 +1844,6 @@ async def _sidecar_parity_validate_registry(registry_doc: dict) -> tuple[Optiona
             resp = await client.post(
                 url,
                 json=registry_doc,
-                # sidecar 对 healthz 之外的路由要求本次启动令牌（与桌面端同 env）。
                 headers={"X-Aiming-Cookie-Desktop-Token": config.DESKTOP_LAUNCH_TOKEN},
             )
     except Exception:
@@ -1874,7 +1875,6 @@ async def _sidecar_rematerialize_knowledge() -> Optional[dict]:
         async with httpx.AsyncClient(timeout=_PACK_PARITY_TIMEOUT_SECONDS) as client:
             resp = await client.post(
                 url,
-                # sidecar 对 healthz 之外的路由要求本次启动令牌（与桌面端同 env）。
                 headers={"X-Aiming-Cookie-Desktop-Token": config.DESKTOP_LAUNCH_TOKEN},
             )
     except Exception:
@@ -1933,7 +1933,6 @@ async def import_knowledge_pack(
         )
     registry_doc = await asyncio.to_thread(_read_pack_registry_doc, source)
     if registry_doc is None:
-        # 校验刚通过却读不回 registry 只可能是源被并发删除；拒绝而非静默安装。
         return _pack_rejected_422(
             "knowledge_pack_unreadable",
             ["cannot read knowledge/registry.json from the pack source"],

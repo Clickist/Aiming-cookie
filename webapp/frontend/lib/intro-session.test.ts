@@ -4,12 +4,9 @@ import { test } from "node:test";
 import { triggerIntroSession } from "./intro-session";
 import type { IntroSessionCreated, IntroSessionStatus } from "./intro-session";
 
-// 首启「开场分析」触发逻辑（PRD §6.1.1）纯行为锁定：有可见消息短路不重复创建；
-// flag 未置或 flag 已置但会话空白（Provider 当时不可用被闸门拦下）都发幂等 POST
-// 让 sidecar 补跑；失败静默降级。React 侧的 ref 守卫与路由复用由
-// tests/intro-session-source.test.ts 做源码断言。
 
 const created = (sessionId: number): IntroSessionCreated => ({
+  created: true,
   session_id: sessionId,
   run_ref: `agent_run:${sessionId}`,
   provider_ready: true,
@@ -54,8 +51,6 @@ test("created flag set but session still empty: re-posts for self-heal without r
       return created(12);
     },
   });
-  // 会话早已存在：不返回 created=true（否则前端会重复打开/闪一次旧会话），
-  // 但确实发了 POST 让 sidecar 在 Provider 恢复后补跑 kickoff。
   assert.deepEqual(result, { created: false, sessionId: 12 });
   assert.equal(createCalls, 1);
 });

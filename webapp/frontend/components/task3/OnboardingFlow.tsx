@@ -1,15 +1,5 @@
 "use client";
 
-/**
- * Onboarding「连接模型服务」（线框 ①/①a/①b，v3.3）。
- *
- * 步骤 1 是 Provider 选择：会员档「Aiming Cookie（推荐）」置顶（①），选中并
- * 「下一步」后整页换成会员登录流（①a 等待 / ①b 三中间态），不走 API key 表单；
- * BYOK（自定义 Provider 与其余目录档）路径与升级前完全一致。
- *
- * 铁律⑤：未连通 Provider 不放行主界面——会员流的「继续」只在连通测试通过后亮。
- * 铁律①：客户端内不出现登录表单、套餐选择与支付界面——一律弹系统浏览器。
- */
 
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -36,6 +26,7 @@ import {
 } from "@/lib/api";
 import { isDesktopRuntime, openExternalUrl, setDesktopCaptureEnabled } from "@/lib/desktop";
 import { useT, type TranslateFn } from "@/lib/i18n";
+import { writeOnboardingCompletedFlag } from "@/lib/onboarding-cache";
 import { ACCOUNTS_BASE_URL } from "@/lib/infra-urls";
 import { MEMBER_COPY, maskEmail, parseMemberDeepLink } from "@/lib/member";
 import {
@@ -66,7 +57,6 @@ import { Button, Field, FieldControl, Notice } from "@/ui/primitives";
 import { startWindowDragging, TauriWindowControls } from "@/components/task3/TauriWindowControls";
 
 
-/** 授权页等外链：桌面端 opener 唤默认浏览器（WebView2 拦 _blank）。 */
 function handleExternalClick(event: { preventDefault(): void }, url: string): void {
   void import("@/lib/desktop").then(({ isDesktopRuntime, openExternalUrl }) => {
     if (isDesktopRuntime()) {
@@ -79,14 +69,10 @@ function handleExternalClick(event: { preventDefault(): void }, url: string): vo
 type ConnectionState = "idle" | "loading" | "authorizing" | "testing" | "ready" | "failed";
 type OpenMenu = "provider" | "protocol" | "model" | null;
 
-/** 会员流状态机的四个可见态（①a 等待 / ①b 态1 未订阅 / ①b 态2 会员直连 / ①b 态3 连通失败）。 */
 type MemberStage = "waiting" | "not_subscribed" | "member" | "test_failed";
 
 const CUSTOM_PROVIDER_ID = "custom";
-/** 订阅页（契约 §0：落地页 origin 白名单含 accounts）。①b 态1 一键回订阅页。 */
 const MEMBER_SUBSCRIBE_URL = `${ACCOUNTS_BASE_URL}/pay`;
-/** 轮询兜底间隔（1009 野外案，RFC 8628 device flow 形态）：deep-link 被浏览器吞时
- * 等待页的自救通道。3s 与 deep-link 即时回跳并存，谁先到谁消费（行一次性）。 */
 const MEMBER_POLL_INTERVAL_MS = 3000;
 const CUSTOM_PROTOCOLS: Record<CustomProviderKind, { label: string; discovery: CustomProviderProtocol }> = {
   custom_openai_compatible: {
@@ -125,16 +111,12 @@ export function OnboardingFlow() {
   const [operation, setOperation] = useState<ProviderAuthOperation | null>(null);
   const [promptValue, setPromptValue] = useState("");
   const [message, setMessage] = useState("");
-  // message 的并行 tone（1010 审计 P0-2）：该通道原先一律按 error 渲染，
-  // 「连接成功」也走红横幅（红=成功语义反转）。按 Notice 既有词表分
-  // success/info/error 三档；缺省 error 保持失败提示的既有视觉。
   const [messageTone, setMessageTone] = useState<"success" | "info" | "error">("error");
   const [catalogUnavailable, setCatalogUnavailable] = useState(false);
   const [captureOptIn, setCaptureOptIn] = useState(false);
   const [captureStatus, setCaptureStatus] = useState<CaptureStatusV1 | null>(null);
   const [finishing, setFinishing] = useState(false);
   const [desktop, setDesktop] = useState(false);
-  // ── 会员流（①a/①b）──────────────────────────────────────────────────────
   const memberSelected = providerId !== "" && isMemberWizardType(providerId) && !custom;
   const [memberStage, setMemberStage] = useState<MemberStage>("waiting");
   const [memberMe, setMemberMe] = useState<MemberMe | null>(null);
@@ -165,11 +147,6 @@ export function OnboardingFlow() {
     [providerId, providers],
   );
 
-  // 态1 死锁止血（1002）：无订阅用户过不了订阅页验证闸（要先跑一局才有
-  // verified_at），跑一局又必须先过 onboarding 第 1 步。试用余量 > 0 时给
-  // 态1 加「先免费体验」出口（放行第 2 步；分析完成 verified_at 落库后
-  // 订阅页自动解锁）。trial 不可用时态1 保持现状（parseTrialState 宽松
-  // 解析，/me 形状不对一律 null，fail-open）。
   const memberTrialAvailable = useMemo(() => {
     const trial = parseTrialState(memberMe);
     return trial !== null && trial.analysesRemaining > 0;
@@ -179,7 +156,6 @@ export function OnboardingFlow() {
     setDesktop(isDesktopRuntime());
   }, []);
 
-  /** 收到 deep-link / 手动重试后的收口：刷新会员状态并决定中间态（①b）。 */
   const syncMemberState = useCallback(async (): Promise<MemberMe | null> => {
     const status = await fetchMemberStatus().catch(() => null);
     if (!status || !status.ok || !status.logged_in) {
@@ -191,12 +167,10 @@ export function OnboardingFlow() {
       setMemberStage("member");
       return status.me;
     }
-    // 已登录但无有效订阅（态1）；本地已有 JWT 时也走这里（换机/重装快路径）。
     setMemberStage("not_subscribed");
     return status.me;
   }, []);
 
-  /** 连通测试（铁律⑤ 的放行门）：态2 直连路径也要过这一关。 */
   const probeMemberConnection = useCallback(async (): Promise<boolean> => {
     try {
       const { testMemberConnection } = await import("@/lib/api");
@@ -216,22 +190,14 @@ export function OnboardingFlow() {
     }
   }, [t]);
 
-  /**
-   * RC1（dc 覆盖死结）：生成新 device_code 之前，先把未消费的 pending deep-link
-   * 拿旧 dc 试换一次。sidecar 只存一个待用 dc（member.json 的 pending），新
-   * start 一旦覆盖，旧浏览器页的票就结构上救不回来了。返回 true = 本轮不生成
-   * 新 dc（换票成功或瞬态失败待重试）；false = 放行新一轮登录。
-   */
   const consumePendingDeepLinkBeforeRestart = useCallback(async (): Promise<boolean> => {
     const entry = peekPendingDeepLink();
     if (!entry) return false;
     const link = parseMemberDeepLink(entry.url);
     if (!link || !link.ticket || !link.dc) {
-      // 无票可换（scene=open 等兜底形态）：不留着挡道，放行新流。
       clearPendingDeepLink(entry.url);
       return false;
     }
-    // 瞬态失败累计到上限后不再阻塞新流（终态失败不受此限，直接放行）。
     if (entry.attempts >= PENDING_MAX_ATTEMPTS) {
       noteMemberDeepLinkEvent("pending deep-link retries exhausted; starting a new flow");
       return false;
@@ -249,12 +215,10 @@ export function OnboardingFlow() {
         clearPendingDeepLink(entry.url);
         return false;
       }
-      // 瞬态失败（sidecar 抖动 / 账号服务不可达）：保留 pending，暂不覆盖 dc。
       stagePendingDeepLink(entry.url);
       noteMemberDeepLinkEvent(`pending deep-link exchange failed transiently: ${result.code}`);
       return true;
     } catch (error) {
-      // sidecar 未就绪：ticket 未被消费，保留 pending，暂不覆盖 dc。
       stagePendingDeepLink(entry.url);
       noteMemberDeepLinkEvent(
         `pending deep-link deferred (runtime unavailable): ${error instanceof Error ? error.message : String(error)}`,
@@ -265,11 +229,6 @@ export function OnboardingFlow() {
     }
   }, [syncMemberState]);
 
-  /**
-   * 换票第一步 + 打开系统浏览器（契约 §3.1/§3.2）：device/start → login_url →
-   * 系统浏览器。客户端停留等待页，只等 deep-link，不轮询。
-   * RC1：起流（覆盖 dc）之前先尝试消费未完成的 pending deep-link。
-   */
   const startMemberFlow = useCallback(async (): Promise<void> => {
     setMemberStage("waiting");
     setMemberMessage("");
@@ -291,28 +250,22 @@ export function OnboardingFlow() {
     }
   }, [consumePendingDeepLinkBeforeRestart, t]);
 
-  /** 「重新打开浏览器页面」：复用已起的 login_url；没有则重起一轮 device_code。 */
   const reopenMemberBrowser = useCallback(async (): Promise<void> => {
     if (memberLoginUrl) {
       try {
         await openExternalUrl(memberLoginUrl);
         return;
       } catch {
-        /* 落到重起一轮 */
       }
     }
     await startMemberFlow();
   }, [memberLoginUrl, startMemberFlow]);
 
-  // 选中会员档即起流（线框 ① 注：选中后按钮变「登录并订阅」→ 打开系统浏览器）。
   useEffect(() => {
     if (!memberSelected) return;
     void startMemberFlow();
   }, [memberSelected, startMemberFlow]);
 
-  // deep-link 监听：只在会员流内消费；scene 无关，拒绝与降级依旧不弹错误
-  // （§3.3-7）。RC1：只在处理落定后标记 handled；瞬态失败（sidecar 未就绪/
-  // 网络）把 URL 暂存重试，不再让一次性 ticket 无声丢失。
   const handledUrlsRef = useRef(new Set<string>());
   useEffect(() => {
     if (!memberSelected || !desktop) return undefined;
@@ -330,8 +283,6 @@ export function OnboardingFlow() {
       const link = parseMemberDeepLink(sourceUrl);
       if (!link) return;
       if (link.scene === "open" || !link.ticket || !link.dc) {
-        // §3.2 触发 2：无 ticket 的第二次跳转（支付成功唤醒）不报错，只用已有
-        // 凭证刷新；会员态变化照常推进中间态。无一次性消费，直接落定。
         await syncMemberState();
         for (const url of fresh) handledUrlsRef.current.add(url);
         return;
@@ -342,17 +293,14 @@ export function OnboardingFlow() {
         if (disposed) return;
         if (!result.ok) {
           if (isTerminalExchangeCode(result.code)) {
-            // dc 不匹配 / ticket 过期 / 已消费：重试无意义，落定为「用已有凭证刷新」。
             for (const url of fresh) handledUrlsRef.current.add(url);
           } else {
-            // network_error：票可能还没被消费，暂存等 sidecar 就绪后重试。
             stagePendingDeepLink(sourceUrl);
             noteMemberDeepLinkEvent(`onboarding exchange failed transiently: ${result.code}`);
           }
           await syncMemberState();
           return;
         }
-        // 换票已落定（连通测试结果不影响票的消费事实）：标记并清暂存。
         for (const url of fresh) handledUrlsRef.current.add(url);
         clearPendingDeepLink(sourceUrl);
         if (result.connection_ok === false) {
@@ -366,8 +314,6 @@ export function OnboardingFlow() {
         const me = await syncMemberState();
         if (me?.member) setMemberStage("member");
       } catch (error) {
-        // RC1：sidecar 未就绪等瞬态失败——ticket 未被消费，暂存等重试，
-        // 不标记 handled（标记了这张一次性票就永久丢了）。
         stagePendingDeepLink(sourceUrl);
         noteMemberDeepLinkEvent(
           `onboarding exchange deferred: ${error instanceof Error ? error.message : String(error)}`,
@@ -377,7 +323,6 @@ export function OnboardingFlow() {
       }
     };
 
-    // 暂存重试（RC1）：与 lib/member-deeplink 同节奏的本地轮询兜底。
     const retryPending = () => {
       if (disposed) return;
       const entry = peekPendingDeepLink();
@@ -392,7 +337,6 @@ export function OnboardingFlow() {
         const { getCurrent, onOpenUrl } = await import("@tauri-apps/plugin-deep-link");
         if (disposed) return;
         unlisten = await onOpenUrl((urls) => {
-          // 到达必留痕（1018 报障的可观测缺口）：与 lib/member-deeplink 同口径。
           noteMemberDeepLinkEvent(describeMemberDeepLinkUrls(urls, "event"));
           void process(urls);
         });
@@ -407,7 +351,6 @@ export function OnboardingFlow() {
         }
         await process(current);
       } catch {
-        // 插件不可用：不影响其余路径（手动重开、BYOK）。
       }
     })();
 
@@ -419,24 +362,15 @@ export function OnboardingFlow() {
     };
   }, [memberSelected, desktop, syncMemberState]);
 
-  // 已存会员档（换机/重装）直接进 ①b 态2：先取一次会员态，再连通测试。
   useEffect(() => {
     if (!memberSelected || !desktop) return;
     void (async () => {
       const me = await syncMemberState();
       if (me?.member) await probeMemberConnection();
     })();
-    // 只在选中会员档时跑一次；deep-link 到达由上面的监听推进。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [memberSelected, desktop]);
 
-  // 会员流轮询兜底（1004）：等待页原本只等 deep-link、不轮询；登录回来进态1
-  // 后也不刷新——而服务端试用令牌是 /me 惰性补发（异步入队+发货，实测 30 秒
-  // 到 4 分钟落库），首次 /me 必然 active=false，态1 会停在「打开订阅页」付费
-  // 墙按钮上不自动变「先免费体验」（1003 走查「冻结在发放前快照、重启才恢复」
-  // 的根因；用户被指去 /pay 又被验证闸弹回，死环）。两类态保持轮询：
-  // waiting（deep-link 唤起失败的兜底）与 not_subscribed 且试用未激活（等补发
-  // 落库）；试用一到位或推进到 member 即停，不空转。
   useEffect(() => {
     if (!memberSelected || !desktop) return undefined;
     const keepPolling = memberStage === "waiting"
@@ -448,11 +382,6 @@ export function OnboardingFlow() {
     return () => window.clearInterval(timer);
   }, [memberSelected, desktop, memberStage, memberTrialAvailable, syncMemberState]);
 
-  // 登录轮询兜底（1009 野外案，RFC 8628 device flow 形态）：deep-link 被浏览器
-  // 吞掉（协议弹窗拒掉/策略拦截）时，上面的 syncMemberState 轮询救不了——sidecar
-  // 还没拿到票，/api/me 永远未登录。这里直接问「dc 是否已被认领」，认领即换票，
-  // 与 deep-link 汇合同一推进路径；pending/error 继续轮询（网络抖动正是要救的
-  // 场景），stopped 给指引后由用户重开登录自然起新 dc 恢复轮询。
   const pollLoginInflightRef = useRef(false);
   useEffect(() => {
     if (!memberSelected || !desktop || memberStage !== "waiting") return undefined;
@@ -465,12 +394,9 @@ export function OnboardingFlow() {
         if (disposed) return;
         if (result.outcome === "pending" || result.outcome === "error") return;
         if (result.outcome === "stopped") {
-          // 1018：poll 终态后 sidecar 会清本地 pending，后续轮询转 no_pending——
-          // 保持首次终态文案（「已过期/已失效」），不被「没有进行中的登录」顶掉。
           if (result.code !== "no_pending") setMemberMessage(result.message);
           return;
         }
-        // done：与 deep-link 成功同一推进路径（连通测试失败 → test_failed）。
         if (result.connection_ok === false) {
           const me = await syncMemberState();
           if (!disposed && me?.member) {
@@ -482,7 +408,6 @@ export function OnboardingFlow() {
         const me = await syncMemberState();
         if (!disposed && me?.member) setMemberStage("member");
       } catch {
-        // sidecar 未就绪等瞬态失败：保持等待下一轮。
       } finally {
         pollLoginInflightRef.current = false;
       }
@@ -606,9 +531,6 @@ export function OnboardingFlow() {
       .catch(() => setCaptureStatus(null));
   }, [desktop, step]);
 
-  // 探针成功即名单落盘（sidecar 发现层）：重拉目录让内置档模型下拉立即
-  // 出现实时发现的模型（含 pinned 目录未收录的新模型）。失败静默——原快照
-  // 名单仍可用。
   const refreshCatalogModels = () => {
     void getProviderCatalog()
       .then((next) => {
@@ -697,7 +619,8 @@ export function OnboardingFlow() {
         || status.runtime_health === "unavailable"
       ) throw new Error("capture_not_ready");
       const state = await completeOnboarding("connected");
-      if (state.availability !== "available") throw new Error("unavailable");
+      if (state.availability !== "available" || state.onboarding_completed !== true) throw new Error("unavailable");
+      writeOnboardingCompletedFlag(true);
       router.push("/");
     } catch {
       setMessage(t("onboarding.capture.saveFailed"));
@@ -710,9 +633,6 @@ export function OnboardingFlow() {
   const selectedCustomModel = customModels.find((model) => model.model_id === customModel);
   const selectedModelLabel = selectedModel?.model_name ?? selectedModel?.model_id ?? modelId;
   const connectionReady = connectionState === "ready";
-  // ①b 态2（老会员直连）：会员态 + 连通测试都过才放行（铁律⑤）。
-  // 态1 试用出口也要放行（1003）：「先免费体验」放行进第 2 步后，进入工作台
-  // 门禁不认试用态会让按钮永远禁用（1.3.5/1.3.6 试用新用户卡死在向导）。
   const memberReady = memberSelected
     && (memberStage === "member" || (memberStage === "not_subscribed" && memberTrialAvailable))
     && connectionState !== "failed";
@@ -793,7 +713,6 @@ export function OnboardingFlow() {
     customDiscovery.enterManualMode();
   };
 
-  // 档位显示名（会员档强制线框文案；其余沿用目录名）。
   const wizardTypeLabels = useMemo(() => {
     const map = new Map<string, string>();
     for (const option of wizardTypeOptions({ schema_version: "coach_provider_catalog.v1", providers })) {
@@ -865,9 +784,6 @@ export function OnboardingFlow() {
                   </button>
                   {openMenu === "provider" ? (
                     <div aria-label={t("onboarding.provider.optionsAria")} className="task3-onboarding-dropdown-menu" id="onboarding-provider-listbox" role="listbox">
-                      {/* 会员档置顶（线框 ①）：账号订阅，登录即用。1004 修复：此前渲染在
-                          全部第三方之后（下拉沉底不可见），与线框相反——新用户首屏只见
-                          一墙要 API key 的选项，无 key 即死路。 */}
                       {providers.some((provider) => isMemberWizardType(provider.provider_id)) ? (
                         <button
                           aria-selected={!custom && isMemberWizardType(providerId)}
@@ -1159,10 +1075,6 @@ export function OnboardingFlow() {
   );
 }
 
-/**
- * 会员连接流（线框 ①a/①b）：同一张 wizard 卡按 stage 原位切换。
- * 卡位固定，不动布局；等待页只做展示、不报错（契约 §3.3-7）。
- */
 function MemberConnect({
   stage,
   email,
@@ -1217,8 +1129,6 @@ function MemberConnect({
             </strong>
             <p>
               {MEMBER_COPY.notSubscribedBody}
-              {/* 1004：试用可用时不渲染「完成订阅后本页自动继续」——与下方
-                  「可先体验再订阅」并存会误导（不订阅也能继续），两条路二选一。 */}
               {!trialAvailable ? (
                 <>
                   <br />
@@ -1231,13 +1141,8 @@ function MemberConnect({
             ) : null}
           </div>
           {trialAvailable ? (
-            // 死锁出口（1002）：试用余量可跑一局 → 放行第 2 步，分析完成
-            // verified_at 落库后订阅页验证闸自动解锁。此态下网页订阅页仍在
-            // 验证闸后（无购买入口），订阅按钮不渲染——首次引导只留体验一条路
-            // （点点 1002 拍板）。
             <>
               <Button className="task3-member-primary" onClick={onContinue} variant="primary">{t("onboarding.member.trialCta")}</Button>
-              {/* 重开浏览器是低频补救动作：首次引导降为文字链（点点 1002）。 */}
               <button className="task3-member-link" style={{ textDecoration: "underline" }} onClick={onReopen} disabled={busy}>{MEMBER_COPY.reopenBrowser}</button>
             </>
           ) : (
@@ -1285,8 +1190,6 @@ function MemberConnect({
         </>
       ) : null}
 
-      {/* 退出会员流（①a/①b 的「改用自定义 Provider（BYOK）」）：清理已存会员
-          凭据不必——凭据是会员资产，退出流不等于退出登录。 */}
       {stage === "waiting" ? <Button onClick={onUseByok} variant="ghost">{MEMBER_COPY.useByok}</Button> : null}
       {message && stage === "waiting" ? <Notice tone="warning">{message}</Notice> : null}
     </section>

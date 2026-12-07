@@ -3,9 +3,6 @@ from __future__ import annotations
 from copy import deepcopy
 import hashlib
 import json
-import os
-from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -23,10 +20,6 @@ from kovaak_tracker.dynamic_clicking_analysis import (
     analyze_dynamic_clicking_v1,
     extend_analysis_evidence_with_dynamic_clicking_v1,
 )
-from kovaak_tracker.advice_dynamic_clicking import (
-    build_dynamic_clicking_candidate_advice,
-)
-from kovaak_tracker.visual_signals import preprocess_visual_video_v1
 
 
 def _payload(*, multiple_targets: bool = False, quality_families=None):
@@ -714,109 +707,6 @@ def test_unvalidated_visual_change_point_does_not_create_post_change_condition()
     result = analyze_dynamic_clicking_v1(payload)
 
     assert result["processed_rows"][0]["change_state"] == "steady"
-
-
-def test_real_dynamic_field_replay_stays_bounded_and_fail_closed():
-    from webapp.backend.worker import run_dynamic_clicking_analysis
-
-    raw_field_dir = os.environ.get("AIMING_COOKIE_DYNAMIC_FIELD_DIR")
-    if not raw_field_dir:
-        pytest.skip("set AIMING_COOKIE_DYNAMIC_FIELD_DIR for the local field replay")
-    field_dir = Path(raw_field_dir)
-    expected_hashes = {
-        "canonical-challenge.mp4": (
-            "a97a33160d0932ad9c9c3032ecb9638f52178ff64dc6540eb006b6b42cd5c730"
-        ),
-        "canonical-challenge.acri-v1.bin": (
-            "0d5ee02d3ca6c9a7fc51726f1c8608b21a8d82f8e9aa4db21d098ea439cc80b1"
-        ),
-        "source-stats.csv": (
-            "10d0f5231ac15832b6bce3fc6c941c38664613eae5c9932b1059fef02d83c4b5"
-        ),
-        "source-performance.perf": (
-            "ec7c070e7e41e48f328e16bc042926b2d1b5088a96cbe31d9b1a727953dcb10a"
-        ),
-    }
-    for name, expected_hash in expected_hashes.items():
-        assert hashlib.sha256((field_dir / name).read_bytes()).hexdigest() == expected_hash
-
-    fixture_dir = Path(__file__).parent / "fixtures" / "visual_signals"
-    profile = json.loads(
-        (
-            fixture_dir
-            / "dynamic_clicking_candidate_profile.center_overlay.v2.json"
-        ).read_text(
-            encoding="utf-8"
-        )
-    )
-    detector_config = json.loads(
-        (
-            fixture_dir / "dynamic_clicking_candidate_detector_config.v2.json"
-        ).read_text(encoding="utf-8")
-    )
-    window = {
-        "schema_version": "canonical_time_window.v1",
-        "start_ms": 1_784_438_416_265,
-        "end_ms": 1_784_438_501_959,
-        "duration_ms": 85_694,
-        "window_semantics": "half_open",
-        "timebase_version": "time_alignment.v2",
-        "start_source": "stats_challenge_start",
-        "end_source": "performance_event",
-        "warnings": ["filename_time_is_coarse_hint"],
-    }
-    selector = {
-        "schema_version": "visual_runtime_selector.v1",
-        "scenario_hash": "a5be19c6e6aeb0d774c5e9d9fb497e91",
-        "resolution": [1920, 1080],
-        "canonical_video_mapping_version": "visual_video_time_mapping.v1",
-        "fov": 103.0,
-    }
-    visual = preprocess_visual_video_v1(
-        media_path=str(field_dir / "canonical-challenge.mp4"),
-        analysis_ref="analysis:70007",
-        canonical_time_window=window,
-        visual_quality_profile=profile,
-        visual_runtime_selector=selector,
-        video_time_mapping={
-            "schema_version": "visual_video_time_mapping.v1",
-            "source_pts_origin_ms": 0.0,
-            "canonical_origin_ms": window["start_ms"],
-            "mapping_method": "run_owned_exact_canonical_clip",
-            "timebase_version": "time_alignment.v2",
-        },
-        detector_config=detector_config,
-        source_ref="field:task4-timescale@2026-07-19",
-    )
-    assert visual["safe_summary"]["observation_count"] == 5_142
-    assert visual["safe_summary"]["completeness"] == "complete"
-    assert "dynamic_clicking" in visual["quality"]["enabled_metric_families"]
-    assert "visual_event_budget_exceeded" not in visual["limitations"]
-
-    job = {
-        "id": 70007,
-        "input_snapshot": {
-            "canonical_time_window": window,
-            "scenario_resolution": {
-                "scenario_hash": selector["scenario_hash"],
-                "scenario_profile_ref": "scenario:1wall5targets_pasu@candidate",
-                "aim_family": "dynamic_clicking",
-                "target_motion": {"model": "unknown"},
-            },
-            "trace": {"artifact_ref": "field:task4-timescale:raw"},
-        },
-    }
-    with patch(
-        "webapp.backend.worker._read_frozen_source_bytes",
-        return_value=(field_dir / "canonical-challenge.acri-v1.bin").read_bytes(),
-    ):
-        dynamic = run_dynamic_clicking_analysis(job, visual)
-
-    assert len(dynamic["processed_rows"]) == 127
-    assert dynamic["metrics"]["dynamic_clicking.target_state_accuracy"][
-        "availability"
-    ] == "unavailable"
-    assert build_dynamic_clicking_candidate_advice(dynamic) == []
 
 
 def test_dynamic_evidence_extension_is_registered_and_typed():

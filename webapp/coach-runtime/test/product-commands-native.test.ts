@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-// Set DATA_ROOT before importing modules that call getDataRoot() (which caches).
 const dataRoot = mkdtempSync(join(tmpdir(), "coach-read-"));
 process.env.DATA_ROOT = dataRoot;
 
@@ -34,8 +33,6 @@ test("run.get returns a Run summary from meta.json", () => {
     scenario: "1wall 6targets small",
     trace_state: "complete",
     finalization_state: "ready",
-    // stats_calibration 必须自带场景归属（scenario + run_ref）：Coach 模型
-    // 靠它区分「smoothsphere 用 45」和「6targets 用 80」，不能混用。
     stats_calibration: {
       FOV: 103, DPI: 1600, sensitivity: 1.2, cm_per_360: 51,
       scenario: "1wall 6targets small",
@@ -64,8 +61,6 @@ test("run.list stamps each run's stats_calibration with its own scenario attribu
       updated_at: "2026-08-13T10:21:30Z",
     }));
   }
-  // 两个不同场景的 run 必须各自携带自己的归属标注，跨场景混用灵敏度
-  // 在载荷层面就表现为 scenario 不匹配，而不是一个无标注的裸数字。
   const result = executeNativeRead("run.list", {}, "owner-a");
   assert.equal(result.status, "succeeded");
   const items = result.result as Array<Record<string, any>>;
@@ -116,21 +111,23 @@ test("calibration.get reads from config/calibration.json", () => {
   assert.equal(result.status, "succeeded");
   const cal = result.result as Record<string, unknown>;
   assert.equal(cal.configured, true);
-  // 全局校准必须带 scope 标注：它是跨场景的设备级基准，不是某个场景
-  // 的局内灵敏度。
   assert.equal(cal.scope, "device_global");
   assert.deepEqual(cal.values, { cm_per_360: 32.5, fov: 106 });
 });
 
 test("calibration.get returns unconfigured when file is absent", () => {
-  // Remove calibration.json by writing to a different config dir is not possible
-  // due to caching, so just verify the shape for an absent file.
-  // Since calibration.json was written in the previous test, we test the
-  // "unconfigured" path by checking the peripheral_profile command instead.
-  const result = executeNativeRead("peripheral_profile.get", {}, "owner-a");
+  const calibrationPath = join(dataRoot, "config", "calibration.json");
+  rmSync(calibrationPath, { force: true });
+
+  const result = executeNativeRead("calibration.get", {}, "owner-a");
   assert.equal(result.status, "succeeded");
-  const profile = result.result as Record<string, unknown>;
-  assert.equal(profile.configured, false);
+  const calibration = result.result as Record<string, any>;
+  assert.equal(calibration.configured, false);
+  assert.equal(calibration.scope, "device_global");
+  assert.deepEqual(calibration.values, { cm_per_360: null, fov: null });
+  assert.equal(calibration.dpi, null);
+  assert.equal(calibration.sensitivity, null);
+  assert.equal(calibration.updated_at, null);
 });
 
 test("eloshapes.query executes against the bundled catalog snapshot", () => {
@@ -143,16 +140,11 @@ test("eloshapes.query executes against the bundled catalog snapshot", () => {
   const query = result.result as Record<string, unknown>;
   assert.equal(query.schema_version, "eloshapes_query.v1");
   assert.equal(query.snapshot_source, "eloshapes_mouse_catalog_2026-07-31T211736Z");
-  // The catalog ships with the repo, so a bounded weight filter must produce
-  // real matches — not an empty or unbounded result.
   assert.ok(typeof query.total_matches === "number" && query.total_matches > 0);
   assert.equal(query.returned, 5);
 });
 
 test("eloshapes.query rejects unknown parameter keys", () => {
-  // Deep-test Bug 6: unknown filters were silently dropped, answering a
-  // different question than the one asked. They now fail structurally and
-  // never echo the rejected value.
   const result = executeNativeEloshapes("eloshapes.query", {
     weight_max: 55,
     path: "C:/secret",
@@ -167,25 +159,49 @@ test("eloshapes.query rejects unknown parameter keys", () => {
 
 test("profile.aiming.snapshot reads the owner aiming profile", () => {
   writeFileSync(join(dataRoot, "profile.json"), JSON.stringify({
-    status: "active",
-    dimensions: [{ dimension: "flicking", level: "developing" }],
-    contribution_refs: ["analysis:7"],
-    active_plan_ref: "plan:1",
-    updated_at: "2026-08-14T00:00:00Z",
+    contributions: {},
+    tombstones: [],
+    dimensions: [
+      {
+        dimension_key: "static_clicking.corrective_count",
+        scope: "exact_scenario",
+        scope_ref: "scenario:sixshot@1",
+        projection: {
+          dimension_key: "static_clicking.corrective_count",
+          scope: "exact_scenario",
+          scope_ref: "scenario:sixshot@1",
+          metric_ref: "metric:static_clicking.corrective_count@v1",
+          unit: "count",
+          observation_count: 2,
+          metric_values: [4.0, 2.0],
+          metric_summary: { min: 2.0, max: 4.0, mean: 3.0, median: 3.0, stdev: 1.0 },
+          current_metric_value: 2.0,
+          trend_direction: "unknown",
+          analysis_refs: ["analysis:1"],
+          supporting_metric_refs: ["metric:static_clicking.corrective_count@v1"],
+          counterexample_refs: [],
+          candidate_hypothesis_refs: [],
+          limitations: ["metric_change_policy_missing"],
+        },
+      },
+    ],
+    state: { "owner-snap": { rebuild_state: "clean", updated_at: "2026-08-14T00:00:00Z" } },
   }));
   const result = executeNativeRead("profile.aiming.snapshot", {}, "owner-snap");
   assert.equal(result.status, "succeeded");
-  assert.deepEqual(result.result, {
-    schema_version: "aiming_profile.v1",
-    owner_ref: "owner-snap",
-    profile_ref: "profile-aiming:owner-snap",
-    status: "active",
-    dimensions: [{ dimension: "flicking", level: "developing" }],
-    contribution_refs: ["analysis:7"],
-    next_retest_refs: [],
-    active_plan_ref: "plan:1",
-    updated_at: "2026-08-14T00:00:00Z",
-  });
+  const profile = result.result as Record<string, unknown>;
+  assert.equal(profile.schema_version, "aiming_profile.v1");
+  assert.equal(profile.owner_ref, "owner-snap");
+  assert.equal(profile.profile_ref, "profile-aiming:owner-snap");
+  assert.equal(profile.status, "clean");
+  assert.equal(profile.updated_at, "2026-08-14T00:00:00Z");
+  const dimensions = profile.dimensions as Record<string, unknown>[];
+  assert.equal(dimensions.length, 1);
+  assert.equal(dimensions[0]!.dimension_key, "static_clicking.corrective_count");
+  assert.equal(dimensions[0]!.observation_count, 2);
+  assert.equal(dimensions[0]!.unit, "count");
+  assert.equal(dimensions[0]!.current_metric_value, 2.0);
+  assert.equal(!("projection" in dimensions[0]!), true);
 });
 
 test("profile.aiming.snapshot returns a clean profile when unset", () => {
@@ -197,11 +213,19 @@ test("profile.aiming.snapshot returns a clean profile when unset", () => {
   assert.deepEqual(profile.dimensions, []);
 });
 
-// ── history.trend / analysis.compare read results from sessions/{id}.json ──
-// The Python backend persists the full analysis_result.v2 inside the session
-// record; analyses/{id}/ only ever holds disclosure artifacts (overview,
-// metrics, events, evidence). The comparison commands must reach the session
-// result or they can never compare anything.
+test("profile.aiming.snapshot does not leak another owner's state", () => {
+  writeFileSync(join(dataRoot, "profile.json"), JSON.stringify({
+    contributions: {},
+    tombstones: [],
+    dimensions: [],
+    state: { "someone-else": { rebuild_state: "pending", updated_at: "2026-08-14T00:00:00Z" } },
+  }));
+  const result = executeNativeRead("profile.aiming.snapshot", {}, "owner-clean");
+  const profile = result.result as Record<string, unknown>;
+  assert.equal(profile.status, "clean");
+  assert.equal(profile.updated_at ?? null, null);
+});
+
 
 function writeTrendFixture(): void {
   const flickingResult = (value: number) => ({
@@ -231,7 +255,6 @@ function writeTrendFixture(): void {
   });
   mkdirSync(join(dataRoot, "sessions"), { recursive: true });
   const session = (id: number, status: string, result: unknown) => {
-    // history.trend enumerates analyses/{id} directories, so they must exist.
     mkdirSync(join(dataRoot, "analyses", String(id)), { recursive: true });
     writeFileSync(join(dataRoot, "sessions", `${id}.json`), JSON.stringify({
       id, user_id: "owner-a", status, result,

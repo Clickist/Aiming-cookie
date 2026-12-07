@@ -18,6 +18,9 @@ import os
 import struct
 import sys
 import time
+import weakref
+
+import offset_resolver as orr
 
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 psapi = ctypes.WinDLL("psapi", use_last_error=True)
@@ -55,13 +58,12 @@ RVA_SLOTS_SCENE = 0x51286A8       # USceneComponent::StaticClass 槽 (sizeof=0x2
 OFFSETS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "offsets.json")
 
 
-def apply_offsets(exe_path, proc=None):
+def apply_offsets(exe_path, proc=None, *, rescan=False):
     """[v4 2026-09-12] 偏移表四级分辨率链：包内表 → 用户缓存 → 云表 → 运行时自定位。
     全链不可用 → RuntimeError（fail-fast，绝不猜偏移）。链实现见 offset_resolver.py，
     自适应层说明见 RUNBOOK_OFFSETS.md §9。返回完整 sha256。"""
     global RVA_GUOBJECTARRAY, RVA_SLOTTARGET, RVA_SLOTS_SCENE, RVA_BLOCKS_EXPECT
-    import offset_resolver as orr
-    digest, ent, source = orr.resolve(exe_path, proc=proc)
+    digest, ent, source = orr.resolve(exe_path, proc=proc, rescan=rescan)
     RVA_GUOBJECTARRAY = int(ent["rva_guobjectarray"], 16)
     slot_t = ent.get("rva_slot_target")
     slot_s = ent.get("rva_slot_scene")
@@ -83,7 +85,7 @@ OUT_PATH = os.path.join(os.getcwd(), "target_poll_out.jsonl")
 
 
 class Proc:
-    def __init__(self, pid, access_mask=ACCESS_RO):
+    def __init__(self, pid, access_mask=ACCESS_RO, *, rescan=False):
         self.pid = pid
         self.h = k32.OpenProcess(access_mask, False, pid)
         if not self.h:
@@ -93,9 +95,10 @@ class Proc:
             cause = "open_process_denied" if err == 5 else "open_process_failed"
             raise OSError(
                 "OpenProcess(%d) failed err=%d cause=%s" % (pid, err, cause))
+        weakref.finalize(self, k32.CloseHandle, self.h)
         self.base = self._module_base()
         self.module_path = self._module_path
-        apply_offsets(self.module_path, proc=self)   # [v4] 四级链选表；未知版本可运行时自定位
+        apply_offsets(self.module_path, proc=self, rescan=rescan)
 
     def _module_base(self):
         need = wt.DWORD(0)
@@ -154,119 +157,35 @@ def readable_range(p, addr, n=8):
     return addr and p.read(addr, n) is not None
 
 
+def current_object_array(p):
+    layout = getattr(p, "object_array", None)
+    if layout is None:
+        layout = orr.detect_object_array(p, p.base + RVA_GUOBJECTARRAY)
+        p.object_array = layout
+    return layout
+
+
 def chunk_layout(p):
-    """返回 (chunklist绝对地址, per_chunk容量, stride, nume)——chunk 差分发现用。"""
-    guoa = p.base + RVA_GUOBJECTARRAY
-    for arr_base in (guoa + 0x10, guoa):
-        chunkptr = p.u64(arr_base + 0x00)
-        maxe = p.i32(arr_base + 0x10)
-        nume = p.i32(arr_base + 0x14)
-        maxc = p.i32(arr_base + 0x18)
-        numc = p.i32(arr_base + 0x1C)
-        if not chunkptr or not readable_range(p, chunkptr, 8):
-            continue
-        if not (0 < nume <= maxe <= 64_000_000) or not (0 < numc <= maxc <= 4096):
-            continue
-        per_chunk = maxe // maxc if maxc else 65536
-        return chunkptr, per_chunk, 0x18, nume
-    raise RuntimeError("chunk_layout: 布局未匹配")
+    layout = current_object_array(p)
+    return layout.chunks, layout.per_chunk, layout.stride, layout.count
 
 
 def make_item_addr(p):
-    """重跑布局判定，返回 item_addr(idx)——对象数组第 idx 槽的绝对地址（增量采样用）。"""
-    guoa = p.base + RVA_GUOBJECTARRAY
-    for arr_base in (guoa + 0x10, guoa):
-        chunkptr = p.u64(arr_base + 0x00)
-        maxe = p.i32(arr_base + 0x10)
-        nume = p.i32(arr_base + 0x14)
-        maxc = p.i32(arr_base + 0x18)
-        numc = p.i32(arr_base + 0x1C)
-        if not chunkptr or not readable_range(p, chunkptr, 8):
-            continue
-        if not (0 < nume <= maxe <= 64_000_000) or not (0 < numc <= maxc <= 4096):
-            continue
-        per_chunk = maxe // maxc if maxc else 65536
-        stride = 0x18
+    layout = current_object_array(p)
 
-        def item_addr(idx, _cl=chunkptr, _pc=per_chunk, _st=stride):
-            chunk = p.u64(_cl + (idx // _pc) * 8)
-            return chunk + (idx % _pc) * _st
-        return item_addr
-    raise RuntimeError("make_item_addr: 布局未匹配")
+    def item_addr(idx):
+        chunk = p.u64(layout.chunks + idx // layout.per_chunk * 8)
+        return chunk + idx % layout.per_chunk * layout.stride
 
+    return item_addr
 
-# ---------------- 对象数组解析（自校准） ----------------
 
 def parse_object_array(p):
-    """返回 (items_iter_fn, num_elements)。对 GUObjectArray 布局做经验校验。"""
-    guoa = p.base + RVA_GUOBJECTARRAY
-    candidates = []
-    # UE4SS 给的可能是 FUObjectArray 也可能是其中 Objects 子结构；两种都试
-    for arr_base, tag in ((guoa, "as-substruct"), (guoa + 0x10, "as-fuobjarray+0x10")):
-        chunkptr = p.u64(arr_base + 0x00)
-        maxe = p.i32(arr_base + 0x10)
-        nume = p.i32(arr_base + 0x14)
-        maxc = p.i32(arr_base + 0x18)
-        numc = p.i32(arr_base + 0x1C)
-        if not chunkptr or not readable_range(p, chunkptr, 8):
-            continue
-        if not (0 < nume <= maxe <= 64_000_000) or not (0 < numc <= maxc <= 4096):
-            continue
-        candidates.append((tag, arr_base, chunkptr, nume, maxc, numc))
-    if not candidates:
-        raise RuntimeError("GUObjectArray 布局未匹配（换 GUObjectArray 解读重试）")
-    tag, arr_base, chunkptr, nume, maxc, numc = candidates[0]
-
-    # chunk 指针数组：PreAllocated 内联在 +0x20 起，或 +0x0 是指向它的指针。
-    # 直接经验判定：逐候选解释第一块，要求块内 item.Object 大多可读。
-    def try_chunklist(cl_addr, stride_item):
-        first = p.u64(cl_addr)
-        if not first or not readable_range(p, first, stride_item):
-            return None
-        good = 0
-        for i in range(min(nume, 64)):
-            o = p.u64(first + i * stride_item)
-            if o and readable_range(p, o, 0x30):
-                good += 1
-        return good / max(1, min(nume, 64))
-
-    best = None
-    for cl_addr, tag2 in ((chunkptr, "deref-chunkptr"),
-                          (arr_base + 0x20, "inline-chunks@+0x20"),
-                          (arr_base + 0x20, "inline-chunks@+0x20")):
-        for stride in (0x18, 0x14, 0x10, 0x20):
-            ratio = try_chunklist(cl_addr, stride)
-            if ratio and ratio > 0.7:
-                score = ratio
-                if best is None or score > best[0]:
-                    best = (score, cl_addr, stride, tag2)
-    if not best:
-        raise RuntimeError("对象数组 chunk/item 步长未校准通过")
-    _, cl_addr, stride, tag2 = best
-    print("[calib] array=%s chunklist=%s item_stride=0x%x valid_ratio=%.2f"
-          % (tag, tag2, stride, best[0]))
-
-    def items():
-        # 每 chunk 容量 = maxe/maxc（本构建 16M/256=65536，与 UE 常量吻合）
-        per_chunk = maxe // maxc if maxc else 0
-        if not per_chunk or per_chunk > 10_000_000:
-            per_chunk = 65536
-        remaining = nume
-        for c in range(numc):
-            ch = p.u64(cl_addr + c * 8)
-            if not ch:
-                continue
-            take = min(per_chunk, remaining)
-            blob = p.read(ch, take * stride)
-            if not blob:
-                continue
-            for i in range(take):
-                off = i * stride
-                obj = struct.unpack_from("<Q", blob, off)[0]
-                yield obj
-            remaining -= take
-
-    return items, nume
+    layout = orr.detect_object_array(p, p.base + RVA_GUOBJECTARRAY)
+    p.object_array = layout
+    print("[calib] GUObjectArray header=0x%x chunklist=0x%x item_stride=0x%x objects=%d"
+          % (layout.header, layout.chunks, layout.stride, layout.count))
+    return lambda: layout.objects(p), layout.count
 
 
 # ---------------- 类识别 + 偏移自校准 ----------------

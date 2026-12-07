@@ -1,14 +1,3 @@
-// Coach 模型请求的网络韧性层（2026-10-08 野外"涛"案立项：8 天 26 次
-// "Connection error." 零到达，快失败 1.6s，同期 WebView2/其他软件全通）。
-// 形态：包装 models.streamSimple 注入自定义 fetch（pi StreamOptions.fetch
-// 公开合同，不动 third_party/pi）。首选 fetch 连接级失败（响应头未返回=
-// 服务端零处理，重发幂等）时：
-//   1) 落一行 [netprobe] 诊断 JSON 到 coach-error.log（随报障包
-//      coachErrorLogTail 自动带出，零 schema 改动）；
-//   2) 用 node:http(s) + dns.lookup(family:4) 强制 IPv4 重发同请求，成功则
-//      本轮对话无感继续。验证闸实测：Bun 1.3.14 的 node:http 忽略 family
-//      选项，必须显式 lookup 拿 IP 再以 Host/servername 保持域名。
-// 救援也失败时原样 rethrow 首选错误——分类层输入与旧路径逐字节一致。
 import { appendFileSync } from "node:fs";
 import { promises as dnsPromises } from "node:dns";
 import * as http from "node:http";
@@ -17,6 +6,7 @@ import * as net from "node:net";
 import { Readable } from "node:stream";
 import { join } from "node:path";
 import { getDataRoot } from "./app-data.ts";
+import { resolveProxyForUrl } from "./proxy-fetch.ts";
 
 export type FetchLike = typeof globalThis.fetch;
 
@@ -24,28 +14,16 @@ const STICKY_TTL_MS = 10 * 60 * 1000;
 const PROBE_THROTTLE_MS = 30 * 1000;
 
 export interface ResilientFetchDeps {
-  /** 首选传输（默认 globalThis.fetch）。 */
+  usesProxy?: (url: URL) => boolean;
   primary?: FetchLike;
-  /** 强制 IPv4 传输（默认 node:http(s)+dns.lookup(family:4) 实现）。 */
   forced4?: (input: string | URL, init?: RequestInit) => Promise<Response>;
   dns4?: (host: string) => Promise<string[]>;
   dns6?: (host: string) => Promise<string[]>;
   tcpProbe?: (host: string, port: number, timeoutMs: number) => Promise<"open" | "refused" | "timeout" | "error">;
-  /** 收到完整一行（含 ISO 前缀）。默认追加 coach-error.log。 */
   writeLog?: (line: string) => void;
   now?: () => number;
 }
 
-// ── 连接级失败判定 ──────────────────────────────────────────────────────────
-// rescue 重发的是同一请求体，因此只允许在「请求从未到达服务端」时进行：
-// ECONNRESET / ConnectionReset / ConnectionClosed / ECONNABORTED / socket hang
-// up 等「连接建立后中断」族意味着请求可能已被服务端受理并开始计费，重发存在
-// 双份计费风险，一律不 rescue（2026-10-10 修：此前这些码混在重放集合里，与
-// 旧注释声称的「服务端零处理，重发幂等」矛盾）。分类语义与重放语义分离：
-// isConnectionLevelError 仍把中断族定性为网络错误（不重发，原样抛给分类层），
-// 重放决策走 isNeverConnectedError。Bun 原生文案 "Unable to connect." 与
-// OpenAI SDK 包装后的 "Connection error." 仍在案；undici 的顶层 "fetch failed"
-// 原因不明，仅当 error.cause.code 落在未连接族时才重放，原因不明一律不重发。
 
 const CONN_ERROR_CODES = new Set([
   "ConnectionRefused", "ConnectionReset", "ConnectionClosed", "ConnectionTimedOut",
@@ -79,7 +57,6 @@ export function isNeverConnectedError(error: unknown): boolean {
   return NEVER_CONNECTED_MESSAGE.test(error.message.toLowerCase());
 }
 
-// ── 默认依赖实现 ────────────────────────────────────────────────────────────
 
 async function dnsList(host: string, family: 4 | 6): Promise<string[]> {
   try {
@@ -114,11 +91,9 @@ function defaultWriteLog(line: string): void {
   try {
     appendFileSync(join(getDataRoot(), "coach-error.log"), line + "\n", "utf8");
   } catch {
-    // best-effort：日志写不进去不能影响对话主链路
   }
 }
 
-// ── forced4 默认传输 ────────────────────────────────────────────────────────
 
 type PlainHeaders = Record<string, string | string[] | undefined>;
 
@@ -147,7 +122,6 @@ export function forced4FetchDefault(input: string | URL, init?: RequestInit): Pr
       const headers: PlainHeaders = toPlainHeaders(init);
       const hasHost = Object.keys(headers).some((k) => k.toLowerCase() === "host");
       if (!hasHost) {
-        // HTTP/1.1：非默认端口 Host 须带端口（默认 80/443 时省略）。
         const defaultPort = isHttps ? "443" : "80";
         headers["Host"] = url.port && url.port !== defaultPort ? `${url.hostname}:${url.port}` : url.hostname;
       }
@@ -162,7 +136,6 @@ export function forced4FetchDefault(input: string | URL, init?: RequestInit): Pr
           path: url.pathname + url.search,
           method: init?.method ?? "GET",
           headers,
-          // https：连接 IP 但 SNI/证书校验保持原域名（node 标准语义）。
           ...(isHttps ? { servername: url.hostname } : {}),
         },
         (res) => {
@@ -189,7 +162,6 @@ export function forced4FetchDefault(input: string | URL, init?: RequestInit): Pr
   );
 }
 
-// ── netprobe 诊断 ───────────────────────────────────────────────────────────
 
 async function collectNetprobe(
   host: string,
@@ -227,7 +199,6 @@ async function collectNetprobe(
   };
 }
 
-// ── 韧性 fetch ──────────────────────────────────────────────────────────────
 
 export function createResilientFetch(deps: ResilientFetchDeps = {}): FetchLike {
   const primary = deps.primary ?? globalThis.fetch.bind(globalThis);
@@ -261,9 +232,6 @@ export function createResilientFetch(deps: ResilientFetchDeps = {}): FetchLike {
     writeLog(`${new Date().toISOString()} [netprobe] ${JSON.stringify(record)}`);
   };
 
-  // 诊断发射失败必须就地收口（鲁棒性审计 P1-12）：此前两处 `void emit(...)`
-  // 的 rejection 会逃逸成 unhandled rejection 杀掉整个 sidecar。这里补
-  // emit_failed 落痕（writeLog 自身再失败则放弃观测），把隐形自杀变有痕降级。
   const safeEmit = (
     host: string,
     port: number,
@@ -279,18 +247,16 @@ export function createResilientFetch(deps: ResilientFetchDeps = {}): FetchLike {
           + ` ${error instanceof Error ? error.message : String(error)}`,
         );
       } catch {
-        // 最终兜底：日志通道本身不可用时放弃观测，绝不二次抛出。
       }
     });
   };
 
   return async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
+    if (deps.usesProxy?.(url)) return primary(input, init);
     const httpUrl = url.protocol === "http:" || url.protocol === "https:";
     const startedAt = now();
 
-    // 粘性窗口：本轮进程内已知首选传输死、forced4 活（rescue_ok 置 10 分钟）。
-    // 窗口内跳过注定失败的首选，直接 forced4（现场首选每跳快败 1.6s）。
     if (httpUrl && now() < state.stickyUntil) {
       try {
         const res = await forced4(input, init);
@@ -299,7 +265,6 @@ export function createResilientFetch(deps: ResilientFetchDeps = {}): FetchLike {
       } catch (e) {
         safeEmit(url.hostname, Number(url.port) || (url.protocol === "https:" ? 443 : 80), "rescue_fail", "", e instanceof Error ? (e as NodeJS.ErrnoException).code ?? e.message : String(e), startedAt);
         state.stickyUntil = 0;
-        // 粘性路径没有首选错误可 rethrow，抛当前错误（同为连接级语义）。
         throw e;
       }
     }
@@ -310,12 +275,10 @@ export function createResilientFetch(deps: ResilientFetchDeps = {}): FetchLike {
       if (!(primaryError instanceof Error)) throw primaryError;
       if (init?.signal?.aborted) throw primaryError;
       const body = init?.body;
-      if (body != null && typeof body !== "string") throw primaryError; // 流式 body 不重发
+      if (body != null && typeof body !== "string") throw primaryError;
       if (!httpUrl || !isNeverConnectedError(primaryError)) throw primaryError;
 
       const port = Number(url.port) || (url.protocol === "https:" ? 443 : 80);
-      // 救援与诊断都在后台 settle，不阻塞主路径返回（label 若同步等会拖慢
-      // forced4 超时型失败下的响应返回）。
       const attempt = forced4(input, init);
       void attempt.then(
         async (res) => {
@@ -330,29 +293,23 @@ export function createResilientFetch(deps: ResilientFetchDeps = {}): FetchLike {
       try {
         return await attempt;
       } catch {
-        // 救援也失败：原样 rethrow 首选错误，保证分类层输入不变。
         throw primaryError;
       }
     }
   };
 }
 
-// ── 单例与 models 包装 ──────────────────────────────────────────────────────
 
 let singleton: FetchLike | null = null;
 
-// adaptive-thinking-fallback 以此为底座组合（协议自愈在网络救援之外）。
 export function coachFetch(): FetchLike {
-  if (!singleton) singleton = createResilientFetch();
+  if (!singleton) {
+    const isBun = (globalThis as { Bun?: unknown }).Bun !== undefined;
+    singleton = createResilientFetch({ usesProxy: isBun ? (url) => resolveProxyForUrl(url) !== null : undefined });
+  }
   return singleton;
 }
 
-/**
- * 包装 PiModels：streamSimple 注入韧性 fetch（pi StreamOptions.fetch 公开
- * 合同）。上层已显式传入 options.fetch 时不覆盖（尊重测试/特殊注入）。
- * fetchOverride 供协议自愈层（adaptive-thinking-fallback）在韧性 fetch
- * 之外再包一层。其余 Models 方法原样透传（与 turn.ts 现有 streamFn 包装同构）。
- */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function wrapModelsWithResilientFetch(models: any, fetchOverride?: FetchLike): any {
   return Object.assign(Object.create(models), {

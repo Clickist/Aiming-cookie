@@ -21,10 +21,6 @@ log = logging.getLogger(__name__)
 
 _SHA256_DIGEST = re.compile(r"^[0-9a-fA-F]{64}$")
 
-# KovaaK Stats 文件名词干含对局本地时间（真实形态：
-# "<scenario> - challenge - 2026.09.08-02.58.11"）。created_at 是批次发现
-# 时间——同批扫描的多局共享，历史页拿它当训练时间曾造成"重复卡"假象
-# （0911 审计 §12.6）。
 _KOVAAK_STEM_LOCAL_TIME = re.compile(
     r"(\d{4})\.(\d{2})\.(\d{2})[-_ ](\d{2})\.(\d{2})\.(\d{2})"
 )
@@ -39,15 +35,12 @@ def _training_at_from_source_key(source_key: object) -> str | None:
         return None
     year, month, day, hour, minute, second = (int(part) for part in match.groups())
     try:
-        # naive 值 astimezone() 按本机时区解释（KovaaK 文件名即本地时间）。
         local = datetime(year, month, day, hour, minute, second).astimezone()
     except ValueError:
         return None
     return local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-# [边界收紧 2026-10-11] 公有名：queue 的 /sessions training_at 消费走这里
-# （同一函数对象），不再 import 私有 _training_at_from_source_key。
 training_at_from_source_key = _training_at_from_source_key
 
 
@@ -67,12 +60,19 @@ def _run_score(run: dict) -> float | None:
         return None
     if value != value or value in (float("inf"), float("-inf")):
         return None
-    # KovaaK Score 语义上是整数计分（部分场景导出浮点）；整数值输出 int，
-    # wire 上干净可读，浮点保留原精度。
     return int(value) if value.is_integer() else value
 
 
 _DROP_PUBLIC_VALUE = object()
+
+
+def capture_window_mismatch(run: dict) -> bool:
+    receipt = run.get("video_receipt")
+    if run.get("alignment_state") != "resolved" or not isinstance(receipt, dict):
+        return False
+    actual = (receipt.get("startEpochMs"), receipt.get("endEpochMs"))
+    expected = (run.get("window_start_epoch_ms"), run.get("window_end_epoch_ms"))
+    return all(type(value) is int for value in (*actual, *expected)) and actual != expected
 
 
 def _current_video_evidence(
@@ -81,9 +81,18 @@ def _current_video_evidence(
     """Validate the attached MP4 against the immutable DB fingerprint."""
     if run.get("video_state") != "attached" or not run.get("video_path"):
         return ("not_present", None)
-    path = Path(str(run["video_path"]))
-    if not path.is_file():
-        return ("missing", None)
+    if capture_window_mismatch(run):
+        return ("unavailable", None)
+    try:
+        path = Path(run["video_path"]).resolve()
+        if path.suffix.lower() != ".mp4":
+            return ("invalid", None)
+        if not path.is_file():
+            return ("missing", None)
+    except (ValueError, RuntimeError):
+        return ("invalid", None)
+    except OSError:
+        return ("unavailable", None)
     summary = run.get("video_summary")
     fingerprint = summary.get("fingerprint") if isinstance(summary, dict) else None
     if (
@@ -122,7 +131,7 @@ def _current_video_evidence(
             ),
             "basename": path.name,
             "fingerprint": expected,
-            "path": str(path.resolve()),
+            "path": str(path),
             "availability": "available",
             "format_version": "mp4",
             "ownership": "run",
@@ -345,10 +354,16 @@ def _summary_source(summary: object | None) -> dict:
     return source if isinstance(source, dict) else {}
 
 
-def _trace_quality(
-    trace_state: object, trace_path: object, *, shallow: bool = False,
-) -> dict[str, object]:
-    state = trace_state if isinstance(trace_state, str) and trace_state else "none"
+def capture_trace_state(run: dict) -> str:
+    state = run.get("trace_state")
+    if state == "attached" and capture_window_mismatch(run):
+        return "unavailable"
+    return state if isinstance(state, str) and state else "none"
+
+
+def _trace_quality(run: dict, *, shallow: bool = False) -> dict[str, object]:
+    state = capture_trace_state(run)
+    trace_path = run.get("mouse_trace_path")
     if state == "none" and not trace_path:
         availability = "not_present"
     elif state == "attached" and isinstance(trace_path, str):
@@ -375,7 +390,7 @@ def _trace_quality(
 def _external_telemetry_availability(run: dict) -> str:
     """外部遥测可用性，与创建分析时的 source gate 同口径。
 
-    判定复用 `external_telemetry_ready`（配对索引有缓存、冻结侧指纹按
+    判定复用分析快照的选源函数（配对索引有缓存、冻结侧指纹按
     size+mtime 缓存），因此列表投影逐局调用不会退化成全量哈希。
     挑战窗必须一起传：多轮 ext 匹配同一 run 时按贴合度选优，不传会退回
     “最新导入优先”，选中与分析时不同的一轮，造成列表与分析口径漂移。
@@ -389,18 +404,17 @@ def _external_telemetry_availability(run: dict) -> str:
         or not isinstance(user_id, str) or not user_id
     ):
         return "invalid"
-    run_window_ms = (run.get("window_start_epoch_ms"), run.get("window_end_epoch_ms"))
     try:
-        ready = kovaak_run_store.external_telemetry_ready(
-            run_id, user_id, run_window_ms,
-        )
+        source = kovaak_run_store._external_telemetry_for_run(run)
     except Exception:  # noqa: BLE001 - 投影层 fail-open 到“无遥测”
         log.warning(
             "external telemetry availability probe failed run=%s", run_id,
             exc_info=True,
         )
         return "unavailable"
-    return "available" if ready else "missing"
+    if source.get("reason") == "run_window_mismatch":
+        return "unavailable"
+    return "available" if source.get("availability") == "available" else "missing"
 
 
 def _run_evidence_view(run: dict, *, shallow: bool = False) -> dict[str, object]:
@@ -425,9 +439,7 @@ def _run_evidence_view(run: dict, *, shallow: bool = False) -> dict[str, object]
     performance_availability = source_availability(
         run.get("performance_path"), performance_source,
     )
-    trace_quality = _trace_quality(
-        run.get("trace_state"), run.get("mouse_trace_path"), shallow=shallow,
-    )
+    trace_quality = _trace_quality(run, shallow=shallow)
     video_availability, video = _current_video_evidence(run, shallow=shallow)
     external_availability = _external_telemetry_availability(run)
     native = (
@@ -445,9 +457,6 @@ def _run_evidence_view(run: dict, *, shallow: bool = False) -> dict[str, object]
             "stats": {"availability": stats_availability},
             "performance": {"availability": performance_availability},
             "video": {"availability": video_availability},
-            # 外部遥测必须先于其它来源进入投影：缺这一项时 source gate 恒判
-            # telemetry_multimodal 不可用，列表与 Coach 会把遥测局显示成较低
-            # 档位（1025 真机走查发现，早于档位收敛即存在的显示缺口）。
             "external_telemetry": {"availability": external_availability},
         },
         "trace": {"availability": trace_quality["availability"]},
@@ -517,11 +526,10 @@ def public_kovaak_run(run: dict, *, shallow: bool = False) -> dict:
     stats_source = _summary_source(run.get("stats_summary"))
     performance_source = _summary_source(run.get("performance_summary"))
     evidence = _run_evidence_view(run, shallow=shallow)
+    mismatch = capture_window_mismatch(run)
     video = evidence["video"]
     alignment = _public_alignment(run)
-    trace_quality = _trace_quality(
-        run.get("trace_state"), trace_path, shallow=shallow,
-    )
+    trace_quality = _trace_quality(run, shallow=shallow)
     coverage = alignment.get("coverage")
     if (
         trace_quality["availability"] == "available"
@@ -568,19 +576,15 @@ def public_kovaak_run(run: dict, *, shallow: bool = False) -> dict:
         "source_key": _public_string(run.get("source_key")),
         "training_at": _training_at_from_source_key(run.get("source_key")),
         "scenario": _public_string(run.get("scenario")),
-        # 单局 Challenge 分数（Stats summary 块 Score）；缺失为 None。
         "score": _run_score(run),
         "stats_source_ref": _source_ref(run["id"], "stats", run.get("stats_summary")),
         "performance_source_ref": _source_ref(
             run["id"], "performance", run.get("performance_summary"),
         ),
-        "trace_artifact_ref": f"run:{run['id']}:trace" if trace_path else None,
+        "trace_artifact_ref": f"run:{run['id']}:trace" if trace_path and not mismatch else None,
         "video_artifact_ref": (
             video.get("artifact_ref") if isinstance(video, dict) else None
         ),
-        # 设置页存储清理行的行内事实：attached 产物的当前 size 与文件名
-        # （无路径；不可得为 None——视频证据字典只在 available 时存在且
-        # fingerprint.size 即刚 stat 过的实际大小，Raw 只在可用时补一次 stat）。
         **(
             {
                 "video_size_bytes": video["fingerprint"]["size"],
@@ -600,11 +604,13 @@ def public_kovaak_run(run: dict, *, shallow: bool = False) -> dict:
         )),
         "source_availability": source_availability,
         "trace_quality": trace_quality,
-        "trace_state": run.get("trace_state", "none"),
-        "trace_error": _public_string(run.get("trace_error")),
-        # 增量字段：设置页「最近采集事件」把视频失败码翻译成人话；错误码是
-        # 无路径的受控枚举，与 trace_error 同等对待（_public_string 清洗）。
-        "video_error": _public_string(run.get("video_error")),
+        "trace_state": trace_quality["state"],
+        "trace_error": _public_string(run.get("trace_error")) or (
+            "run_window_mismatch" if mismatch and run.get("trace_state") == "attached" else None
+        ),
+        "video_error": _public_string(run.get("video_error")) or (
+            "run_window_mismatch" if mismatch and run.get("video_state") == "attached" else None
+        ),
         "finalization_state": run.get("finalization_state") or "discovered",
         "finalization_error": _public_string(run.get("finalization_error")),
         "readiness_state": evidence["readiness_state"],
@@ -615,9 +621,6 @@ def public_kovaak_run(run: dict, *, shallow: bool = False) -> dict:
         "video_quality": evidence["video_quality"],
         "limitations": evidence["limitations"],
         "stats_calibration": _public_stats_calibration(run),
-        # shallow 列表投影（run summaries）随后总会 pop 这两个大 summary：
-        # _public_summary 的全树 sanitize 是每行 ~2ms 的纯 CPU，这里直接跳过，
-        # 输出与“投影后立刻 pop”的旧行为逐字段一致。
         **(
             {}
             if shallow
@@ -711,7 +714,6 @@ def public_analysis_input_snapshot(snapshot: dict) -> dict:
             snapshot.get("scenario_behavior_descriptor")
         )
     if "scenario_reading_descriptor" in snapshot:
-        # 诊断读图语境层（"这张图练什么"）：与 v1 判型输入并列透出
         public_snapshot["scenario_reading_descriptor"] = _sanitize_public_value(
             snapshot.get("scenario_reading_descriptor")
         )

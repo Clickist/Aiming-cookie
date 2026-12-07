@@ -7,9 +7,6 @@ from ..advice_tracking import advise_tracking, _flatten_metrics
 from .diagnosis import build_diagnosis, CoachReport
 from .standard_anchors import expand_prescriptions
 
-# visualization (numpy/plotly) is imported lazily at its call site: the
-# deterministic report path (as used by the analysis worker) must degrade
-# rather than die if that import fails.
 
 
 def _is_tracking_summary(summary) -> bool:
@@ -42,18 +39,15 @@ def _expand_anchor_prescriptions(findings, meta) -> None:
         )
 
 
-def build_report(summary, reference_summary=None, meta=None) -> CoachReport:
+def build_report(summary, reference_summary=None, meta=None, *, include_figures: bool = True) -> CoachReport:
     meta = meta or {}
     summary_type = meta.get("summary_type")
-    # B3 i18n：locale 经 meta 传入（worker 侧来自 job locale；缺省 zh-CN）。
     locale = meta.get("locale") if isinstance(meta.get("locale"), str) else "zh-CN"
     scenario_reading = (
         meta.get("scenario_reading")
         if isinstance(meta.get("scenario_reading"), dict)
         else None
     )
-    # Route to tracking vs flicking advice (spec §5.2 — explicit > implicit).
-    # Fallback when summary_type is unset: probe summary shape.
     if summary_type == "tracking" or (
         summary_type is None and _is_tracking_summary(summary)
     ):
@@ -64,10 +58,8 @@ def build_report(summary, reference_summary=None, meta=None) -> CoachReport:
             locale=locale,
         )
         _expand_anchor_prescriptions(findings, meta)
-        # Normalize nested metrics.json shape so downstream (visualization)
-        # sees a flat scalar dict, matching flicking summary's flatness.
         flat_summary = _flatten_metrics(summary)
-        comparison = None  # v1 self-only (spec §8.3)
+        comparison = None
         diagnosis = build_diagnosis(findings, flat_summary, comparison, meta)
     else:
         findings = advise(
@@ -81,11 +73,12 @@ def build_report(summary, reference_summary=None, meta=None) -> CoachReport:
 
     figures: dict = {}
     notes: list[str] = []
-    try:
-        from .visualization import build_figures
-        figures = build_figures(diagnosis)
-    except Exception as e:  # figures are presentation-only; degrade, don't fail
-        notes.append(f"图表不可用: {e}")
+    if include_figures:
+        try:
+            from .visualization import build_figures
+            figures = build_figures(diagnosis)
+        except Exception as e:
+            notes.append(f"图表不可用: {e}")
 
     report = CoachReport(
         diagnosis=diagnosis, figures=figures, narration=None, notes=notes,

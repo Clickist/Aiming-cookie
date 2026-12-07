@@ -1,4 +1,6 @@
 import { expect, test } from "@playwright/test";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 
 import {
   PRODUCT_STATE,
@@ -6,6 +8,7 @@ import {
   RUN_NATIVE,
   RUN_PENDING_MULTIMODAL,
   KOVAAK_SCORES_AVAILABLE,
+  EVIDENCE_SEGMENTS,
   analysisSession,
   apiScenario,
   installApiFixtures,
@@ -13,6 +16,79 @@ import {
 } from "../fixtures/task7-fixtures";
 
 const CUSTOM_PROVIDER_OPTION = "自定义 Provider 填写 URL 和 API key 后自动识别接口";
+
+test("English landing keeps the account signed in on sign-out errors and supports retry", async ({ page }) => {
+  const html = await readFile(path.resolve(process.cwd(), "../../design/opendesign-landing/en/index.html"), "utf8");
+  let signoutMode: "success" | "http" | "network" = "http";
+  await page.route("https://accounts.example.invalid/**", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const corsHeaders = {
+      "access-control-allow-origin": "null",
+      "access-control-allow-credentials": "true",
+      "access-control-allow-methods": "GET, POST, OPTIONS",
+      "access-control-allow-headers": "accept, content-type",
+    };
+    if (request.method() === "OPTIONS") {
+      await route.fulfill({ status: 204, headers: corsHeaders });
+      return;
+    }
+    if (url.pathname === "/api/me/web") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        headers: corsHeaders,
+        body: JSON.stringify({
+          logged_in: true,
+          user: { email: "testuser@example.test" },
+          plan: "standard",
+          links: {},
+        }),
+      });
+      return;
+    }
+    if (url.pathname === "/api/auth/sign-out") {
+      if (signoutMode === "network") {
+        await route.abort("failed");
+        return;
+      }
+      await route.fulfill({
+        status: signoutMode === "http" ? 503 : 200,
+        contentType: "application/json",
+        headers: corsHeaders,
+        body: JSON.stringify(signoutMode === "http" ? { detail: "temporarily unavailable" } : { success: true }),
+      });
+      return;
+    }
+    await route.fulfill({ status: 404, headers: corsHeaders, body: "{}" });
+  });
+
+  await page.setContent(html);
+  const account = page.locator(".acct");
+  const accountToggle = page.locator('[data-od-id="account-toggle"]');
+  const signout = page.locator('[data-od-id="sign-out"]');
+  const error = page.locator(".acct-signout-error");
+  await expect(account).toHaveAttribute("data-state", "in");
+  await expect(page.locator(".nav-account")).toHaveText("testuser");
+  await accountToggle.click();
+
+  await signout.click();
+  await expect(error).toContainText("HTTP 503");
+  await expect(account).toHaveAttribute("data-state", "in");
+  await expect(page.locator(".nav-account")).toHaveText("testuser");
+  await expect(signout).toBeEnabled();
+
+  signoutMode = "network";
+  await signout.click();
+  await expect(error).toContainText("could not be reached");
+  await expect(account).toHaveAttribute("data-state", "in");
+  await expect(signout).toBeEnabled();
+
+  signoutMode = "success";
+  await signout.click();
+  await expect(account).toHaveAttribute("data-state", "");
+  await expect(page.locator(".nav-account")).toHaveText("Sign in");
+});
 
 function seekableAnalysis() {
   const base = analysisSession();
@@ -38,7 +114,102 @@ function seekableAnalysis() {
   });
 }
 
+async function installPrimaryDetailWithRefs(
+  page: Parameters<typeof installApiFixtures>[0],
+  scenario: ReturnType<typeof apiScenario>,
+  analysisRefs: Array<{ id: number; attached_at: string }>,
+): Promise<void> {
+  await page.route(/\/(?:api\/coach\/sessions|v1\/sessions)\/1$/, async (route) => {
+    const session = scenario.coachSessions.find((candidate) => candidate.id === 1)!;
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        ...session,
+        messages: scenario.coachPrimary?.messages ?? [],
+        analysis_session_ids: analysisRefs.map((ref) => ref.id),
+        analysis_refs: analysisRefs,
+      }),
+    });
+  });
+}
+
+async function installVideoFixture(page: Parameters<typeof installApiFixtures>[0]): Promise<void> {
+  const video = await readFile(path.resolve(process.cwd(), "../../design/opendesign-landing/hero-demo.mp4"));
+  await page.route(/\/api\/sessions\/\d+\/video$/, async (route) => {
+    const range = route.request().headers().range;
+    if (!range) {
+      await route.fulfill({
+        status: 200,
+        contentType: "video/mp4",
+        headers: { "Accept-Ranges": "bytes", "Content-Length": String(video.length) },
+        body: video,
+      });
+      return;
+    }
+    const match = /^bytes=(\d+)-(\d*)$/.exec(range);
+    const start = match ? Number(match[1]) : video.length;
+    const end = match?.[2] ? Math.min(Number(match[2]), video.length - 1) : video.length - 1;
+    if (!match || start >= video.length || end < start) {
+      await route.fulfill({ status: 416, headers: { "Content-Range": `bytes */${video.length}` } });
+      return;
+    }
+    const chunk = video.subarray(start, end + 1);
+    await route.fulfill({
+      status: 206,
+      contentType: "video/mp4",
+      headers: {
+        "Accept-Ranges": "bytes",
+        "Content-Length": String(chunk.length),
+        "Content-Range": `bytes ${start}-${end}/${video.length}`,
+      },
+      body: chunk,
+    });
+  });
+}
+
 test.describe("Task 7 browser smoke", () => {
+  test("desktop bridge initializes metadata, invoke, and event callbacks without a page __name helper", async ({ page }) => {
+    await installDesktopBridge(page);
+    await installApiFixtures(page);
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+    await page.goto("/");
+    const bridge = await page.evaluate(async () => {
+      const fixtureWindow = window as Window & {
+        isTauri?: boolean;
+        __TAURI_INTERNALS__?: {
+          metadata: { currentWindow: { label: string } };
+          transformCallback: (callback: (event: { payload: string }) => void) => number;
+          invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown>;
+        };
+      };
+      let eventPayload = "";
+      const internals = fixtureWindow.__TAURI_INTERNALS__!;
+      const callbackId = internals.transformCallback((event) => { eventPayload = event.payload; });
+      const listenerId = await internals.invoke("plugin:event|listen", { event: "fixture:event", handler: callbackId });
+      (Reflect.get(fixtureWindow, `_${callbackId}`) as ((event: { payload: string }) => void) | undefined)?.({ payload: "event received" });
+      const runtime = await internals.invoke("desktop_runtime_connection") as { baseUrl?: string };
+      return {
+        isTauri: fixtureWindow.isTauri,
+        label: internals.metadata.currentWindow.label,
+        baseUrl: runtime.baseUrl,
+        listenerId,
+        eventPayload,
+        hasNameHelper: Object.prototype.hasOwnProperty.call(globalThis, "__name"),
+      };
+    });
+    expect(bridge).toMatchObject({
+      isTauri: true,
+      label: "fixture-window",
+      baseUrl: "http://127.0.0.1:3106",
+      listenerId: 0,
+      eventPayload: "event received",
+      hasNameHelper: false,
+    });
+    expect(pageErrors.filter((message) => message.includes("__name"))).toEqual([]);
+  });
+
   test("startup redirects to mandatory onboarding before the Coach workspace", async ({ page }) => {
     await installApiFixtures(page, apiScenario({
       productState: { ...PRODUCT_STATE, onboarding_completed: false, onboarding_completion_kind: null },
@@ -46,6 +217,20 @@ test.describe("Task 7 browser smoke", () => {
     await page.goto("/");
     await expect(page).toHaveURL(/\/onboarding$/);
     await expect(page.getByRole("heading", { name: "连接模型服务", exact: true })).toBeVisible();
+  });
+
+  test("first entry to the workspace after onboarding uses the saved completion state", async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem("aiming-cookie.ui.locale", "zh-CN"));
+    await installDesktopBridge(page);
+    await installApiFixtures(page, apiScenario({
+      productState: { ...PRODUCT_STATE, onboarding_completed: false, onboarding_completion_kind: null },
+    }));
+    await page.goto("/");
+    await expect(page).toHaveURL(/\/onboarding$/);
+    await page.getByRole("button", { name: "继续" }).click();
+    await page.getByRole("checkbox", { name: /启用自动采集/ }).check();
+    await page.getByRole("button", { name: "进入工作台" }).click();
+    await expect(page.getByRole("textbox", { name: "向 Coach 提问" })).toBeVisible();
   });
 
   test("onboarding exposes accessible dropdowns and custom Provider fields without a skip path", async ({ page }) => {
@@ -76,7 +261,6 @@ test.describe("Task 7 browser smoke", () => {
     await page.goto("/onboarding");
     let createdProfile: Record<string, unknown> | null = null;
     page.on("request", (request) => {
-      // 浏览器模式走 sidecar fallback：/v1/provider-profiles 实际请求 /api/coach/provider-profiles。
       const pathname = new URL(request.url()).pathname;
       if (request.method() !== "POST" || !["/api/provider-profiles", "/api/coach/provider-profiles"].includes(pathname)) return;
       createdProfile = request.postDataJSON() as Record<string, unknown>;
@@ -186,7 +370,6 @@ test.describe("Task 7 browser smoke", () => {
     await installApiFixtures(page);
     await page.goto("/onboarding");
     await page.getByRole("button", { name: "继续" }).click();
-    // 0912 点点拍板：onboarding 收敛为两步，继续直接进入自动采集，不再有 KovaaK 连接步。
     await expect(page.getByRole("heading", { name: "训练后自动整理证据" })).toBeVisible();
     await expect(page.getByRole("heading", { name: "连接 KovaaK 成绩", exact: true })).toHaveCount(0);
 
@@ -204,7 +387,6 @@ test.describe("Task 7 browser smoke", () => {
     await page.goto("/settings");
 
     const section = page.locator("#kovaak-directories");
-    // 初始：自动未命中时两个目录都可手动选择。
     const selectButtons = section.getByRole("button", { name: "选择文件夹" });
     await expect(selectButtons).toHaveCount(2);
 
@@ -215,8 +397,6 @@ test.describe("Task 7 browser smoke", () => {
       putPayload = request.postDataJSON() as Record<string, unknown>;
     });
 
-    // 只选一个目录时保存保持禁用；两项齐全才允许一次提交。
-    // 按行定位：首次选择后按钮文案会从"选择文件夹"变为"更换文件夹"，文案定位会失配。
     const rowButton = (index: number) =>
       section.locator(".kovaak-directory-entry").nth(index).getByRole("button");
     await rowButton(0).click();
@@ -245,7 +425,6 @@ test.describe("Task 7 browser smoke", () => {
   test("legacy Tasks and Analysis URLs redirect to History", async ({ page }) => {
     await installDesktopBridge(page);
     await installApiFixtures(page);
-    // /analyze 页面已移除（History 承接分析入口），不再保留 redirect。
     for (const path of ["/tasks", "/analysis", "/analysis/42", "/analysis?id=42"]) {
       await page.goto(path);
       await expect(page).toHaveURL(/\/history$/);
@@ -263,7 +442,6 @@ test.describe("Task 7 browser smoke", () => {
     await expect(page.getByRole("heading", { name: "训练记录" })).toBeVisible();
     await expect(page.getByRole("heading", { name: "分析记录" })).toBeVisible();
     await expect(page.locator(".task4-sec-count")).toHaveText(["1", "1", "1"]);
-    // 摘要 Dialog 已移除：列表不再提供详情入口，也不链接到 Analysis workspace。
     await expect(page.getByRole("button", { name: "查看摘要" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "查看 Run" })).toHaveCount(0);
     await expect(page.getByRole("link", { name: /Analysis/ })).toHaveCount(0);
@@ -277,7 +455,6 @@ test.describe("Task 7 browser smoke", () => {
 
     const statePanels = page.locator(".task4-sec > .ac-state.task4-panel.task4-state-panel");
     await expect(statePanels).toHaveCount(3);
-    // 区块顺序为 待分析训练 → 分析记录 → 训练记录：分析空态是第二个面板。
     await expect(statePanels.nth(1).getByText("还没有分析记录", { exact: true })).toBeVisible();
 
     const layout = await statePanels.evaluateAll((panels) => panels.map((panel) => {
@@ -296,27 +473,217 @@ test.describe("Task 7 browser smoke", () => {
   });
 
   test("Coach opens the video pane beside the conversation from a time-point link", async ({ page }) => {
-    await installApiFixtures(page, apiScenario({
+    const attachedAt = "2026-08-10T00:00:00Z";
+    const scenario = apiScenario({
       analysis: seekableAnalysis(),
       coachPrimary: {
-        thread: { id: 1, user_id: "dev", kind: "primary", created_at: "2026-08-10T00:00:00Z", updated_at: "2026-08-10T00:00:00Z" },
+        thread: { id: 1, user_id: "dev", kind: "primary", created_at: attachedAt, updated_at: attachedAt },
         messages: [{
           id: 1,
           role: "assistant",
           content: "我把这次减速问题放在 @1.2s 的证据里。",
-          created_at: "2026-08-10T00:00:00Z",
+          created_at: attachedAt,
           legacy_session_id: null,
           context_refs: [],
         }],
-        refs: [{ id: 1, analysis_session_id: 42, status: "active", attached_at: "2026-08-10T00:00:00Z", deleted_at: null }],
+        refs: [{ id: 1, analysis_session_id: 42, status: "active", attached_at: attachedAt, deleted_at: null }],
       },
-    }));
+    });
+    await installApiFixtures(page, scenario);
+    await installPrimaryDetailWithRefs(page, scenario, [{ id: 42, attached_at: attachedAt }]);
+    await installVideoFixture(page);
     await page.goto("/");
-    await page.getByRole("button", { name: "@1.2s" }).click();
-    await expect(page.getByRole("region", { name: "Coach 视频讲解" })).toBeVisible();
-    await expect(page.getByRole("region", { name: "视频证据播放器" })).toBeVisible();
-    await page.getByRole("button", { name: "关闭视频讲解" }).click();
-    await expect(page.getByRole("region", { name: "Coach 视频讲解" })).toBeHidden();
+    await page.getByRole("button", { name: "00:01.2" }).click();
+    await expect(page.getByRole("region", { name: "Coach video walkthrough" })).toBeVisible();
+    await expect(page.getByRole("region", { name: "Video evidence player" })).toBeVisible();
+    await page.getByRole("button", { name: "Close video walkthrough" }).click();
+    await expect(page.getByRole("region", { name: "Coach video walkthrough" })).toBeHidden();
+  });
+
+  test("same-turn timestamp links request the analysis mounted at each anchor", async ({ page }) => {
+    const attachedAt = "2026-08-10T00:00:00Z";
+    const refs = [
+      { id: 101, analysis_session_id: 101, status: "active", attached_at: attachedAt, deleted_at: null },
+      { id: 202, analysis_session_id: 202, status: "active", attached_at: attachedAt, deleted_at: null },
+    ];
+    const scenario = apiScenario({
+      analysis: seekableAnalysis(),
+      coachPrimary: {
+        thread: { id: 1, user_id: "dev", kind: "primary", created_at: attachedAt, updated_at: attachedAt },
+        messages: [{
+          id: 1,
+          role: "assistant",
+          content: "Replay the first correction @10s, then compare @24s.",
+          created_at: attachedAt,
+          legacy_session_id: null,
+          context_refs: [],
+        }],
+        refs,
+      },
+    });
+    await installApiFixtures(page, scenario);
+    await installVideoFixture(page);
+    const analysis = seekableAnalysis();
+    const result = analysis.result;
+    if (!result || result.schema_version !== "analysis_result.v2") throw new Error("seekable fixture requires v2 history");
+    const requestedAnalysisIds: number[] = [];
+    await installPrimaryDetailWithRefs(page, scenario, refs.map(({ id, attached_at: mountTime }) => ({ id, attached_at: mountTime })));
+    await page.route(/\/api\/sessions\/(101|202)$/, async (route) => {
+      const url = new URL(route.request().url());
+      const match = /\/api\/sessions\/(101|202)/.exec(url.pathname);
+      if (!match) throw new Error(`unexpected analysis fixture path: ${url.pathname}`);
+      const id = Number(match[1]);
+      requestedAnalysisIds.push(id);
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(analysisSession({
+          ...analysis,
+          id,
+          result: { ...result, analysis_id: `analysis:${id}` },
+        })),
+      });
+    });
+
+    await page.goto("/");
+    await page.getByRole("button", { name: "00:10" }).click();
+    await expect(page.getByRole("region", { name: "Video evidence player" })).toBeVisible();
+    await expect.poll(() => requestedAnalysisIds).toContain(101);
+    const video = page.locator("video:visible").first();
+    await expect.poll(() => video.evaluate((el: HTMLVideoElement) => !el.paused && el.currentTime >= 8 && el.currentTime < 10)).toBe(true);
+    await video.evaluate((el: HTMLVideoElement) => { el.playbackRate = 0.25; });
+    const currentTime = () => video.evaluate((el: HTMLVideoElement) => el.currentTime);
+    const beforeForward = await currentTime();
+    await page.keyboard.press("l");
+    await expect.poll(currentTime).toBeGreaterThanOrEqual(beforeForward + 1.9);
+    const beforeRewind = await currentTime();
+    await page.keyboard.press("j");
+    await expect.poll(currentTime).toBeLessThan(beforeRewind - 1.6);
+    await page.getByRole("button", { name: "00:24", exact: true }).click();
+    await expect(page.getByRole("region", { name: "Video evidence player" })).toBeVisible();
+    await expect.poll(() => requestedAnalysisIds).toContain(202);
+  });
+
+  test("successful evidence windows render authoritative loops and an empty response stays quiet", async ({ page }) => {
+    const attachedAt = "2026-08-10T00:00:00Z";
+    const base = seekableAnalysis();
+    const result = base.result;
+    if (!result || result.schema_version !== "analysis_result.v2") throw new Error("seekable fixture requires v2 history");
+    const analysis = analysisSession({
+      ...base,
+      result: {
+        ...result,
+        deterministic: {
+          ...result.deterministic,
+          timeline: (result.deterministic.timeline ?? []).filter((event) => {
+            return typeof event !== "object" || event === null || (event as { type?: string }).type !== "peak";
+          }),
+        },
+      },
+    });
+    const scenario = apiScenario({
+      analysis,
+      coachPrimary: {
+        thread: { id: 1, user_id: "dev", kind: "primary", created_at: attachedAt, updated_at: attachedAt },
+        messages: [{
+          id: 1,
+          role: "assistant",
+          content: "Review this analysis.",
+          created_at: attachedAt,
+          legacy_session_id: null,
+          context_refs: [],
+        }],
+        refs: [{ id: 1, analysis_session_id: 42, status: "active", attached_at: attachedAt, deleted_at: null }],
+      },
+    });
+    const sourceSegment = EVIDENCE_SEGMENTS.segments[0]!;
+    const availablePayload = {
+      ...EVIDENCE_SEGMENTS,
+      video_availability: "available" as const,
+      video_route: "/api/sessions/42/video",
+      segments: [{
+        ...sourceSegment,
+        playback: {
+          ...sourceSegment.playback,
+          availability: "available" as const,
+          video_route: "/api/sessions/42/video",
+          relative_start_ms: 10_000,
+          relative_end_ms: 10_600,
+          limitations: [],
+        },
+      }],
+    };
+    let evidencePayload: typeof EVIDENCE_SEGMENTS = availablePayload;
+    await installApiFixtures(page, scenario);
+    await installPrimaryDetailWithRefs(page, scenario, [{ id: 42, attached_at: attachedAt }]);
+    await installVideoFixture(page);
+    await page.route("**/api/sessions/42/evidence-segments", async (route) => {
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(evidencePayload) });
+    });
+
+    await page.goto("/");
+    const discussion = page.getByRole("region", { name: "Analyses in this discussion" });
+    await discussion.getByRole("button").first().click();
+    const authoritativeLoops = page.getByRole("region", { name: "Signal segment loop" });
+    await expect(authoritativeLoops.getByRole("button")).toHaveCount(1);
+    await expect(page.locator('[data-evidence-source="peak-fallback"]')).toHaveCount(0);
+
+    await page.getByRole("button", { name: "Close video walkthrough" }).click();
+    await expect(page.getByRole("region", { name: "Coach video walkthrough" })).toBeHidden();
+    evidencePayload = { ...EVIDENCE_SEGMENTS, segments: [] };
+    await discussion.getByRole("button").first().click();
+    await expect(page.getByRole("region", { name: "Coach video walkthrough" })).toBeVisible();
+    await expect(page.getByRole("region", { name: "Signal segment loop" })).toHaveCount(0);
+    await expect(page.locator('[data-evidence-source="peak-fallback"]')).toHaveCount(0);
+  });
+
+  test("evidence-window failures remain visible and keep peak-derived loops available", async ({ page }) => {
+    const base = seekableAnalysis();
+    if (!base.result || base.result.schema_version !== "analysis_result.v2") throw new Error("seekable fixture requires v2 history");
+    const analysis = analysisSession({
+      ...base,
+      result: {
+        ...base.result,
+        deterministic: {
+          ...base.result.deterministic,
+          timeline: [...(base.result.deterministic.timeline ?? []), {
+            frame: null,
+            time_s: 5,
+            relative_ms: 5_000,
+            type: "peak",
+            label: "Peak",
+            source: "raw_input",
+          }],
+        },
+      },
+    });
+    const attachedAt = "2026-08-10T00:00:00Z";
+    const scenario = apiScenario({
+      analysis,
+      failures: { "GET /api/sessions/42/evidence-segments": 503 },
+      coachPrimary: {
+        thread: { id: 1, user_id: "dev", kind: "primary", created_at: attachedAt, updated_at: attachedAt },
+        messages: [{
+          id: 1,
+          role: "assistant",
+          content: "Review the lead-in @1.2s.",
+          created_at: attachedAt,
+          legacy_session_id: null,
+          context_refs: [],
+        }],
+        refs: [{ id: 1, analysis_session_id: 42, status: "active", attached_at: attachedAt, deleted_at: null }],
+      },
+    });
+    await installApiFixtures(page, scenario);
+    await installPrimaryDetailWithRefs(page, scenario, [{ id: 42, attached_at: attachedAt }]);
+    await installVideoFixture(page);
+    await page.goto("/");
+    await page.getByRole("button", { name: "00:01.2" }).click();
+    const evidenceWarning = page.getByRole("status").filter({ hasText: "Evidence windows could not be read" });
+    await expect(evidenceWarning).toContainText("Fixture service unavailable");
+    const fallbackLoops = page.getByRole("region", { name: "Peak-based replay loops" });
+    await expect(fallbackLoops).toBeVisible();
+    await expect(fallbackLoops.getByRole("button").first()).toBeVisible();
   });
 
 test("Coach supports the primary conversation as the main workspace", async ({ page }) => {

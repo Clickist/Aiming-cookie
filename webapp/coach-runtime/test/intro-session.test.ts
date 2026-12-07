@@ -14,7 +14,7 @@ import { ensureIntroSession, readIntroSessionFlag } from "../src/intro-session.t
 import { INTRO_KICKOFF_SENTINEL, isIntroKickoffMessage } from "../src/intro-kickoff.ts";
 import { userProfileUpdateError } from "../src/intro-context-native.ts";
 import { saveProfile } from "../src/provider-store.ts";
-import { readSessionMessages } from "../src/session-repo.ts";
+import { readConversationMeta, readSessionMessages } from "../src/session-repo.ts";
 import { createSidecarServer } from "../src/sidecar-server.ts";
 import { runCoachTurn } from "../src/turn.ts";
 import { streamAssistant } from "./pi-fake-stream.ts";
@@ -27,7 +27,12 @@ test.after(() => {
   rmSync(dataRoot, { recursive: true, force: true });
 });
 
-function request(server: http.Server, method: string, path: string): Promise<{ statusCode: number; json: unknown }> {
+function request(
+  server: http.Server,
+  method: string,
+  path: string,
+  extraHeaders: Record<string, string> = {},
+): Promise<{ statusCode: number; json: unknown }> {
   return new Promise((resolvePromise, reject) => {
     const address = server.address();
     if (!address || typeof address === "string") {
@@ -40,7 +45,7 @@ function request(server: http.Server, method: string, path: string): Promise<{ s
         port: address.port,
         method,
         path,
-        headers: { "x-aiming-cookie-desktop-token": DESKTOP_TEST_TOKEN },
+        headers: { "x-aiming-cookie-desktop-token": DESKTOP_TEST_TOKEN, ...extraHeaders },
       },
       (res) => {
       const chunks: Buffer[] = [];
@@ -88,10 +93,7 @@ test("intro-session SKILL.md carries the hard constraints", () => {
   ]) {
     assert.ok(raw.includes(fragment), `SKILL.md must contain ${fragment}`);
   }
-  // 宣传口径铁律：Coach 对外话术不用「验证」字眼，SKILL.md 也不得引入。
   assert.ok(!raw.includes("验证"), "SKILL.md must not use the word 验证");
-  // [fix 2026-10-04] 措辞收窄（铁律作用域限定为开场分析会话对外话术）后，
-  // 断言同步新句式：禁令行改述为「这两个词不出现在你的对外回复里」。
   assert.ok(
     raw.includes("「歌单」「官方基准」这两个词不出现在你的对外回复里"),
     "SKILL.md must state the banned-term rule",
@@ -107,8 +109,6 @@ test("intro-session SKILL.md carries the hard constraints", () => {
 });
 
 test("intro-session endpoints create idempotently and persist the flag", async () => {
-  // Provider 可用（当前档凭据此刻解析得出）才允许发 kickoff：先落一份带 key 的
-  // 内置档，否则 provider 闸门会拦下首条消息（见 intro-kickoff-gate.test.ts）。
   saveProfile({
     kind: "builtin",
     provider_id: "opencode-go",
@@ -122,7 +122,7 @@ test("intro-session endpoints create idempotently and persist the flag", async (
     assert.equal(before.statusCode, 200);
     assert.deepEqual(before.json, { created: false, session_id: null, has_messages: false });
 
-    const first = await request(server, "POST", "/coach/intro-session");
+    const first = await request(server, "POST", "/coach/intro-session", { "x-locale": "en-US" });
     assert.equal(first.statusCode, 200);
     const firstBody = first.json as {
       session_id: number;
@@ -132,9 +132,12 @@ test("intro-session endpoints create idempotently and persist the flag", async (
     };
     assert.equal(firstBody.created, true);
     assert.ok(Number.isInteger(firstBody.session_id) && firstBody.session_id > 0);
-    // First launch auto-sends the first Coach message via a kickoff agent run.
     assert.equal(firstBody.provider_ready, true);
     assert.ok(typeof firstBody.run_ref === "string" && firstBody.run_ref.startsWith("agent_run:"));
+    assert.equal(readConversationMeta(firstBody.session_id).title, "Intro Session");
+    const listed = await request(server, "GET", "/v1/sessions");
+    const listedSessions = (listed.json as { sessions: Array<{ id: number; title: string }> }).sessions;
+    assert.equal(listedSessions.find((session) => session.id === firstBody.session_id)?.title, "Intro Session");
 
     const second = await request(server, "POST", "/coach/intro-session");
     assert.equal(second.statusCode, 200);
@@ -156,7 +159,6 @@ test("intro-session endpoints create idempotently and persist the flag", async (
       has_messages: false,
     });
 
-    // Flag is durable on disk in the sidecar config dir.
     const flagPath = join(dataRoot, "config", "intro-session.json");
     assert.ok(existsSync(flagPath), "flag file must exist");
     const flag = JSON.parse(readFileSync(flagPath, "utf8")) as Record<string, unknown>;
@@ -189,7 +191,6 @@ test("intro skill is injected only into the intro session", async () => {
   );
   assert.ok(seenSystemPrompts[0].includes("禁止动作层断言"));
 
-  // A different (non-intro) session must not get the intro flow.
   const other = await runCoachTurn(
     turnRequest("coach-thread:987654", "日常问题"),
     { streamFn: captureStreamFn },
@@ -204,8 +205,6 @@ test("intro kickoff user message never shows in UI reads", async () => {
   const ensured = await ensureIntroSession();
   assert.equal(isIntroKickoffMessage(`${INTRO_KICKOFF_SENTINEL} 开始`), true);
   assert.equal(isIntroKickoffMessage("平时都玩什么游戏？"), false);
-  // The synthesized kickoff message is persisted for the provider context but
-  // filtered out of the visible message list the UI reads.
   const messages = await readSessionMessages(ensured.session_id);
   assert.ok(
     messages.every((message) => !isIntroKickoffMessage(message.content)),

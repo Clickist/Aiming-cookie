@@ -28,7 +28,6 @@ from webapp.backend.app import app
 _CJK = re.compile(r"[\u4e00-\u9fff]")
 
 
-# ---- metric_definitions（B2/B3 样板） ----
 
 
 def test_metric_catalogs_share_key_sets():
@@ -42,7 +41,6 @@ def test_metric_definition_selects_catalog_by_locale():
     en = metric_definitions.get_metric_definition("decel_frac", "en-US")
     assert zh["name"] == "减速占比"
     assert en["name"] == "Deceleration fraction"
-    # 未知 locale 回落 zh；en 目录缺键回落 zh 目录。
     assert metric_definitions.get_metric_definition("decel_frac", "fr-FR") is zh
     assert metric_definitions.get_metric_definition("missing.metric") is None
     assert (
@@ -58,8 +56,6 @@ async def test_session_status_projects_definitions_by_request_locale():
     session = await queue.claim_next("w-test")
     assert session is not None and session["id"] == sid
     session["status"] = "done"
-    # 无 schema_version/legacy 键：读侧原样透传（只测投影层接 locale，不测
-    # result 合同校验——那是 test_contracts 的职责）。
     session["result"] = {
         "deterministic": {"metrics": {"decel_frac": {"value": 0.5}}},
     }
@@ -83,7 +79,6 @@ async def test_session_status_projects_definitions_by_request_locale():
             assert definition["name"] == expected
 
 
-# ---- mapping 平行变体 ----
 
 
 def test_official_mapping_en_variant_loads_and_validates():
@@ -100,7 +95,6 @@ def test_official_mapping_en_variant_loads_and_validates():
             "knowledge_active"
         ].load_active_registry(),
     )
-    # 规则结构（信号/条件/阈值）两侧一致，只有 copy 不同。
     assert [r["signal"] for r in doc_en["static_clicking"]] == [
         r["signal"] for r in doc_zh["static_clicking"]
     ]
@@ -122,7 +116,6 @@ def test_static_fallback_advise_uses_locale_catalog():
         "Practice the full accelerate→decelerate arc and commit to the brake "
         "near the target"
     )
-    # zh 输出保持迁移前口径（golden 在 tests/coach 已锁，此处锁 locale 维度）。
     assert _CJK.search(zh[0].diagnosis)
 
 
@@ -152,7 +145,6 @@ def test_build_diagnosis_priority_reason_follows_locale():
     assert en.profile.label == "Fluid-precision profile"
 
 
-# ---- read_models：训练卡 + presentation_label ----
 
 
 def test_current_training_catalogs_share_ref_keys():
@@ -179,17 +171,6 @@ def test_record_presentation_label_locale_templates():
     )
 
 
-# ---- worker：timeline label + job locale ----
-
-
-def test_build_timeline_labels_by_locale():
-    from webapp.backend import worker
-
-    extras = {"fps": 60, "flicks": [{"peak_frame": 10}], "kill_frames": [20]}
-    zh = worker._build_timeline(extras)
-    en = worker._build_timeline(extras, "en-US")
-    assert [e["label"] for e in zh] == ["速度峰值", "击杀"]
-    assert [e["label"] for e in en] == ["Peak speed", "Kill"]
 
 
 def test_job_locale_defaults_and_normalizes():
@@ -229,7 +210,6 @@ def test_native_diagnosis_follows_locale():
     assert en["profile"]["label"] == "Hard-accel / long-decel profile"
 
 
-# ---- 知识包 warnings / runtime-status ----
 
 
 def test_pack_warnings_locale_catalog():

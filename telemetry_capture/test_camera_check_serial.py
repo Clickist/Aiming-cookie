@@ -65,5 +65,27 @@ def main():
     print("[ok] check_serial 三条语义全过：①子类族内 True ②异类 False ③旧版 cal 回退单类")
 
 
+def test_sampling_timer_release(monkeypatch):
+    from unittest.mock import Mock
+
+    import pytest
+
+    winmm = Mock()
+    monkeypatch.setattr(camera_probe.sys, "platform", "win32")
+    monkeypatch.setattr(camera_probe.ctypes, "WinDLL", lambda name: winmm, raising=False)
+    winmm.timeBeginPeriod.return_value = 0
+    with pytest.raises(KeyError):
+        camera_probe.run(None, {}, 50)
+    winmm.timeBeginPeriod.assert_called_once_with(1)
+    winmm.timeEndPeriod.assert_called_once_with(1)
+
+    winmm.reset_mock()
+    winmm.timeBeginPeriod.return_value = 97
+    with camera_probe._sampling_timer():
+        pass
+    winmm.timeBeginPeriod.assert_called_once_with(1)
+    winmm.timeEndPeriod.assert_not_called()
+
+
 if __name__ == "__main__":
     main()

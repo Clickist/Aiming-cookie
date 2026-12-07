@@ -2,7 +2,7 @@
 
 - run 列表投影增量字段：attached 产物的当前 size 与文件名（无路径）。
 - POST /api/storage/reveal：输入条目 id/kind，后端解析本地路径并调起
-  explorer /select；文件路径绝不出现在请求或响应里（path-free 合同）。
+  Windows Shell 选择目标文件；文件路径绝不出现在请求或响应里（path-free 合同）。
 """
 from __future__ import annotations
 
@@ -36,7 +36,6 @@ async def test_run_list_exposes_size_and_basename_without_paths(monkeypatch) -> 
     assert item["video_name"] == "video-request-1.mp4"
     assert item["raw_size_bytes"] == (run_root / "trace-ledger.bin").stat().st_size
     assert item["raw_name"] == "trace-ledger.bin"
-    # path-free 合同：增量字段只是文件名，绝不携带目录分隔符。
     for key in ("video_name", "raw_name"):
         assert "/" not in item[key] and "\\" not in item[key]
 
@@ -168,24 +167,56 @@ async def test_reveal_rejects_other_owner_and_unknown_refs(monkeypatch) -> None:
     assert unknown_run.status_code == 404, unknown_run.text
 
 
-def test_reveal_in_explorer_falls_back_to_parent_dir_for_comma_paths(
+def test_reveal_in_explorer_selects_files_with_commas(
     monkeypatch, tmp_path,
 ) -> None:
-    """Windows 合法路径可含逗号；/select,<path> 会在逗号处截断 → 退化为打开父目录。"""
-    calls: list[list[str]] = []
+    """The shell API selects the file without parsing its path as a command switch."""
+    import ctypes
+    from types import SimpleNamespace
 
-    monkeypatch.setattr(routes_mod.sys, "platform", "win32")
-    monkeypatch.setattr(
-        routes_mod.subprocess, "Popen", lambda argv, *a, **k: calls.append(argv),
+    parsed_paths: list[str] = []
+    selections: list[tuple[int, int, object, int]] = []
+    freed: list[int] = []
+
+    def parse_display_name(path, _bind_context, pidl_out, _attributes_in, _attributes_out):
+        parsed_paths.append(path)
+        pidl_out._obj.value = len(parsed_paths)
+        return 0
+
+    def open_folder_and_select(pidl, item_count, items, flags):
+        selections.append((pidl.value, item_count, items, flags))
+        return 0
+
+    def free_pidl(pidl):
+        freed.append(pidl.value)
+
+    shell32 = SimpleNamespace(
+        SHParseDisplayName=parse_display_name,
+        SHOpenFolderAndSelectItems=open_folder_and_select,
     )
+    ole32 = SimpleNamespace(
+        CoInitialize=lambda _reserved: 0,
+        CoUninitialize=lambda: None,
+        CoTaskMemFree=free_pidl,
+    )
+    monkeypatch.setattr(
+        ctypes, "WinDLL", lambda name, **_kwargs: {"shell32": shell32, "ole32": ole32}[name],
+        raising=False,
+    )
+    monkeypatch.setattr(routes_mod.sys, "platform", "win32")
 
-    plain = tmp_path / "video.mp4"
-    routes_mod._reveal_in_explorer(plain)
-    assert calls[-1] == ["explorer", f"/select,{plain}"]
+    comma_dir = tmp_path / "comma, folder"
+    paths = [
+        tmp_path / "video.mp4",
+        tmp_path / "video, clip.mp4",
+        comma_dir / "video.mp4",
+    ]
+    for path in paths:
+        routes_mod._reveal_in_explorer(path)
 
-    with_comma = tmp_path / "my, video.mp4"
-    routes_mod._reveal_in_explorer(with_comma)
-    assert calls[-1] == ["explorer", str(tmp_path)]
+    assert parsed_paths == [str(path) for path in paths]
+    assert selections == [(index, 0, None, 0) for index in range(1, 4)]
+    assert freed == [1, 2, 3]
 
 
 @pytest.mark.asyncio

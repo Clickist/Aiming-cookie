@@ -29,6 +29,7 @@ import argparse
 import bisect
 import glob
 import json
+import math
 import os
 import random
 import re
@@ -36,43 +37,19 @@ import statistics
 import sys
 import time
 
-CLICK_CLUSTER_S = 0.05      # 与 crosscheck 系列同口径（连点 50ms 内并簇）
+CLICK_CLUSTER_S = 0.05
 POOL_HALF, POOL_STEP = 3.0, 0.002
-CLICK2DEATH_MAX = 0.25      # 死亡前 ≤250ms 的点击算关联（§5.3）
+CLICK2DEATH_MAX = 0.25
 BASELINE_N = 100
-BASELINE_RANGE_S = (50.0, 950.0)   # 随机偏移抽样区间（远离峰值）
-ACCEPT_RATIO = 5.0          # 峰值 ≥ 5×基线 p95
-# [fix 2026-09-01 验证局] 精确 index t0_epoch 锚路径的 xcorr 偏差宽容限：
-# 峰与锚偏差实测 50.8ms（远小于本限），限值取"平台宽 + 2×帧周期"量级上界。
-# 密集点击（~1.3 kills/s）下互相关平台天然变宽（本局 184ms），平台宽判据失效——
-# 与 0831 修"基线 p95 口径失效"同族。此限只用于精确锚 click_geom 级；旧路径不用它。
+BASELINE_RANGE_S = (50.0, 950.0)
+ACCEPT_RATIO = 5.0
 XCORR_DEV_MAX_S = 0.250
-# [fix 2026-09-01 四场景波] 跟枪/hold-fire 会话点击稀疏（2156 TileFrenzy tracking
-# 全程仅 18 次 L_down），click↔death 互相关峰被场景动力学锁偏：峰偏 ≈ −平均击杀延迟
-#（2021 flick −51ms≈TTK45ms 同构；2156 反向锁到"死亡簇→下一轮开火"= +1.125s）。
-# 双录 target_poll2×2 + 相机 yaw↔输入幅度 + 目标方位角↔相机 yaw 三方对账实证三通道
-# 钟互差 ≤±40ms（峰 +0.000s/−0.020s），1.125s 与钟无关。故精确锚路径分级验收：
-#   click_geom   —— 点击富集局：click 几何回执 + xcorr 偏差门（原判据）
-#   tracking_aim —— 跟枪局：死亡前 200ms 窗准星→垂死目标最小夹角（点击无关，
-#                     直接验证锚；负对照：正确锚中位 1.75°，错位 ±1.125s → 34°/44°）
-CLICK_CHECK_MIN_N = 5       # click_geom 级：click 几何回执最少配对数
-AIM_CHECK_MIN_N = 5         # tracking_aim 级：aim-at-death 回执最少 life 数
-AIM_MEDIAN_MAX_DEG = 5.0    # tracking_aim 级：窗最小夹角中位上限
-AIM_SHARE10_MIN = 0.5       # tracking_aim 级：窗最小夹角 <10° 占比下限
-# [fix 2026-10-06] tracking_aim 缓冲带 (5°, 7°]：median 落带内且 share 达标 ⇒
-# 降级 grade=tracking_aim_degraded 放行（非静默：grade 值 + aim_check 数字全部
-# 入 manifest）。标定依据：健康锚 0.7~2.5°（0901 验证局 0.233°、2156 正确锚
-# 1.75°、1005 REPORT 真死亚群 0.769°）；rounds_index 重洗样本集漂移实测
-# 5.95~6.58°（1.3.9 cut-run51 三跑两样）；错锚负对照 34°+、垃圾死亡流 37°+。
-# 带上界 7° 覆盖实测漂移上界（+0.42° 裕量），与坏 regime 仍差 ~5 倍；>7° 维持
-# fail-closed（虚拟显示器病例 7.5~14.7° 照拒）。
+CLICK_CHECK_MIN_N = 5
+AIM_CHECK_MIN_N = 5
+AIM_MEDIAN_MAX_DEG = 5.0
+AIM_SHARE10_MIN = 0.5
 AIM_MEDIAN_DEGRADED_MAX_DEG = 7.0
-# [fix 2026-10-06] 同源 verdict 复用：输入 delta 匹配容差 s。切窗冻结件与全量件
-# 的 clock_map 子集差异 + 钟漂为 ms 级；不同数据（重启/换局）差秒级。
 INPUT_DELTA_TOL_S = 0.25
-# [fix 2026-10-04] click_geom 场景守卫：死亡-点击配对率低于此 ⇒ 跟枪/hold-fire
-# 语义，kill-click 几何回执无判别力（实测 tracking 局中位 43° 为语义噪音，同局
-# tracking_aim 1.23° 真值健康），不得据此拒旁车，只作诊断。
 CLICK_SEMANTICS_MIN_SHARE = 0.5
 # [fix 2026-10-19] click_geom 下分位簇门：高射速+击杀即刷新场景（1w1ts Advanced
 # e0d6721b 1019 案三局）中位被污染——死亡前 250ms 窗内的最近点击大量是 miss 点击、
@@ -84,16 +61,10 @@ CLICK_SEMANTICS_MIN_SHARE = 0.5
 # 间隔 ≥7×，与最小实证样本（0.21）留 0.06 裕量。过此门 grade=click_geom_cluster
 # （manifest/stdout 区分，非静默放行）；中位门路径一字不动。
 CLICK_SHARE3_MIN = 0.15
-# [fix 2026-10-04] 逐轮部分验收：session 级双挂时常因个别脏轮（厚血场景死亡动画期
-# 位置停更、多目标混杂轮）拉爆汇总分布，其余轮回执其实健康（zxldewil 1003 案：
-# 唯一进考场的 session 被 4 目标混杂轮拖死，3 局干净轮陪葬）。逐轮独立 fail-closed：
-# 过验轮写旁车，脏轮拒绝并全透明记录；全挂才退出码 2。判据与 tracking_aim 同门，
-# n 门放宽到 PER_ROUND_MIN_N（单目标轮 lives 少）。
 PER_ROUND_MIN_N = 3
-GAP_MS = 200.0              # 视角轨迹空洞标注阈值（终验口径 >200ms 计空洞）
+GAP_MS = 200.0
 
 
-# ---------------- 定位 rounds_index 与 source 条目 ----------------
 
 def find_index_and_source(round_dir):
     idx_path = None
@@ -116,7 +87,6 @@ def find_index_and_source(round_dir):
     return idx_path, idx, entry
 
 
-# ---------------- 相机 / 输入 通道读取 ----------------
 
 def load_camera(path):
     """首行 clock_map(epoch 锚) + cam 帧流。null 行只计数（无 t，§2.4-2）。
@@ -124,7 +94,7 @@ def load_camera(path):
     在效时为 'degraded'；旧文件无此字段 → None，manifest 不写该键）。"""
     epoch = None
     reflection = None
-    frames = []          # (t, pos, rot, fov)
+    frames = []
     nulls = 0
     extra_maps = 0
     with open(path, encoding="utf-8") as f:
@@ -203,7 +173,6 @@ def load_input_maps_clicks(path):
     }
 
 
-# ---------------- 对齐：池化 click↔death 互相关 ----------------
 
 def _score_at(death_t_src, click_epochs, off):
     """score(off) = 死亡时刻(t域+off→epoch) 前 ≤250ms 存在点击的死亡数。"""
@@ -253,7 +222,6 @@ def correlate(death_t_src, click_epochs, seed):
     }
 
 
-# ---------------- 旁车写出 ----------------
 
 def atomic_write_jsonl(path, rows):
     tmp = path + ".tmp"
@@ -435,11 +403,12 @@ def _reject_causes(check_result, aim_result, click_semantics, xcr, xcorr_dev_s,
         if n < CLICK_CHECK_MIN_N:
             causes.append("click_geom_n_below_min")
             detail["check_n"] = n
-        if median is None or median > 1.0:
+        if median is None and n >= CLICK_CHECK_MIN_N:
+            causes.append("click_geom_median_missing")
+            detail["check_median_deg"] = None
+        elif median is not None and median > 1.0:
             causes.append("click_geom_median_above_max")
             detail["check_median_deg"] = median
-            # [fix 2026-10-19] 簇门留档：中位超限但簇占比接近/达标时，分诊可
-            # 直接看到离 CLICK_SHARE3_MIN 的距离（过簇门时不进拒绝路径）。
             share3 = check_result.get("share_lt_3deg")
             if share3 is not None:
                 detail["check_share_lt_3deg"] = share3
@@ -466,7 +435,7 @@ def _reject_causes(check_result, aim_result, click_semantics, xcr, xcorr_dev_s,
         causes.append("no_prior_verdict_reuse")
         if game_fp is not None:
             detail["game_fingerprint"] = game_fp
-    detail["xcorr_dev_s"] = round(xcorr_dev_s, 3)   # 摘门后的诊断留档
+    detail["xcorr_dev_s"] = round(xcorr_dev_s, 3)
     return causes, detail
 
 
@@ -538,14 +507,10 @@ def main():
     if not rounds:
         raise SystemExit("!! source 条目无 rounds")
 
-    t0_epoch = entry.get("t0_epoch")   # cleaner 配套补丁透传；旧 index 无此字段
+    t0_epoch = entry.get("t0_epoch")
 
     cam = load_camera(args.camera)
     inp = load_input_maps_clicks(args.input)
-    # [fix 2026-10-06 修C] 增量冻结件相机通道零帧（camera_probe 未产出有效 cam 行）
-    # 时，下游 kill_click_check 的钳制 min(max(c,0), len(cam_ts)-1) 产出 -1 → 空表
-    # 负索引 IndexError crash（00:19 Administrator 案 incr/cut-run3/4 连续 exit=1，
-    # v1.3.9:727 与 HEAD 同病）。fail-closed：拒旁车 + cause 码，不 crash。
     if not cam["frames"]:
         print("!! 相机通道零帧（冻结件无有效 cam 记录）—— fail-closed 拒绝写旁车 "
               "[cause=camera_zero_frames]")
@@ -555,7 +520,6 @@ def main():
         return 2
     click_epochs = sorted(t + inp["delta"] for t in inp["clicks_perf"])
 
-    # 粗锚：目录名墙钟
     m = re.match(r".*?(\d{4})_(\d{6})$", os.path.basename(round_dir))
     if not m:
         raise SystemExit("!! 轮目录名不带 MMDD_HHMMSS 且 index 无 t0_epoch，无法定粗锚")
@@ -564,10 +528,6 @@ def main():
                         int(hhmmss[:2]), int(hhmmss[2:4]), int(hhmmss[4:]),
                         0, 0, -1))
 
-    # [fix 2026-10-09] 局末存活 life（death_event=False，t_end=窗尾/自然坐标
-    # 末尾）不是死亡——旧口径把它们混进互相关与点击配对，t_end 假配对污染锚
-    # 诊断与语义分母（Sixshot 案第二局 59.8s 伪 life 即此形态）。兼容：旧
-    # index 无该键时保持现行为（全部计入）。
     deaths_t = [lv["t_end"]
                 for r in entry.get("rounds", [])
                 for tgt in r.get("targets", [])
@@ -583,9 +543,6 @@ def main():
 
     accepted = xcr["score"] >= ACCEPT_RATIO * max(xcr["baseline"]["mean"], 1) \
         and (xcr["plateau_s"][1] - xcr["plateau_s"][0]) <= 0.050
-    # 判据说明: FORMAT §5.3 的"≥5×基线p95"按稀疏会话标定；连续点击的密集会话里
-    # 250ms 窗 × ~1点击/秒 使随机偏移也高概率命中（实测本会话 p95=213/833≈26%），
-    # 故改用 峰值≥5×基线均值 + 平台宽≤50ms（锐度才是判别量；实测平台 4ms）。
     if t0_epoch is not None:
         s = float(t0_epoch)
         print("[align] 使用 index t0_epoch=%.3f（互相关仅诊断，偏差 %.3fs）"
@@ -603,34 +560,19 @@ def main():
                                  causes=["xcorr_below_peak_no_anchor"], detail={})
         return 2
 
-    # 相机帧 → 源 t 域
     cam_ts = [cam["epoch"] + t - s for (t, _p, _r, _f) in cam["frames"]]
 
-    # [fix 2026-09-01 验证局→四场景波] 精确 index t0_epoch 锚路径：分级验收
-    # （无 t0_epoch 的旧 xcorr 路径一字不动，见上 accepted 计算）。
-    #   click_geom   —— ① kill-click 几何回执（n≥5 且中位 ≤1°，实战依据：0901
-    #                     验证局中位 0.233°/<1°占98%，与 verify0831 黄金 0.231° 一致）
-    #                     ② xcorr 峰与锚偏差 ≤250ms（密集点击平台宽失效，见
-    #                     XCORR_DEV_MAX_S 注）；
-    #   click_geom_cluster —— [fix 2026-10-19] 高射速+击杀即刷新场景的簇门
-    #                     （中位被 miss 点击/目标刷新污染，<3° 占比达标即过，
-    #                     标定见 CLICK_SHARE3_MIN 注）；
-    #   tracking_aim —— 跟枪/hold-fire 局：click 稀疏使互相关峰被场景动力学锁偏
-    #                    （2156 实测 +1.125s，三方钟差对账证明钟互差 ≤±40ms），改用
-    #                    death_aim_check（死亡前 200ms 窗准星→垂死目标最小夹角，
-    #                    点击无关、直接验证锚；负对照见常量注）。
-    #   两级都不过 ⇒ fail-closed。aim 回执在 index 锚上评估，锚真错位时它必炸，
-    #   故 tracking_aim 不会静默放过坏锚。
     check_result = None
     aim_result = None
     accept_grade = None
-    round_verdicts = None   # 逐轮部分验收：round(str) → bool；None=session 级判定，未启用轮级
-    verdict_reuse = None    # [fix 2026-10-06] 同源 verdict 复用回执（alignment.verdict_reuse）
-    game_fp = None          # [fix 2026-10-06] 同源数据指纹（manifest.game_fingerprint）
+    round_verdicts = None
+    verdict_reuse = None
+    game_fp = None
     if t0_epoch is not None:
-        check_result = kill_click_check(round_dir, rounds, cam, cam_ts, s,
-                                        click_epochs)
-        aim_result = death_aim_check(round_dir, rounds, cam, cam_ts)
+        check_result, aim_result = _geometry_checks(
+            round_dir, rounds, cam, cam_ts, clicks_src=[e - s for e in click_epochs],
+            win_ms=200,
+        )
         game_fp = _game_fingerprint(entry, cam, inp)
         xcorr_dev_s = abs(xcr["s"] - s)
         paired_deaths = xcr["click_to_death_latency_ms"]["n"] or 0
@@ -639,12 +581,6 @@ def main():
             total_deaths > 0
             and paired_deaths / total_deaths >= CLICK_SEMANTICS_MIN_SHARE
         )
-        # [fix 2026-10-09] xcorr 偏差从硬门摘除（言行对齐）：本路径自称"互相关
-        # 仅诊断"（SIDECARS §5），且 click 稀疏局峰被场景动力学锁偏（1005 实证
-        # 0.55~1.125s）时，一个自称诊断的量会误杀几何回执健康的局。摘门后锚真
-        # 错误仍被 n≥5+中位≤1° 拦住（准星不在靶上时该回执必爆炸）；偏差保留为
-        # 诊断值（stdout/manifest.xcorr 照记，进拒绝 detail）。
-        # [fix 2026-10-19] 判定提为 _click_geom_grade 纯函数并加簇门备选。
         click_grade = _click_geom_grade(check_result, click_semantics)
         aim_grade = _aim_session_grade(aim_result)
         if click_grade:
@@ -672,15 +608,10 @@ def main():
                       % (sum(1 for v in verdicts.values() if v), len(verdicts),
                          [k for k, v in verdicts.items() if v]))
         if not accepted:
-            # [fix 2026-10-06] 同源 verdict 复用：分级验收的语义是「锚正确性」，
-            # 指纹匹配 = 三通道录制件与锚同身份 ⇒ 首跑已证锚正确，重洗导致的
-            # 样本集漂移不得翻案（cut-run51：2.446° 过验后漂到 5.95/6.58° 连续
-            # exit=2）。fail-closed 保留：指纹不匹配（真新数据）走完整验收；
-            # 轮文件缺失/零样本（结构性破坏而非漂移）不复用。
             prior = _find_prior_accepted_manifest(round_dir, game_fp)
             if prior is not None and (aim_result["n"] > 0 or check_result["n"] > 0):
                 accept_grade = prior["prior_grade"]
-                round_verdicts = prior["round_verdicts"]  # per_round 前科按轮号继承
+                round_verdicts = prior["round_verdicts"]
                 accepted = True
                 verdict_reuse = prior
                 print("[align] 验收 verdict 复用: 同源数据已过验（grade=%s @ %s，"
@@ -688,9 +619,6 @@ def main():
                       % (prior["prior_grade"], prior["prior_manifest"],
                          prior["prior_generated"]))
         if not accepted:
-            # [fix 2026-10-09] 拒绝路径机读化：cause 码 + 已算出的回执数字落
-            # manifest（accepted=false），远程分诊从「无 manifest」升级为
-            # 「带原因的拒绝」。退出码仍 2，服务侧 merge_status 语义不变。
             causes, detail = _reject_causes(
                 check_result, aim_result, click_semantics, xcr, xcorr_dev_s,
                 round_verdicts, verdict_reuse, game_fp)
@@ -703,8 +631,6 @@ def main():
                                      aim_result=aim_result, game_fp=game_fp)
             return 2
 
-    # 输入第二遍：先收集 (t_src, dx, dy, btn)（轮窗可能重叠——cleaner 的轮按出生
-    # 事件切分，长寿命目标可跨轮——事件归属"所有包含它的轮"，与 views 同语义）
     ev_rows = []
     with open(args.input, encoding="utf-8") as f:
         for line in f:
@@ -741,7 +667,6 @@ def main():
                  for (t, dx, dy, btn) in ev_rows[a2:b2]]
         rejected = round_verdicts is not None and not round_verdicts.get(str(nn), False)
         if rejected:
-            # 脏轮不写旁车；重跑场景下清掉旧副本，防消费侧读到过期 views。
             for stale in (os.path.join(round_dir, "views_%02d.jsonl" % nn),
                           os.path.join(round_dir, "inputs_%02d.jsonl" % nn)):
                 if os.path.isfile(stale):
@@ -765,7 +690,7 @@ def main():
     aln = {"method": method, "seed_epoch": round(seed, 3),
            "s_epoch_of_t0": s, "xcorr": xcr, "accepted": accepted,
            "t0_epoch_from_index": t0_epoch}
-    if t0_epoch is not None:   # [fix 2026-09-01] 分级验收语义自描述，供 AC 侧审计
+    if t0_epoch is not None:
         aln["accept_grade"] = accept_grade
         aln["accept_rule"] = (
             "click_geom: click语义(死亡-点击配对率>=%.2f) and check.n>=%d and "
@@ -778,20 +703,19 @@ def main():
             "仅诊断[fix 2026-10-09 摘出硬门],偏差随 manifest.xcorr/detail 留档)"
             % (CLICK_SEMANTICS_MIN_SHARE, CLICK_CHECK_MIN_N, CLICK_SHARE3_MIN,
                AIM_CHECK_MIN_N, AIM_MEDIAN_MAX_DEG, AIM_SHARE10_MIN))
-        if round_verdicts is not None:   # [fix 2026-10-04] 逐轮部分验收语义
+        if round_verdicts is not None:
             aln["round_verdicts"] = round_verdicts
             aln["accept_rule"] += (
                 " | per_round partial: session 级双挂时逐轮独立 fail-closed"
                 "(轮级 n>=%d and median_deg<=%.1f and share_lt_10deg>=%.2f)，"
                 "过验轮写旁车，脏轮 alignment_rejected 不写"
                 % (PER_ROUND_MIN_N, AIM_MEDIAN_MAX_DEG, AIM_SHARE10_MIN))
-        # [fix 2026-10-06] 缓冲带语义自描述（轮级不放宽）
         aln["accept_rule"] += (
             " | 缓冲带: %.1f°<median_deg<=%.1f° 且 share 达标 ⇒ 降级 "
             "tracking_aim_degraded 放行(非静默)，>%.1f° 仍拒"
             % (AIM_MEDIAN_MAX_DEG, AIM_MEDIAN_DEGRADED_MAX_DEG,
                AIM_MEDIAN_DEGRADED_MAX_DEG))
-        if verdict_reuse is not None:   # [fix 2026-10-06] 同源 verdict 复用语义
+        if verdict_reuse is not None:
             aln["verdict_reuse"] = verdict_reuse
             aln["accept_rule"] += (
                 " | verdict reuse: 游戏指纹(源件+t0_epoch+相机锚+输入delta)匹配"
@@ -818,19 +742,15 @@ def main():
                   "n_clicks_clustered": inp["n_clicks_clustered"],
                   "span_perf": inp["span_perf"]},
         "alignment": aln,
-        # [flags 2026-10-05b] additive 回声：cleaner 减法口径死亡总数（源级，
-        # 每槽 dc 差分 clean-prefix 合计）。缺键不写（旧 index 语义不变）。
         **({"deaths_summary": src_entry_deaths}
            if (src_entry_deaths := entry.get("deaths_summary")) is not None else {}),
-        # [fix 2026-10-06] 同源数据指纹：verdict 复用的匹配依据（构造见
-        # _game_fingerprint；旧 manifest 无此键 ⇒ 复用不命中，走完整验收）。
         **({"game_fingerprint": game_fp} if game_fp is not None else {}),
         "t_domain_note": ("sidecar 与轮文件同 t 域（源文件相对秒）；"
                           "epoch = s_epoch_of_t0 + t"),
         "rounds": manifest_rounds,
     }
 
-    if check_result is not None:   # 精确锚路径：双回执是验收证据，无论 --check 都入 manifest
+    if check_result is not None:
         manifest["check"] = check_result
         manifest["aim_check"] = aim_result
     elif args.check:
@@ -847,15 +767,23 @@ def main():
     return 0
 
 
-# ---------------- --check：击杀点击几何回执 ----------------
 
-def kill_click_check(round_dir, rounds, cam, cam_ts, s, click_epochs):
-    """复用 §5.4 的判据做几何验收：击杀点击瞬间，准心→垂死目标角误差应收敛。
-    实测参照（final_0831 R03）：中位 ~0.4°、~70% <1°。误差大 = 对齐或几何链路出问题。"""
-    import math
-    errs_all = []
-    per_round = []
-    clicks_src = [e - s for e in click_epochs]
+def _aim_error_deg(target, pos, rot):
+    dx, dy, dz = target[0] - pos[0], target[1] - pos[1], target[2] - pos[2]
+    if dx == dy == dz == 0:
+        return None
+    pitch, yaw = math.radians(rot[0]), math.radians(rot[1])
+    cos_yaw, sin_yaw = math.cos(yaw), math.sin(yaw)
+    cos_pitch, sin_pitch = math.cos(pitch), math.sin(pitch)
+    horizontal = cos_yaw * dx + sin_yaw * dy
+    right = cos_yaw * dy - sin_yaw * dx
+    up = cos_pitch * dz - sin_pitch * horizontal
+    forward = cos_pitch * horizontal + sin_pitch * dz
+    return math.degrees(math.atan2(math.hypot(right, up), forward))
+
+
+def _round_death_positions(round_dir, rounds):
+    """Load each round once and share its last target positions at death."""
     for r in rounds:
         rf = os.path.join(round_dir, r.get("file", "round_%02d.jsonl" % r["round"]))
         if not os.path.isfile(rf):
@@ -875,41 +803,76 @@ def kill_click_check(round_dir, rounds, cam, cam_ts, s, click_epochs):
                 for e in rec.get("targets") or []:
                     pos_by_addr.setdefault(int(e[0]), []).append(
                         (float(rec["t"]), float(e[1]), float(e[2]), float(e[3])))
-        errs = []
+        deaths = []
         for tgt in r.get("targets", []):
             pts = pos_by_addr.get(tgt.get("addr"))
             if not pts:
                 continue
             pts.sort()
-            pt_ts = [p[0] for p in pts]
-            for lv in tgt.get("lives", []):
-                if lv.get("death_event") is False:
-                    continue   # [fix 2026-10-09] 局末存活：t_end 非死亡，禁与
-                               # 窗尾点击假配对（旧 index 无该键照旧计入）
-                t_end = lv["t_end"]
-                j = bisect.bisect_right(clicks_src, t_end) - 1
-                if j < 0 or t_end - clicks_src[j] > CLICK2DEATH_MAX:
-                    continue
-                k = bisect.bisect_right(pt_ts, t_end) - 1
-                if k < 0:
-                    continue
-                _t, x, y, z = pts[k]
-                c = bisect.bisect_left(cam_ts, clicks_src[j])
-                c = min(max(c, 0), len(cam_ts) - 1)
-                _ct, pos, rot, _fov = cam["frames"][c]
-                dx, dy, dz = (x - pos[0], y - pos[1], z - pos[2])
-                yaw_t = math.degrees(math.atan2(dy, dx))
-                pitch_t = math.degrees(math.atan2(dz, math.hypot(dx, dy)))
-                dyaw = ((yaw_t - rot[1] + 180.0) % 360.0) - 180.0
-                errs.append(math.hypot(dyaw, pitch_t - rot[0]))
-        if errs:
-            errs.sort()
-            errs_all.extend(errs)
-            per_round.append({
-                "round": r["round"], "n": len(errs),
-                "median_deg": round(statistics.median(errs), 3),
-                "p25_deg": round(errs[len(errs) // 4], 3),
-                "p75_deg": round(errs[3 * len(errs) // 4], 3)})
+            times = [p[0] for p in pts]
+            for life in tgt.get("lives", []):
+                k = bisect.bisect_right(times, life["t_end"]) - 1
+                if k >= 0:
+                    deaths.append((life, pts[k][1:]))
+        yield r["round"], deaths
+
+
+def _geometry_checks(round_dir, rounds, cam, cam_ts, *, clicks_src=None, win_ms=None):
+    click_rounds, aim_rounds = [], []
+    for number, deaths in _round_death_positions(round_dir, rounds):
+        click_errors, aim_errors = [], []
+        for life, position in deaths:
+            end = life["t_end"]
+            if clicks_src is not None and life.get("death_event") is not False:
+                j = bisect.bisect_right(clicks_src, end) - 1
+                if j >= 0 and end - clicks_src[j] <= CLICK2DEATH_MAX:
+                    c = min(bisect.bisect_left(cam_ts, clicks_src[j]), len(cam_ts) - 1)
+                    _, pos, rot, _ = cam["frames"][c]
+                    error = _aim_error_deg(position, pos, rot)
+                    if error is not None:
+                        click_errors.append(error)
+            if win_ms is not None:
+                lo = bisect.bisect_left(cam_ts, end - win_ms / 1000.0)
+                hi = bisect.bisect_right(cam_ts, end)
+                best = None
+                for c in range(lo, hi):
+                    _, pos, rot, _ = cam["frames"][c]
+                    error = _aim_error_deg(position, pos, rot)
+                    if error is not None and (best is None or error < best):
+                        best = error
+                if best is not None:
+                    aim_errors.append(best)
+        if click_errors:
+            click_rounds.append((number, click_errors))
+        if aim_errors:
+            aim_rounds.append((number, aim_errors))
+    return (
+        _click_report(click_rounds) if clicks_src is not None else None,
+        _aim_report(aim_rounds, win_ms) if win_ms is not None else None,
+    )
+
+
+def kill_click_check(round_dir, rounds, cam, cam_ts, s, click_epochs):
+    return _geometry_checks(
+        round_dir, rounds, cam, cam_ts, clicks_src=[e - s for e in click_epochs],
+    )[0]
+
+
+def death_aim_check(round_dir, rounds, cam, cam_ts, win_ms=200):
+    return _geometry_checks(round_dir, rounds, cam, cam_ts, win_ms=win_ms)[1]
+
+
+def _click_report(round_errors):
+    errs_all = []
+    per_round = []
+    for number, errs in round_errors:
+        errs.sort()
+        errs_all.extend(errs)
+        per_round.append({
+            "round": number, "n": len(errs),
+            "median_deg": round(statistics.median(errs), 3),
+            "p25_deg": round(errs[len(errs) // 4], 3),
+            "p75_deg": round(errs[3 * len(errs) // 4], 3)})
     errs_all.sort()
     out = {
         "note": "击杀点击瞬间 准心→目标 角误差（几何+对齐总验收）",
@@ -927,70 +890,17 @@ def kill_click_check(round_dir, rounds, cam, cam_ts, s, click_epochs):
     return out
 
 
-def death_aim_check(round_dir, rounds, cam, cam_ts, win_ms=200):
-    """[fix 2026-09-01 四场景波] 跟枪/hold-fire 兼容回执：死亡前 win_ms 窗内
-    准星→垂死目标 最小夹角（与点击无关）。跟踪场景死亡瞬间准星应在靶上；
-    该角在锚真错位时数量级恶化，故直接充当锚验收（2156 R3 负对照：
-    正确锚中位 1.75°/<10°占61%，错位 ±1.125s → 34.3°/10% 与 44.3°/3%）。
-    覆盖统计与 kill_click_check 同构（rounds_index addr ↔ 轮文件轨迹配对）。"""
-    import math
-    win = win_ms / 1000.0
+def _aim_report(round_errors, win_ms):
     errs_all = []
     per_round = []
-    for r in rounds:
-        rf = os.path.join(round_dir, r.get("file", "round_%02d.jsonl" % r["round"]))
-        if not os.path.isfile(rf):
-            continue
-        pos_by_addr = {}
-        with open(rf, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if rec.get("ev") != "frame":
-                    continue
-                for e in rec.get("targets") or []:
-                    pos_by_addr.setdefault(int(e[0]), []).append(
-                        (float(rec["t"]), float(e[1]), float(e[2]), float(e[3])))
-        errs = []
-        for tgt in r.get("targets", []):
-            pts = pos_by_addr.get(tgt.get("addr"))
-            if not pts:
-                continue
-            pts.sort()
-            pt_ts = [p[0] for p in pts]
-            for lv in tgt.get("lives", []):
-                t_end = lv["t_end"]
-                k = bisect.bisect_right(pt_ts, t_end) - 1
-                if k < 0:
-                    continue
-                _t, x, y, z = pts[k]
-                lo = bisect.bisect_left(cam_ts, t_end - win)
-                hi = bisect.bisect_right(cam_ts, t_end)
-                best = None
-                for c in range(lo, hi):
-                    _ct, pos, rot, _fov = cam["frames"][c]
-                    dx, dy, dz = x - pos[0], y - pos[1], z - pos[2]
-                    yaw_t = math.degrees(math.atan2(dy, dx))
-                    pitch_t = math.degrees(math.atan2(dz, math.hypot(dx, dy)))
-                    dyaw = ((yaw_t - rot[1] + 180.0) % 360.0) - 180.0
-                    e = math.hypot(dyaw, pitch_t - rot[0])
-                    if best is None or e < best:
-                        best = e
-                if best is not None:
-                    errs.append(best)
-        if errs:
-            errs.sort()
-            errs_all.extend(errs)
-            per_round.append({
-                "round": r["round"], "n": len(errs),
-                "median_deg": round(statistics.median(errs), 3),
-                "share_lt_5deg": round(sum(1 for e in errs if e < 5.0) / len(errs), 3),
-                "share_lt_10deg": round(sum(1 for e in errs if e < 10.0) / len(errs), 3)})
+    for number, errs in round_errors:
+        errs.sort()
+        errs_all.extend(errs)
+        per_round.append({
+            "round": number, "n": len(errs),
+            "median_deg": round(statistics.median(errs), 3),
+            "share_lt_5deg": round(sum(1 for e in errs if e < 5.0) / len(errs), 3),
+            "share_lt_10deg": round(sum(1 for e in errs if e < 10.0) / len(errs), 3)})
     errs_all.sort()
     out = {
         "note": "死亡前 %dms 窗内 准星→垂死目标 最小夹角（跟枪兼容锚验收；锚错位⇒数量级恶化）"

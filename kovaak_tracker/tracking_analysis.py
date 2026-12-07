@@ -207,6 +207,89 @@ def _tables(analysis_ref: str, rows: Sequence[dict[str, Any]]) -> list[dict[str,
     return tables
 
 
+def _segment_sparc(speed: np.ndarray, fps: float, amp_th: float = 0.05) -> float:
+    """SPARC (spectral arc length) smoothness of a flick's speed profile.
+
+    Balasubramanian et al. 2012 (IEEE TBME). Computed on the whole flick
+    segment (the bell-shaped speed curve), matching the metric's design — a
+    decel-only half-bell has a ragged spectrum that inflates the arc length.
+    Returns the negative arc length of the DC-normalized speed-magnitude
+    spectrum on a cutoff-normalized frequency axis; closer to 0 = smoother. Frequency-domain so dimensionless and
+    speed-fair — the gold-standard fix for the decel_smoothness-vs-peak-speed
+    coupling (§6.1). NaN for segments too short to resolve a spectrum.
+
+    Note: flicks shorter than roughly 16 frames typically return NaN — the
+    ``n < 8`` guard plus the ``fc < 2`` adaptive-cutoff guard together drop
+    short segments because their spectrum can't resolve a meaningful arc
+    length. At 60fps this means ~0.15-0.25s flicks (9-15 frames) do not
+    contribute SPARC samples. This is a known sampling limitation of the
+    frequency-domain method, not a bug; a time-domain fallback is research
+    scope (not this change).
+    """
+    n = len(speed)
+    if n < 8:
+        return float("nan")
+    spectrum = np.abs(np.fft.rfft(speed))
+    dc = spectrum[0]
+    if dc <= 0:
+        return float("nan")
+    spectrum = spectrum / dc
+    freqs = np.fft.rfftfreq(n, d=1.0 / fps)
+    above = np.where(spectrum > amp_th)[0]
+    if above.size == 0 or above.max() < 2:
+        return float("nan")
+    fc = int(above.max())
+    f_v = freqs[1:fc + 1]
+    V_v = spectrum[1:fc + 1]
+    frequency_span = float(f_v[-1] - f_v[0])
+    if frequency_span <= 0:
+        return float("nan")
+    normalized_f = (f_v - f_v[0]) / frequency_span
+    return float(-np.sum(np.sqrt(
+        np.diff(normalized_f) ** 2 + np.diff(V_v) ** 2
+    )))
+
+
+def _periodogram(x: np.ndarray, *, fs: float) -> tuple[np.ndarray, np.ndarray]:
+    """One-sided density with a boxcar window and constant detrending."""
+    n = len(x)
+    if not n:
+        return np.empty(0), np.empty(0)
+    spectrum = np.fft.rfft(x - np.mean(x))
+    power = np.abs(spectrum) ** 2 / (fs * n)
+    power[1:(n + 1) // 2] *= 2
+    return np.fft.rfftfreq(n, 1 / fs), power
+
+
+def _coherence(
+    x: np.ndarray, y: np.ndarray, *, fs: float, nperseg: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Welch coherence for synchronized real tracks, periodic Hann, half overlap."""
+    n = min(nperseg, len(x))
+    if not len(x):
+        return np.empty(0), np.empty(0)
+    if n < 1:
+        raise ValueError("nperseg must be positive")
+    phase = np.linspace(-np.pi, np.pi, n + 1)[:-1]
+    window = 0.5 + 0.5 * np.cos(phase) if n > 1 else np.ones(1)
+    window *= 1 / np.sqrt(sum(window**2) / (1 / fs))
+    hop = n - n // 2
+
+    def spectra(track: np.ndarray) -> np.ndarray:
+        segments = np.lib.stride_tricks.sliding_window_view(track, n)[::hop]
+        centered = segments - segments.mean(axis=1, keepdims=True)
+        return np.fft.rfft(centered * window, axis=1)
+
+    sx, sy = spectra(x), spectra(y)
+    # One-sided bin doubling cancels in the coherence ratio.
+    cross = np.mean(sx.conj() * sy, axis=0)
+    pxx = np.mean(np.abs(sx) ** 2, axis=0)
+    pyy = np.mean(np.abs(sy) ** 2, axis=0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        values = np.abs(cross) ** 2 / pxx / pyy
+    return np.fft.rfftfreq(n, 1 / fs), values
+
+
 def _frequency_metrics(samples: Sequence[Mapping[str, Any]], model: str) -> dict[str, float] | None:
     usable = [sample for sample in samples if sample["usable"]]
     if model not in {"predictable", "control"} or len(usable) < 64:
@@ -216,8 +299,6 @@ def _frequency_metrics(samples: Sequence[Mapping[str, Any]], model: str) -> dict
     if not len(deltas) or np.max(np.abs(deltas - np.median(deltas))) > 1.0:
         return None
     target_xy = np.asarray([sample["target_position"] for sample in usable], dtype=float)
-    # 铁律：运动学序列不进 crosshair_position；有 fused 运动样本时仅频域
-    # 输入切换到插值运动位置（error/on_target 几何不受影响）。
     crosshair_xy = np.asarray([
         sample["motion_position"]
         if sample.get("motion_position") is not None
@@ -249,18 +330,17 @@ def _frequency_metrics(samples: Sequence[Mapping[str, Any]], model: str) -> dict
     sample_rate_hz = 1000.0 / float(np.median(deltas))
     if len(target_axis) % 4:
         return None
-    from scipy.signal import coherence, periodogram
 
     chunk_peak_bins = []
     for chunk in chunks:
-        chunk_frequencies, chunk_power = periodogram(chunk, fs=sample_rate_hz)
+        chunk_frequencies, chunk_power = _periodogram(chunk, fs=sample_rate_hz)
         positive_bins = np.flatnonzero(chunk_frequencies > 0)
         if not len(positive_bins):
             return None
         chunk_peak_bins.append(int(positive_bins[np.argmax(chunk_power[positive_bins])]))
     if len(set(chunk_peak_bins)) != 1:
         return None
-    frequencies, target_power = periodogram(target_axis, fs=sample_rate_hz)
+    frequencies, target_power = _periodogram(target_axis, fs=sample_rate_hz)
     positive = np.flatnonzero(frequencies > 0)
     if not len(positive):
         return None
@@ -278,7 +358,7 @@ def _frequency_metrics(samples: Sequence[Mapping[str, Any]], model: str) -> dict
     ratio = crosshair_fft[dominant_index] / target_fft[dominant_index]
     phase_lag_ms = float(-np.angle(ratio) / (2 * np.pi * dominant_frequency) * 1000.0)
     velocity_gain = float(abs(ratio))
-    coherence_frequencies, coherence_values = coherence(
+    coherence_frequencies, coherence_values = _coherence(
         target_axis,
         crosshair_axis,
         fs=sample_rate_hz,
@@ -308,8 +388,6 @@ def _tracking_sparc(samples: Sequence[Mapping[str, Any]]) -> float | None:
     ])
     if len(speeds) < 15:
         return None
-    from .flicking import _segment_sparc
-
     value = float(_segment_sparc(speeds, 1000.0 / float(np.median(deltas))))
     return value if isfinite(value) else None
 
@@ -581,7 +659,6 @@ def _tracking_sample_series(
         crosshair_velocity = None
         if usable and player_motion_available:
             if motion_position is not None:
-                # fused 运动序列：shared_times 上的有限差分（px/ms）。
                 if previous_motion is not None:
                     delta = time_ms - previous_motion_time
                     crosshair_velocity = (
@@ -628,9 +705,6 @@ def analyze_continuous_tracking_v1(payload: Mapping[str, Any]) -> dict[str, Any]
     quality_enabled = inputs["quality_enabled"]
     player_motion_available = inputs["player_motion_available"]
     player_motion_limitation = "player_aim_motion_unavailable_fixed_viewport_center"
-    # fused raw input trace 提供真实鼠标运动时的 provenance 标注（镜像
-    # mouse_trajectory_from_external_telemetry 纪律）：随 result 与受影响
-    # metric record 输出，不进 error/几何类记录。
     motion_provenance_limitations = (
         ["player_aim_motion_from_fused_raw_input_trace"]
         if inputs["player_motion_samples"] is not None
@@ -1174,10 +1248,6 @@ def analyze_continuous_tracking_v1(payload: Mapping[str, Any]) -> dict[str, Any]
     }
 
 
-# 多目标聚合的运动学指标合并规格：(metric_key, unit, gated)。gated=True 的项
-# （relative_lag_ms 带方向门、频域三项带模型/均匀采样门）只有全部轨道
-# available 才加权合并，任一 unavailable 则顶层 unavailable；gated=False 的项
-# 按 available 轨道加权合并（None 轨不计入权重）。逐轨明细保留在 per_target。
 _MOTION_KINEMATIC_METRIC_SPECS = (
     ("continuous_tracking.relative_lag_ms", "ms", True),
     ("continuous_tracking.phase_lag_ms", "ms", True),
@@ -1279,22 +1349,6 @@ def aggregate_continuous_tracking_multi_target_v1(
         )
         analyses.append((track_ref, inputs, analysis, series))
 
-    # 聚合语义 v1（确定性，不推断玩家机制）：
-    # - 在靶率（time_in_radius_ratio）不在多目标局产出（产品拍板
-    #   2026-10-07）：多靶同屏时"所瞄靶"按最近距离判定会随准星漂移切换，
-    #   比值不诚实；在靶率保留给单目标持续跟枪，聚合结果标注
-    #   time_in_radius_requires_single_target，逐轨数值保留在 per_target。
-    #   逐轨在靶可判定时刻的并集只用于划定 evidence segment 的时间跨度。
-    # - 误差/距离类（target_relative_error_px）：按时间加权平均，权重=各轨道
-    #   可判定误差样本的时间跨度（至少 1ms）。
-    # - 其余指标中，运动学 7 项（relative lag / 频域三项 / 修正反转 / 平滑度
-    #   rms / sparc）按各轨 valid 样本数（record population.valid_count）加权
-    #   合并成顶层 record：全 unavailable → unavailable；部分 available →
-    #   available 且标注 multi_target_union_motion_kinematics。门控项
-    #   （relative_lag_ms 与频域三项，带方向/模型门）从简：全部 available 才
-    #   合并，任一 unavailable 则顶层 unavailable。逐轨明细保留在 per_target。
-    #   loss/reacquisition/change response 仍是 target-relative 事实，只保留
-    #   逐轨道明细；continuous tracking v1 没有击杀关联指标。
     tracked_times = sorted({
         int(sample["time_ms"])
         for _track_ref, _inputs, _analysis, series in analyses
@@ -1400,10 +1454,6 @@ def aggregate_continuous_tracking_multi_target_v1(
         passthrough["evidence_segment_refs"] = [segment_id]
         metrics["continuous_tracking.alignment_latency_ms"] = passthrough
 
-    # 运动学 7 项：逐轨 record 按各轨 valid 样本数（population.valid_count，
-    # 下限 1）加权合并成顶层 record；distribution 描述逐轨值，value 是加权
-    # 均值。gated 项任一轨 unavailable 即顶层 unavailable（fail-closed，不做
-    # 跨轨统计花样）；None 轨不计入权重。
     motion_kinematics_limitation = "multi_target_union_motion_kinematics"
     for metric_key, unit, gated in _MOTION_KINEMATIC_METRIC_SPECS:
         track_records = [

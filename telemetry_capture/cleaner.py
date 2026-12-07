@@ -52,8 +52,7 @@ import math
 import os
 import sys
 
-# ---------------- 默认参数（实测校准，勿随意改；详见 FORMAT.md） ----------------
-JUMP_DIST = 2000.0      # 单帧位移阈值（任务规则：>2000 单位判瞬移）
+JUMP_DIST = 2000.0
 JUMP_SPEED = 5000.0     # 单帧速度阈值 u/s（实测最小重生跳速 ≈8450 u/s；正常移动 ≤~2000 u/s）
 # ---- [fix 2026-08-30] 短距重生二级判据常量（取证见 analysis/external/cleaner_fix_0830.md） ----
 RESPAWN2_SPEED = 2100.0   # 二级判据速度下限 u/s（实测短距重生跳 2330~4156；滑行/走位 ≤~2000）
@@ -63,19 +62,18 @@ LANE_COS = 0.2            # 跳变方向 vs 段内滑行方向：cos < 该值(�
 AMBIENT_STATIC_SPEED = 50.0   # 段内前 3 步均速 < 该值判"静态目标"（实测静态轨步进恒 0）
 RESPAWN2_STATIC_DIST = 100.0  # 静态目标的二级判据位移下限 u（墙靶重生实测 128；动画跳 ≤90）
 BOUND = 8192.0          # 坐标出界阈值（KovaaK's 场景域实测 ≤±4608，含裕量）
-ORIGIN_EPS = 1.0        # 距原点 <1 单位判为死亡残留点（死亡后 RootComponent 读回 0）
-MIN_MOVE = 1.0          # “无移动”判定：总位移 < 该值
-MIN_LIFE = 2.0          # 整轨寿命 < 该值且无移动 → 丢弃（任务规则）
-MIN_SAMPLES = 3         # 段最少样本数（单帧/双帧段视为噪声）
-BIRTH_GAP = 10.0        # 出生事件间隔 > 该值 → 新一轮（任务规则：同 10s 窗口算同轮）
-DEAD_GAP = 0.05         # 全灭持续 > 该值后再有出生 → 新一轮。
+ORIGIN_EPS = 1.0
+MIN_MOVE = 1.0
+MIN_LIFE = 2.0
+MIN_SAMPLES = 3
+BIRTH_GAP = 10.0
+DEAD_GAP = 0.05
                         # 实测：局内重生空窗 ≤1 帧(0.031s)，换局空窗 ≥2 帧(0.063s)，取中间。
-PHANTOM_RATIO = 0.95    # 出现帧占比 > 该值 → 幽灵候选
+PHANTOM_RATIO = 0.95
 PHANTOM_SPEED = 10.0    # 幽灵轨道速度上限 u/s（实测幽灵 0~2.8 u/s；真目标 ≥90 u/s）
 # [fix 2026-10-04] 窗口模式幽灵豁免（D2 判据）：bbox 净跨度 ≥ 该值判真目标保留。
 # 慢速真目标也会单调漂移（5 u/s × 60s = 300u），CDO/预览体变换冻结、跨度 ≈0 —— 二者可判别。
 PHANTOM_SPAN_KEEP = 50.0
-# ---- [flags 2026-10-05] 三道门（数据侧防御，对所有数据生效）+ death 行消费 ----
 # 阈值依据 .zcode/anchor-research-1005/REPORT.md 三局标定（54075 31Hz 健康 /
 # 54077 200Hz 温和池化 / 54078 200Hz 池化事故）：
 BAD_STREAK_CUT = 2        # 门1 连续坏点迟滞：连续 ≥2 个野值/原点点才切段，单点不切。
@@ -106,18 +104,14 @@ RESYNC_MIN_RUN = 3       # [flags 2026-10-05c] 异常重同步前瞻：坏步（
                           # （158/572/126/59 冻结类）跳后游程=0——区分度充分。
 DEATH_ROW_TOL = 0.1      # [lives 2026-10-05d] death 行与账本 +1 步的时刻匹配容差 s：
                           # 两者同源同 tick（实测逐条同刻），0.1 只兜采样慢步。
-CARRYOVER_PRE_MARGIN_S = 10.0  # [carryover v2 2026-10-09] 切窗 carryover 锚的前垫
-                          # 宽度 s：服务侧切窗 lo = stats 锚 − 该垫，故锚 = lo + 该垫。
-                          # 与 telemetry_capture_service._CUT_PRE_MARGIN_S 显式同值，
-                          # 服务侧经 CLI 传入防漂移。
-COORD_DP = 3            # 输出坐标小数位（float32 在 4096 量级分辨率 ≈0.0005）
+CARRYOVER_PRE_MARGIN_S = 10.0
+COORD_DP = 3
 
 
 def fmt_addr(a):
     return "0x%x" % a
 
 
-# ---------------- 1. 读入 ----------------
 def load_frames(path, epoch_window=None):
     """读 JSONL → 按时间排序的帧列表 [{t, targets:[(addr,x,y,z)]}]。
     [v2.1] 跳过 ev 非 frame/None 的行（target_poll2 的 clock_map/scale 旁线），
@@ -179,14 +173,10 @@ def load_frames(path, epoch_window=None):
                 except (TypeError, ValueError, IndexError):
                     bad += 1
                     continue
-                if a in seen:          # 同帧同地址重复（采集端不应出现，防御）
+                if a in seen:
                     continue
                 seen.add(a)
                 pts.append((a, x, y, z))
-                # [flags 2026-10-05b] dc 列观测（与坐标有效性无关——死亡计数
-                # 不依赖坐标；坐标 NaN/野值帧的 dc 照样入账）。
-                # [flags 2026-10-05c] DC_MAX 域外观测（float 比特错位垃圾）视为
-                # 无观测丢弃——账本里不留错位值，前后真实观测的步进语义不变。
                 if len(e) >= 6 and e[5] is not None:
                     try:
                         dcv = int(e[5])
@@ -224,7 +214,6 @@ def is_origin(x, y, z, eps):
     return (x * x + y * y + z * z) < eps * eps
 
 
-# ---------------- 2. 轨道重建 + 清洗切段 ----------------
 def build_tracks(frames):
     tracks = {}
     for fr in frames:
@@ -261,7 +250,7 @@ def _is_lane_shift(cur, jump_vec, jump_d, cfg):
     if path / dts < cfg["ambient_static_speed"]:
         return jump_d > cfg["respawn2_static_dist"]
     mv = math.sqrt(sx * sx + sy * sy + sz * sz)
-    if mv < 2.0:       # 平均滑行向量退化（方向不可信）→ 保守不切
+    if mv < 2.0:
         return False
     cosang = (sx * jump_vec[0] + sy * jump_vec[1] + sz * jump_vec[2]) / (mv * jump_d)
     return cosang < cfg["lane_cos"]
@@ -275,12 +264,12 @@ def _is_hop_arc(pts, i, jump_d):
     def _vec(k):
         return (pts[k][1] - pts[k - 1][1], pts[k][2] - pts[k - 1][2], pts[k][3] - pts[k - 1][3])
     jv = _vec(i)
-    if i + 1 < len(pts):                       # 后看：本步是弧的起跳腿
+    if i + 1 < len(pts):
         nv = _vec(i + 1)
         nm = math.sqrt(nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2])
         if nm > 0.5 * jump_d and (jv[0] * nv[0] + jv[1] * nv[1] + jv[2] * nv[2]) < 0:
             return True
-    if i >= 2:                                 # 前看：本步是弧的回落腿
+    if i >= 2:
         pv = _vec(i - 1)
         pm = math.sqrt(pv[0] * pv[0] + pv[1] * pv[1] + pv[2] * pv[2])
         if pm > 0.5 * jump_d and (pv[0] * jv[0] + pv[1] * jv[1] + pv[2] * jv[2]) < 0:
@@ -302,10 +291,10 @@ def split_track(pts, cfg):
     """
     lives = []
     cur = []
-    n_bad = 0        # 野值/NaN 点数
-    n_origin = 0     # 原点残留点数
-    n_jump_cut = 0   # 因跳变切段次数
-    n_respawn2_cut = 0   # [fix 2026-08-30] 二级短距重生判据切段次数
+    n_bad = 0
+    n_origin = 0
+    n_jump_cut = 0
+    n_respawn2_cut = 0
     prev = None
     bad_streak = 0
     cut_streak = max(1, int(cfg.get("bad_streak_cut", BAD_STREAK_CUT)))
@@ -338,8 +327,6 @@ def split_track(pts, cfg):
                 n_jump_cut += 1
             elif v > cfg["respawn2_speed"] and d > cfg["respawn2_dist"] \
                     and not _is_hop_arc(pts, pi, d):
-                # [fix 2026-08-30] 短距重生合并修复：死亡+重生落在同一采样间隙、
-                # 位移/速度低于主阈值的情形（详见 cleaner_fix_0830.md）
                 if _is_lane_shift(cur, (x - prev[1], y - prev[2], z - prev[3]), d, cfg):
                     cut = True
                     n_respawn2_cut += 1
@@ -350,7 +337,6 @@ def split_track(pts, cfg):
         prev = p
     if cur:
         lives.append(cur)
-    # 丢噪声段与无效段
     kept = []
     n_noise = 0
     n_short = 0
@@ -360,13 +346,13 @@ def split_track(pts, cfg):
             n_noise += 1
             continue
         if seg[-1][0] - seg[0][0] < min_dur:
-            n_short += 1       # 门2：时长不足的闪烁微段（additive 统计）
+            n_short += 1
             continue
         kept.append(seg)
     stats = {"nan_or_bound_points": n_bad, "origin_points": n_origin,
              "jump_cuts": n_jump_cut, "noise_segments": n_noise,
-             "respawn2_cuts": n_respawn2_cut,   # [fix 2026-08-30]
-             "short_segments": n_short}   # [flags 2026-10-05] additive
+             "respawn2_cuts": n_respawn2_cut,
+             "short_segments": n_short}
     return kept, stats
 
 
@@ -392,8 +378,8 @@ def _dc_walk(series, resync_run=RESYNC_MIN_RUN):
         return None
     n = len(series)
     t0, d0 = series[0]
-    base = d0              # 当前段基线
-    last_dc = d0           # 最近一次可信观测值
+    base = d0
+    last_dc = d0
     last_t = t0
     deaths = 0
     trusted = True
@@ -404,12 +390,9 @@ def _dc_walk(series, resync_run=RESYNC_MIN_RUN):
            "tainted": False, "deaths": 0, "n_step_entries": 0}
 
     def _count_step(t, dc, weight):
-        # weight: 干净 +1 步=1；重同步跳变=跳变差值（一条步目承载多死）
         nonlocal deaths
         deaths += weight
-        # [fix 2026-10-09] 第 4 元 weight：盲窗如实记损（重同步跳变步的权重
-        # >1，个体死亡时刻采集端未观测、不可回溯重建，消费方据此区分）
-        steps.append((t, dc, None, weight))       # ctx_clean_end 关账时回填
+        steps.append((t, dc, None, weight))
         ctx["deaths"] += weight
         ctx["n_step_entries"] += 1
 
@@ -428,7 +411,6 @@ def _dc_walk(series, resync_run=RESYNC_MIN_RUN):
             last_dc, last_t = dc, t
             i += 1
             continue
-        # 坏步：前瞻 +1 游程（0 步不打断游程计数，到下一坏步为止）
         run = 0
         j = i + 1
         while j < n:
@@ -441,8 +423,6 @@ def _dc_walk(series, resync_run=RESYNC_MIN_RUN):
             else:
                 break
         if run >= resync_run:
-            # 身份边界：新段从坏步后观测重新起基（坏步帧本身弃读）。
-            # 跳变重同步：跳变差值=观测断层期累积的真实死亡，回溯计入。
             if step >= 2:
                 _count_step(t, dc, step)
             _close(t, True)
@@ -452,10 +432,6 @@ def _dc_walk(series, resync_run=RESYNC_MIN_RUN):
             last_dc, last_t = dc, t
             i += 1
             continue
-        # 前瞻失败：本异常判垃圾（池化换绑/类型错位，冻延续无账）——跳过其
-        # 冻结延续到下一个坏步重评（典型三连：carryover 基值→垃圾尖峰→掉 0
-        # →整局干净爬升；爬升段由下一个坏步的重同步回收）。冻结区不换身份，
-        # 其后若有计入步仍归同一身份段的污染延续（trusted=False 可观测）。
         trusted = False
         if cut is None:
             cut = t
@@ -467,9 +443,7 @@ def _dc_walk(series, resync_run=RESYNC_MIN_RUN):
             i = j
         else:
             i += 1
-    # 末段关账：clean_end=末次观测
     _close(series[-1][0], True)
-    # ctx_clean_end 回填：步与 ctx 同序生成，按各段步目条数顺序归属
     pos = 0
     for c in contexts:
         for k in range(pos, pos + c["n_step_entries"]):
@@ -520,51 +494,40 @@ def _regroup_lives(segs, boundaries, pair_after=DEATH_PAIR_AFTER):
     死亡帧坐标已坏、坐标段提前 1~2 帧结束的情形）；无支持段的边界不充当边界
     （计入 unpaired——落在采样洞/生命间隙里的死亡行）。分组：相邻两个死亡
     之间的所有坐标点 = 一条生命（坐标切段并回，跳变/坏点降级为段内数据缺口，
-    views 采样在缺口处由插值层返回 None=目标不可见）；以死亡收尾的生命末点
-    时刻改写为死亡时刻（t_end 权威）；末尾无死亡收尾的坐标内容 = 局末存活
+    views 采样在缺口处由插值层返回 None=目标不可见）；死亡晚于最后坐标时，
+    追加同位置的死亡端点，保留末次观测时刻；末尾无死亡收尾的坐标内容 = 局末存活
     生命（t_end=自然坐标末尾，death_event=False）。相邻边界之间无坐标点
     （死亡-重生同帧间隙）不产空生命，只推进边界。返回 (lives, n_unpaired)。
     """
     bounds = sorted(set(boundaries))
-    segs = sorted(segs, key=lambda s: s[0][0])
+    intervals = sorted((min(p[0] for p in seg), max(p[0] for p in seg))
+                       for seg in segs if seg)
     paired = []
     seg_i = 0
     for d in bounds:
-        while seg_i < len(segs) and segs[seg_i][-1][0] + pair_after < d:
+        while seg_i < len(intervals) and intervals[seg_i][1] + pair_after < d:
             seg_i += 1
-        if seg_i < len(segs) and segs[seg_i][0][0] <= d:
+        if seg_i < len(intervals) and intervals[seg_i][0] <= d:
             paired.append(d)
     unpaired = len(bounds) - len(paired)
-    # [perf 2026-10-11] 旧实现每条边界对全部坐标点做一次列表推导
-    # （O(边界×全点)，高击杀局阻塞 finalize 切窗）。坐标段按时间有序拼接后
-    # 点序列整体有序，预拼接一次、每条边界 bisect 切片（O(N+B)）。
     all_pts = [p for seg in segs for p in seg]
     times = [p[0] for p in all_pts]
-    time_sorted = all(times[i] <= times[i + 1] for i in range(len(times) - 1))
+    if any(a > b for a, b in zip(times, times[1:])):
+        all_pts.sort(key=lambda p: p[0])
+        times = [p[0] for p in all_pts]
     lives = []
-    prev_d = None
+    lo = 0
     for d in paired:
-        if time_sorted:
-            lo = 0 if prev_d is None else bisect.bisect_right(times, prev_d)
-            hi = bisect.bisect_right(times, d)
-            pts = all_pts[lo:hi]
-        else:
-            # 兜底：点序列意外乱序时保持旧过滤语义（结果一致，只是不 bisect）。
-            pts = [p for p in all_pts
-                   if (prev_d is None or p[0] > prev_d) and p[0] <= d]
+        hi = bisect.bisect_right(times, d, lo)
+        pts = all_pts[lo:hi]
         if pts:
-            pts[-1] = (d,) + pts[-1][1:]      # t_end 权威 = 死亡时刻
+            if d > pts[-1][0]:
+                pts.append((d,) + pts[-1][1:])
             lives.append(pts)
-        prev_d = d
-    if paired:
-        if time_sorted:
-            tail = all_pts[bisect.bisect_right(times, prev_d):]
-        else:
-            tail = [p for p in all_pts if p[0] > prev_d]
-    else:
-        tail = list(all_pts)
+        lo = hi
+    tail = all_pts[lo:]
     if tail:
-        lives.append(tail)                    # 局末存活（无死亡收尾）
+        lives.append(tail)
     return lives, unpaired
 
 
@@ -598,9 +561,6 @@ def _reorganize_addr(lives, rows, series, cfg, anchor):
     walk = _dc_walk(series, resync_run) if series else None
     steps = walk["steps"] if walk else []
     accepted = []
-    # [fix 2026-10-09] 盲窗如实记损：重同步跳变步权重>1 = 跳变承载多死（个体
-    # 死亡时刻采集端未观测、不可回溯重建）。锚后跳变权重和 − 命中该类步的
-    # 行数 = 未能落成生命边界的死亡数（审计键，不铸造边界）。
     jump_weight_total = 0
     matched_jump_rows = 0
     for t, dc in rows:
@@ -615,9 +575,9 @@ def _reorganize_addr(lives, rows, series, cfg, anchor):
             if hit[3] > 1:
                 jump_weight_total += hit[3]
                 matched_jump_rows += 1
-        accepted.append(t)   # 无账本（旧式 flag 文件）：信任行，退化为旧行配对
+        accepted.append(t)
     if walk is None and not rows:
-        audit["fallback"] = True              # 无死亡证据 → 坐标切分回退
+        audit["fallback"] = True
         return lives, [], audit
     new_lives, unpaired = _regroup_lives(
         lives, accepted,
@@ -651,7 +611,6 @@ def seg_stats(seg):
     }
 
 
-# ---------------- 3. 幽灵轨道判定 ----------------
 def find_phantoms(frames, cleaned, cfg, cut_stats=None):
     """幽灵轨道：首帧(首个非空帧)即出现 + 出现帧占比>阈值 + 近零移动。
 
@@ -685,7 +644,7 @@ def find_phantoms(frames, cleaned, cfg, cut_stats=None):
         for a, *_ in fr["targets"]:
             if a in counts:
                 counts[a] += 1
-    window_mode = cfg.get("epoch_window") is not None   # [fix 2026-10-04]
+    window_mode = cfg.get("epoch_window") is not None
     span_keep = cfg.get("phantom_span_keep", PHANTOM_SPAN_KEEP)
     phantoms = {}
     kept_ambiguous = {}
@@ -703,7 +662,6 @@ def find_phantoms(frames, cleaned, cfg, cut_stats=None):
         if not window_mode:
             phantoms[a] = info
             continue
-        # [fix 2026-10-04] 窗口模式真目标生命周期复核（fail-open：任一命中即保留）
         st = (cut_stats or {}).get(a, {})
         xs = [p[1] for seg in lives for p in seg]
         ys = [p[2] for seg in lives for p in seg]
@@ -729,7 +687,6 @@ def find_phantoms(frames, cleaned, cfg, cut_stats=None):
     return phantoms, kept_ambiguous
 
 
-# ---------------- 4. 轮次切分 ----------------
 def assign_rounds(targets, cfg):
     """按出生波次聚类。targets: {addr: [life_seg,...]}（已清洗、已剔幽灵）。
 
@@ -739,15 +696,15 @@ def assign_rounds(targets, cfg):
          如验证文件 1 中上一局残尾 20.68s / 新局 22.34s）。
     返回 rounds: [ {t_start, t_end, {addr: lives}} ]（按 t_start 升序）。
     """
-    births = []  # (t, addr, seg_idx)
+    births = []
     for a, lives in targets.items():
         for i, seg in enumerate(lives):
             births.append((seg[0][0], a, i))
     births.sort()
     rounds = []
-    cur = None       # dict addr -> lives
+    cur = None
     prev_birth = None
-    max_end = None   # 已出生段的最晚结束时间
+    max_end = None
     for t, a, i in births:
         new_round = False
         if cur is None:
@@ -768,26 +725,15 @@ def assign_rounds(targets, cfg):
     return rounds
 
 
-# ---------------- 5. 主流程 ----------------
 def clean_file(path, outdir, cfg):
     name = os.path.splitext(os.path.basename(path))[0]
     frames, bad_recs, t0_map, deaths, dc_obs = load_frames(
         path, epoch_window=cfg.get("epoch_window"))
-    # [flags 2026-10-05] death 行 → per-addr 权威死亡时刻。有 death 行才启用标志
-    # 路径（死亡账本主导重组）；无 death 行（旧文件）零影响。
     deaths_by_addr = {}
     for d in deaths:
         deaths_by_addr.setdefault(d["addr"], []).append((d["t"], d["dc"]))
     flag_path = bool(deaths)
     tracks = build_tracks(frames)
-    # [carryover v2 2026-10-09] 切窗模式 carryover 锚 = stats 锚（源相对 t 域）。
-    # 语义：身份段账目在 stats 锚**之前**关账的死亡 = 上一局/预览残留（前垫区
-    # 就是上一局尾巴）；账目在锚后关账的死亡，无论身份段何时开启（开局延续或
-    # 局中换绑重生）都是本局生命边界。旧规则（全体 addr 最终身份段起点的最大
-    # 值，"出生波"）与本局起点毫无因果——语料巡检证实它随机落在窗中后部，会把
-    # "每死必换绑"场景（Sixshot 家族）的局中死亡整批误拒、塌缩成整窗单 life。
-    # 全文件模式（epoch_window=None）无锚，不做该级甄别——多局归档里每个真实
-    # 死亡都是合法边界。
     carryover_anchor = None
     if (flag_path and dc_obs and cfg.get("epoch_window") is not None
             and t0_map is not None):
@@ -797,33 +743,29 @@ def clean_file(path, outdir, cfg):
 
     discarded = {
         "malformed_records": bad_recs,
-        "phantom_tracks": {},     # 幽灵轨道（HUD 扫描误捞的非目标对象）
-        "origin_ghost_tracks": {},  # 全程只有原点读数的轨道（死亡残留/CDO）
-        "static_ghost_tracks": {},  # 寿命<2s 且无移动（任务规则）
-        "low_valid_tracks": {},   # [flags 2026-10-05] 门3：valid-ratio 过低的池化幽灵轨
-        "garbage_points": 0,      # NaN/出界/原点点数合计
+        "phantom_tracks": {},
+        "origin_ghost_tracks": {},
+        "static_ghost_tracks": {},
+        "low_valid_tracks": {},
+        "garbage_points": 0,
         "noise_segments": 0,
-        "short_segments": 0,      # [flags 2026-10-05] 门2：时长不足微段数
+        "short_segments": 0,
     }
 
-    cleaned = {}       # addr -> [life_seg,...]
+    cleaned = {}
     per_addr_stats = {}
     n_death_unpaired = 0
-    boundaries_by_addr = {}   # [lives] addr -> 甄别后的权威边界（death_event 判据）
+    boundaries_by_addr = {}
     reorg_totals = {"unbacked": 0, "carryover": 0, "addrs": 0, "violations": [],
                     "unresolved_jump": 0}
     for a, pts in tracks.items():
         lives, st = split_track(pts, cfg)
-        st["split_segments"] = len(lives)   # [lives] 重组前段数（门3"段数多"口径）
+        st["split_segments"] = len(lives)
         per_addr_stats[a] = st
         discarded["garbage_points"] += st["nan_or_bound_points"] + st["origin_points"]
         discarded["noise_segments"] += st["noise_segments"]
         discarded["short_segments"] += st["short_segments"]
         if flag_path:
-            # [lives 2026-10-05d] 标志路径：死亡账本主导重组——death 行两级甄别
-            # （步证/carryover）后按权威死亡时刻把坐标段分组重织；坐标垃圾段
-            # 由此降级为段内数据缺口，不再决定 life 形状。无行无账本的 addr
-            # 由 _reorganize_addr 判回退坐标切分（audit.fallback）。
             rows = deaths_by_addr.get(a) or []
             series = dc_obs.get(a)
             new_lives, bounds, aud = _reorganize_addr(lives, rows, series, cfg, carryover_anchor)
@@ -834,7 +776,6 @@ def clean_file(path, outdir, cfg):
             st["death_events_unpaired"] = aud["unpaired"]
             st["death_rows_rejected_unbacked"] = aud["unbacked"]
             st["death_rows_rejected_carryover"] = aud["carryover"]
-            # [fix 2026-10-09] 盲窗如实记损：跳变承载但未能落成生命边界的死亡数
             st["deaths_unresolved_jump"] = aud["deaths_unresolved_jump"]
             n_death_unpaired += aud["unpaired"]
             reorg_totals["unbacked"] += aud["unbacked"]
@@ -853,10 +794,8 @@ def clean_file(path, outdir, cfg):
         if lives:
             cleaned[a] = lives
         elif st["origin_points"] > 0:
-            # 没有任何有效段、只有原点读数 → 全原点幽灵（审计留痕）
             discarded["origin_ghost_tracks"][fmt_addr(a)] = {"points": len(pts)}
 
-    # 整轨规则：寿命 < min_life 且总位移 < min_move → 丢
     for a in list(cleaned):
         lives = cleaned[a]
         track_path = sum(seg_stats(l)["path"] for l in lives)
@@ -866,12 +805,6 @@ def clean_file(path, outdir, cfg):
                 "life": round(track_life, 3), "path": round(track_path, 1)}
             del cleaned[a]
 
-    # [flags 2026-10-05] 三道门之三：轨道级 valid-ratio。有效点占比过低且段数多
-    # = 池化幽灵复读已释放内存（54078 tid15：valid 2331/13046=18%、84 段）；
-    # 真目标即便多死 valid 占比也 >80%。整轨丢弃入审计。
-    # [lives 2026-10-05d] "段数多"取重组前 split_track 段数（st.split_segments）：
-    # 重组会把无死亡 addr 的碎段并回单生命，用重组后段数会让该门在 flag 数据
-    # 上失去判别力；旧路径 split_segments == len(cleaned[a])，行为不变。
     for a in list(cleaned):
         st = per_addr_stats[a]
         total = len(tracks[a])
@@ -885,22 +818,17 @@ def clean_file(path, outdir, cfg):
                 "total_points": total, "n_lives": len(cleaned[a])}
             del cleaned[a]
 
-    # 幽灵轨道 → 丢；[fix 2026-10-04] 窗口模式下生命周期复核存疑的轨道保留并留审计痕
     phantoms, kept_ambiguous = find_phantoms(frames, cleaned, cfg, cut_stats=per_addr_stats)
     for a, info in phantoms.items():
         info["addr"] = fmt_addr(a)
         discarded["phantom_tracks"][fmt_addr(a)] = info
         cleaned.pop(a, None)
-    # [fix 2026-10-04] 幽灵闸审计块：kept_ambiguous 是"命中幽灵三联判据、但被真目标生命周期
-    # 复核保留"的轨道。保留轨不是丢弃，但闸决策属于丢弃报表语义，故挂在 discarded 下自描述；
-    # webapp ingest 侧把 discarded 逐字透传进 meta.quality.discarded，诊断链路零改动即可读。
     discarded["phantom_gate"] = {
         "mode": "window" if cfg.get("epoch_window") is not None else "full",
         "rule_version": 2,
         "kept_ambiguous": {fmt_addr(a): info for a, info in kept_ambiguous.items()},
     }
 
-    # 轮次切分
     rounds = assign_rounds(cleaned, cfg)
     os.makedirs(os.path.join(outdir, name), exist_ok=True)
 
@@ -908,10 +836,9 @@ def clean_file(path, outdir, cfg):
     for ri, rmap in enumerate(sorted(rounds, key=lambda m: min(s[0][0] for ls in m.values() for s in ls)), 1):
         t_start = min(s[0][0] for ls in rmap.values() for s in ls)
         t_end = max(s[-1][0] for ls in rmap.values() for s in ls)
-        addrs = sorted(rmap, key=lambda a: rmap[a][0][0])  # 按出生先后定 tid
+        addrs = sorted(rmap, key=lambda a: rmap[a][0][0])
         tid_of = {a: i for i, a in enumerate(addrs)}
 
-        # 每目标元数据
         tmeta = []
         n_moving = 0
         for a in addrs:
@@ -933,17 +860,13 @@ def clean_file(path, outdir, cfg):
                 "death": round(segs[-1]["t_end"], 4),
                 "alive_window": [round(segs[0]["t_start"], 4), round(segs[-1]["t_end"], 4)],
                 "n_samples": sum(s["n"] for s in segs),
-                "n_lives": len(segs),   # 段数 = 出生(含池化重生)次数
-                "path_length": round(total_path, 1),  # 总移动（段内累计位移，不含重生跳）
+                "n_lives": len(segs),
+                "path_length": round(total_path, 1),
                 "domain": {"x": [round(min(d[0] for d in xs), 1), round(max(d[1] for d in xs), 1)],
                            "y": [round(min(d[2] for d in xs), 1), round(max(d[3] for d in xs), 1)],
                            "z": [round(min(d[4] for d in xs), 1), round(max(d[5] for d in xs), 1)]},
             }
             if flag_path:
-                # [flags 2026-10-05]→[lives 2026-10-05d] 标志路径：逐 life 标记
-                # t_end 是否由甄别后的权威死亡边界收尾（False = 坐标推导边界：
-                # 局末存活/出窗/无标志家族）。旧文件（无 death 行）不写该键，
-                # lives 条目 schema 逐字节不变。
                 dmom = boundaries_by_addr.get(a, ())
                 tm["lives"] = [
                     {"t_start": round(s["t_start"], 4), "t_end": round(s["t_end"], 4),
@@ -954,11 +877,9 @@ def clean_file(path, outdir, cfg):
                 tm["lives"] = [{"t_start": round(s["t_start"], 4), "t_end": round(s["t_end"], 4),
                                 "n": s["n"], "path": round(s["path"], 1)} for s in segs]
             if a in kept_ambiguous:
-                # [fix 2026-10-04] 命中幽灵三联判据但被窗口模式生命周期复核保留的目标打标
                 tm["phantom_ambiguous"] = True
             tmeta.append(tm)
 
-        # 写轮次帧文件
         fname = "round_%02d.jsonl" % ri
         fpath = os.path.join(outdir, name, fname)
         n_frames = 0
@@ -993,8 +914,6 @@ def clean_file(path, outdir, cfg):
         })
 
 
-    # [fix 2026-10-04] 观测计数（additive）：供报障包定罪 H1——poll 全程看不到目标时
-    # frames_total>0 而 frames_with_targets==0。"首帧"取首个非空帧，与幽灵判据同义。
     n_frames_with_targets = sum(1 for fr in frames if fr["targets"])
     first_targets = next((fr["targets"] for fr in frames if fr["targets"]), [])
     src_meta = {
@@ -1011,28 +930,14 @@ def clean_file(path, outdir, cfg):
         "per_addr_cut_stats": {fmt_addr(a): st for a, st in per_addr_stats.items()},
     }
     if t0_map is not None:
-        # [v2.1] 精确 epoch 锚（录制器首行 clock_map）：epoch(t) = t0_epoch + t，
-        # 替代下游"文件名墙钟 ±1s"粗锚（merge_channels / AC 导入侧直接消费）
         src_meta["t0_epoch"] = round(float(t0_map["t"]), 4)
-        # [flags 2026-10-05] 死亡信号来源与降级可观测（additive）：
-        #   deaths_source "flag"=death 行权威边界 / "coords"=坐标推导（旧文件）；
-        #   flag_reflection 透传采集器 clock_map 的 ok/degraded/unavailable。
         src_meta["deaths_source"] = "flag" if flag_path else "coords"
         src_meta["n_death_events"] = len(deaths)
         src_meta["n_death_events_unpaired"] = n_death_unpaired
         if flag_path:
-            # [lives 2026-10-05d] 重组审计（ingest known_issues 语义的判定输入）：
-            # ok = 无 per-addr 违例（局内账本死亡数==接受行数、生命数==死亡数+0/1）
-            # 且无未配对局内死亡。被甄别掉的死亡行（无步证伪迹/carryover 残留）
-            # 不影响 ok——它们本来就不是本局生命边界。
             src_meta["n_death_rows_rejected_unbacked"] = reorg_totals["unbacked"]
             src_meta["n_death_rows_rejected_carryover"] = reorg_totals["carryover"]
-            # [fix 2026-10-09] 盲窗如实记损聚合：跳变承载但个体时刻不可回溯的
-            # 死亡数（采集端失明窗的痕；不铸造边界，只入审计）
             src_meta["n_deaths_unresolved_jump"] = reorg_totals["unresolved_jump"]
-            # [carryover v2 2026-10-09] carryover_rule=2（stats 锚判据）；保留
-            # spawn_wave 键名（消费侧兼容），v2 语义 = stats 锚在源相对 t 域的
-            # 时刻（不再是"出生波估计"）。ingest 只读 reorg_audit.ok，无风险。
             src_meta["reorg_audit"] = {
                 "mode": "window" if carryover_anchor is not None else "full",
                 "carryover_rule": 2,
@@ -1044,12 +949,6 @@ def clean_file(path, outdir, cfg):
             }
         if isinstance(t0_map.get("flag_reflection"), str):
             src_meta["flag_reflection"] = t0_map["flag_reflection"]
-        # [flags 2026-10-05b] deaths_summary（减法口径，源级）：每槽死亡总数 =
-        # 源窗起止 dc 差分（观测源 = 帧条目 dc 列 + ev=="flag" 坐标缺席帧补采，
-        # 对采样空洞免疫）。轮切分是出生聚类、会 challenges 内碎裂，dc 却跨轮
-        # 连续——按轮做差分再求和会丢轮间空隙的账，故挂在源级（切窗流程下一
-        # 源=一局）。只计 clean-prefix 可信槽位（点点合同「官方 85 我们就 85」）；
-        # death 行仍负责 life 边界与时刻，不参与总数。无 dc 观测（旧文件）不写键。
         if dc_obs:
             slots = {}
             total = 0
@@ -1070,21 +969,12 @@ def clean_file(path, outdir, cfg):
                 "n_slots_tainted": sum(1 for s in slots.values() if not s["trusted"]),
                 "slots": slots,
             }
-            src_meta["deaths_total"] = total   # 便捷别名（= deaths_summary.total）
-            # [carryover v2 2026-10-09] 幸存者 sanity floor（可观测性，非门）：
-            # D = deaths_summary.total（dc 减法账本，对坐标垃圾免疫）；L = 各轮
-            # lives 中 death_event=True 的条数。健康切窗语料 L/D ∈ [0.79, 1.07]，
-            # 甄别塌缩态 L ≪ D（Sixshot 家族事故实测 ≈4/500+）。fail-open：
-            # 只标注不拦数据——merge 验收门自己会拦；ingest 把 collapsed 透传
-            # known_issues。D≥10 下限排除低击杀局的小数噪音。
+            src_meta["deaths_total"] = total
             death_event_lives = sum(
                 1 for r in index_rounds for tm in r["targets"]
                 for lv in tm.get("lives", ())
                 if lv.get("death_event") is True)
             collapsed = total >= 10 and death_event_lives < 0.5 * total
-            # [fix 2026-10-09] cause 枚举扩展：跳变残差>0 = 采集端盲窗缺观测
-            # （capture_blind_window），优先于甄别塌缩语义（cleaner_life_starvation）；
-            # status 仍 fail-open 只标注不拦数据。
             unresolved = reorg_totals.get("unresolved_jump", 0)
             if unresolved > 0:
                 cause = "capture_blind_window"
@@ -1104,9 +994,6 @@ def clean_file(path, outdir, cfg):
             "R%d:%d目标[%.1f~%.1fs]" % (r["round"], r["n_targets"], r["t_start"], r["t_end"])
             for r in index_rounds)
     else:
-        # 0 轮区分性摘要（2026-10-08 报障分诊盲区修复）：这一行走进
-        # finalize.log → 诊断包 finalizeLogTail，远程即可区分
-        # 「没采到帧/帧里没目标/目标被幽灵门杀/缺 clock 锚」，不再靠猜。
         detail = (
             "无轮次[frames=%d with_targets=%d malformed=%d garbage=%d "
             "phantom=%d origin_ghost=%d static_ghost=%d low_valid=%d "
@@ -1126,8 +1013,6 @@ def clean_file(path, outdir, cfg):
     print("[ok] %s → %d 轮, %s" % (name, len(index_rounds), detail))
     check = src_meta.get("survivor_check")
     if check and check["status"] == "collapsed":
-        # 进 finalize.log → 诊断包 finalizeLogTail，塌缩远程可见（fail-open，
-        # 数据照常交付，merge 验收门自己拦）。
         print("[warn] 幸存者塌缩: lives=%d vs ledger_deaths=%s [cause=%s]"
               % (check["death_event_lives"], check["ledger_deaths"],
                  check["cause"]))
@@ -1160,22 +1045,15 @@ def main():
            "min_samples": MIN_SAMPLES, "birth_gap": args.birth_gap,
            "dead_gap": args.dead_gap, "phantom_ratio": PHANTOM_RATIO,
            "phantom_speed": PHANTOM_SPEED,
-           # [fix 2026-10-04] 窗口模式幽灵豁免跨度阈值（additive 随 params 入 index；
-           # format_version 保持 1 不动——ingest 对版本 fail-closed）
            "phantom_span_keep": PHANTOM_SPAN_KEEP,
-           # [fix 2026-08-30] 二级短距重生判据（常量，未开 CLI；见文件头 2b 与 cleaner_fix_0830.md）
            "respawn2_speed": RESPAWN2_SPEED, "respawn2_dist": RESPAWN2_DIST,
            "lane_cos": LANE_COS, "ambient_static_speed": AMBIENT_STATIC_SPEED,
            "respawn2_static_dist": RESPAWN2_STATIC_DIST,
-           # [flags 2026-10-05] 三道门 + death 行配对窗（常量，未开 CLI；阈值来源
-           # 见常量块注释，标定数据 .zcode/anchor-research-1005/REPORT.md）
            "bad_streak_cut": BAD_STREAK_CUT, "min_seg_dur": MIN_SEG_DUR,
            "track_valid_ratio": TRACK_VALID_RATIO,
            "track_min_segments": TRACK_MIN_SEGMENTS,
            "death_pair_after": DEATH_PAIR_AFTER,
-           # [lives 2026-10-05d] 死亡账本主导重组（常量，未开 CLI）
            "resync_min_run": RESYNC_MIN_RUN, "death_row_tol": DEATH_ROW_TOL,
-           # [carryover v2 2026-10-09] stats 锚判据的前垫宽度（服务侧显式传 CLI）
            "carryover_pre_margin": args.carryover_pre_margin,
            "epoch_window": (args.epoch_min, args.epoch_max)
            if args.epoch_min is not None else None}

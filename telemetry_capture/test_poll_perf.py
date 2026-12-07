@@ -139,7 +139,10 @@ def build_world(p):
     for i in range(NUM_ITEMS):                    # 其余槽：有 ptr 无段（类读 → None）
         if 10 <= i < 13:
             continue
-        slot(i, BASE + 0x1000000 + i * 0x100, 7)
+        obj = BASE + 0x1000000 + i * 0x100
+        slot(i, obj, 7)
+        if i < 64:
+            p.w(obj, bytes(0x30))  # Keep the layout calibration sample readable.
     p.w(CHUNK, bytes(blob))
 
     item_addr = t.make_item_addr(p)               # 真实布局解析（假内存）

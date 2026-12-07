@@ -1,8 +1,4 @@
-// 批 4（CoachPanel + task6 设置面）zh 分片：本批新键只加在这里，与 dict/task6.en.ts 同步填
-// （只填一侧聚合编译直接红）。不改 shared 冻结区与其他分片。
-// 值＝产品现行中文逐字搬运；口径见 .zcode/i18n-conventions.md。
 export const task6Zh = {
-  // ── components/task6/CoachPanel.tsx —— 能力态 / 错误标题 ────────────────
   "coach.capability.unconfigured": "尚未配置 Provider",
   "coach.capability.authExpired": "Provider 认证已过期",
   "coach.capability.needsReauth": "Provider 需要重新认证",
@@ -14,11 +10,9 @@ export const task6Zh = {
   "coach.runError.permission": "操作权限不足",
   "coach.runError.tool": "工具执行失败",
   "coach.runError.default": "Coach 生成失败",
-  // 头部状态行（现无渲染点，保留态语义；i18n 批 4 随抽串一并入字典）
   "coach.status.loading": "正在读取",
   "coach.status.ready": "可用",
 
-  // ── CoachPanel.tsx —— 发送 / 队列 / 重试 / 中断 ────────────────────────
   "coach.send.failedRetry": "消息未发送，草稿已保留，请重试。",
   "coach.send.desktopRuntimeUnavailable": "桌面运行时暂时不可用，草稿已保留，请重启应用后重试。",
   "coach.send.failedWithReason": "消息未发送，草稿已保留：{reason}",
@@ -46,7 +40,6 @@ export const task6Zh = {
   "coach.retry.runLost": "原回合已丢失，你的问题已放回输入框，确认后即可重发。",
   "coach.toast.kovaakOpenFailed": "未能请求打开 KovaaK，请稍后重试",
 
-  // ── CoachPanel.tsx —— 当前训练 chip / 面板 ─────────────────────────────
   "coach.training.statusActive": "进行中",
   "coach.training.statusPlanned": "待练习",
   "coach.training.statusCompleted": "已完成",
@@ -74,7 +67,6 @@ export const task6Zh = {
   "coach.training.askCoach": "问 Coach",
   "coach.training.deletePlan": "删除训练计划",
 
-  // ── CoachPanel.tsx —— TOOL_COMMAND_LABELS 映射（值=字典键，§2c）─────────
   "coach.tool.getAnalysisSummary": "读取已附加分析",
   "coach.tool.getCoachKnowledge": "查阅训练知识",
   "coach.tool.runProductCommand": "查询产品数据",
@@ -121,13 +113,10 @@ export const task6Zh = {
   "coach.tool.peripheralUpdate": "更新外设偏好",
   "coach.tool.productReadiness": "检查产品状态",
   "coach.tool.navigationOpen": "打开界面",
-  // 工作流占位步（queued 等待 / running 静默期）
   "coach.step.waitStart": "等待开始",
   "coach.step.understanding": "正在理解问题和分析上下文",
-  // KovaaK 意图草稿（History 深链写入 composer 的预填文案）
   "coach.intent.kovaakItem": "请优先看看 KovaaK 项目「{name}」该怎么练。",
 
-  // ── CoachPanel.tsx —— 划选引用 / @ 引用 ────────────────────────────────
   "coach.quote.tooLong": "选中的引文超过 {max} 字符上限，请选择更短的内容再引用。",
   "coach.quote.listLabel": "引用 Coach 的发言",
   "coach.quote.removeLabel": "删除这条引用",
@@ -140,7 +129,6 @@ export const task6Zh = {
   "coach.mention.removeRefLabel": "移除这条引用",
   "coach.mention.removeRefTitle": "移除引用",
 
-  // ── CoachPanel.tsx —— composer / 发送键 ────────────────────────────────
   "coach.composer.ariaLabel": "向 Coach 提问",
   "coach.composer.placeholder": "向 Coach 提问，可以聊训练，也可以让它帮你操作应用…",
   "coach.composer.placeholderBusy": "继续输入以排队后续修改",
@@ -151,7 +139,6 @@ export const task6Zh = {
   "coach.composer.stoppingLabel": "正在停止",
   "coach.composer.stoppingTitle": "已请求停止，等待当前回复真正结束…",
 
-  // ── CoachPanel.tsx —— 空对话首页 / 讨论条 / 消息区 / 错误卡 ─────────────
   "coach.home.chipsLabel": "试试这样问",
   "coach.home.chipTitle": "填入输入框，可修改后再发送",
   "coach.discussion.barLabel": "本次讨论的分析",
@@ -184,7 +171,6 @@ export const task6Zh = {
   "coach.state.openSettings": "打开 Provider 设置",
   "coach.state.unavailable": "Coach 暂时不可用",
 
-  // ── components/task6/CoachRunActivity.tsx —— 工作流呈现 ────────────────
   "coach.activity.durationSeconds": "{n} 秒",
   "coach.activity.eta": "预计约 {n} 秒",
   "coach.activity.etaSuffix": " · 预计约 {n} 秒",
@@ -202,7 +188,6 @@ export const task6Zh = {
   "coach.activity.groupSummary": "{label} · {count} 次",
   "coach.activity.groupSummaryTotal": "{label} · {count} 次 · 共 {duration}",
 
-  // ── components/task6/CoachModelMenu.tsx —— 模型 / 思考力度 ──────────────
   "coach.model.switchTitle": "切换模型（对下一段回复生效）",
   "coach.model.menuLabel": "当前 Provider 的模型",
   "coach.model.effortLabel": "思考力度",
@@ -217,7 +202,6 @@ export const task6Zh = {
   "coach.effort.medium": "中",
   "coach.effort.high": "高",
 
-  // ── components/task6/SettingsWorkspace.tsx —— 骨架 / 导航 / 退出 ─────────
   "settings.nav.general": "通用",
   "settings.nav.llmProvider": "LLM Provider",
   "settings.nav.knowledge": "知识库",
@@ -235,7 +219,6 @@ export const task6Zh = {
   "settings.dialog.confirm": "确认",
   "settings.dialog.confirmTitle": "确认操作",
 
-  // ── SettingsWorkspace.tsx —— 通用屏（主题 / Profile 默认值 / 应用更新）───
   "settings.section.generalNote": "主题、Profile 默认值与应用更新。",
   "settings.theme.title": "主题",
   "settings.theme.desc": "跟随系统或手动指定。",
@@ -258,6 +241,8 @@ export const task6Zh = {
   "settings.update.chipDownloading": "下载中 {pct}%",
   "settings.update.chipDownloadingPlain": "下载中",
   "settings.update.chipInstalling": "安装中",
+  "settings.update.chipRestartRequired": "需要重启",
+  "settings.update.chipInstallFailed": "安装失败",
   "settings.update.currentVersion": "当前版本",
   "settings.update.versionSuffix": " v{version}",
   "settings.update.checkingSuffix": " · 正在检查更新…",
@@ -265,10 +250,12 @@ export const task6Zh = {
   "settings.update.downloadingSuffix": " · 下载完成后应用会自动重启",
   "settings.update.installingSuffix": " · 正在安装，应用即将重启",
   "settings.update.installingSpeed": "安装中…",
+  "settings.update.restartRequiredSuffix": " · 更新已安装，请重启应用以完成更新",
+  "settings.update.installFailedSuffix": " · 更新安装失败，请重试",
+  "settings.update.restartNow": "立即重启",
   "settings.update.checkButton": "检查更新",
   "settings.update.updateTo": "更新到 {version}",
 
-  // ── SettingsWorkspace.tsx —— 反馈 toast ────────────────────────────────
   "settings.feedback.logsExported": "运行日志已导出：{path}",
   "settings.feedback.logsExportFailed": "运行日志导出失败，请重试。",
   "settings.feedback.uploadDone": "诊断包已上传，编号 {id}：把这个编号发给开发者即可。",
@@ -283,7 +270,6 @@ export const task6Zh = {
   "settings.feedback.profileDeleteFailed": "未能删除配置档默认值，请重试。",
   "settings.feedback.profileSaveFailed": "配置档未能保存，请检查数值。",
 
-  // ── SettingsWorkspace.tsx —— 自动采集屏 ────────────────────────────────
   "settings.providerSection.note": "管理 Coach 使用的模型服务。列表行尾绿点＝连接正常，红点＝探测不通（自动测活）。",
   "settings.capture.title": "自动采集",
   "settings.capture.note": "发现 KovaaK 训练并自动记录证据。",
@@ -316,7 +302,6 @@ export const task6Zh = {
   "settings.capture.lastUploadId": "最近上传编号：{id}",
   "settings.capture.diagnosticsHint": "给开发者排障用的：复现问题后立即上传，把编号发给开发者即可；上传失败可改用「导出运行日志」手动发送。包含完整 native 错误、环境和采集状态，不包含 Raw 数据或 MP4。",
 
-  // ── SettingsWorkspace.tsx —— KovaaK / 数据与存储屏 ──────────────────────
   "settings.knowledgeSection.note": "Coach 分析与讲解所依据的训练知识来源。同一时刻只有一个生效；切换后下一次对话即使用新口径，历史分析保持当时口径。",
   "settings.kovaakSection.note": "本地目录与 KovaaKs 在线成绩。",
   "settings.storage.note": "本机分析产物、录像与遥测的占用与清理。",
@@ -353,9 +338,6 @@ export const task6Zh = {
   "settings.storage.cleanupCap.lastRunNone": "尚未触发过自动清理。",
   "settings.storage.emptyCleanup": "没有可清理的录像、Raw trace 或未完成采集。",
 
-  // ── SettingsWorkspace.tsx —— 存储位置卡（自定义数据根，2026-09-28）────────
-  // Rust 壳只回稳定码（storage_location.*），文案单一事实源在这里；迁移失败
-  // 原因只翻译已知前缀（migrationFailureKey），不把英文诊断句搬上屏。
   "settings.storage.location.title": "存储位置",
   "settings.storage.location.desc": "录像与遥测是大头；改到非系统盘可释放 C 盘空间。",
   "settings.storage.location.current": "当前位置",
@@ -394,7 +376,6 @@ export const task6Zh = {
   "settings.storage.location.errorInsufficientSpaceUnknown": "目标位置可用空间不足，请清理空间或换一个盘。",
   "settings.storage.location.errorUnknown": "存储位置设置未完成，请重试。",
 
-  // ── components/task6/ProviderSettingsSection.tsx —— 状态 / 类型 / 相对时间
   "settings.provider.stateUnconfigured": "未配置",
   "settings.provider.stateAuthExpired": "认证已过期",
   "settings.provider.stateNeedsReauth": "需要重新认证",
@@ -415,7 +396,6 @@ export const task6Zh = {
   "settings.provider.relativeHours": "{n} 小时前",
   "settings.provider.relativeDays": "{n} 天前",
 
-  // ── ProviderSettingsSection.tsx —— 会员档 / 操作反馈 ────────────────────
   "settings.provider.browserOpened": "已打开系统浏览器，完成登录与订阅后本页会自动刷新。",
   "settings.provider.loginFailed": "登录会话创建失败，请稍后重试。",
   "settings.provider.loggedOut": "已退出登录；订阅额度停用，其余设置保留。",
@@ -440,7 +420,6 @@ export const task6Zh = {
   "settings.provider.authRetryCountdown": "连接中断，{seconds} 秒后自动重试…",
   "settings.provider.authRetryNow": "立即重试",
 
-  // ── ProviderSettingsSection.tsx —— Key 掩码行 / 列表 ───────────────────
   "settings.provider.keyChangeTitle": "点击更换 Key",
   "settings.provider.hideKey": "隐藏 Key",
   "settings.provider.showKey": "显示 Key",
@@ -455,7 +434,6 @@ export const task6Zh = {
   "settings.provider.addService": "+ 添加服务",
   "settings.provider.emptyDetail": "在左侧选择一个档案查看详情，或点「+ 添加服务」。",
 
-  // ── ProviderSettingsSection.tsx —— 官方（会员）档详情 ───────────────────
   "settings.provider.makeActive": "设为当前",
   "settings.provider.memberPlan": "{plan} 会员",
   "settings.provider.loggedInUnsubscribed": "已登录 · 未订阅",
@@ -473,7 +451,6 @@ export const task6Zh = {
   "settings.provider.modelsTitle": "模型",
   "settings.provider.officialModelNote": "账号订阅 · 模型固定",
 
-  // ── ProviderSettingsSection.tsx —— 自定义/内置档详情 ───────────────────
   "settings.provider.editNameTitle": "点击修改显示名",
   "settings.provider.editNameAria": "修改显示名",
   "settings.provider.nameInputAria": "Provider 显示名",
@@ -496,7 +473,6 @@ export const task6Zh = {
   "settings.provider.reauthTitle": "开始 Provider 授权",
   "settings.provider.reauthImpact": "将打开 Provider 支持的 OAuth 或设备码授权流程。",
 
-  // ── ProviderSettingsSection.tsx —— OAuth 授权区 / 两步向导 ──────────────
   "settings.provider.authSectionTitle": "Provider 授权",
   "settings.provider.openAuthPage": "打开 Provider 授权页",
   "settings.provider.deviceCode": "设备码：",
@@ -543,7 +519,6 @@ export const task6Zh = {
   "settings.provider.wizardConfirmRetry": "{message}。请确认本地服务运行正常后重试。",
   "settings.provider.wizardAddFailed": "Provider 未能添加，请检查输入后重试。",
 
-  // ── components/task6/KnowledgeSettingsSection.tsx —— 知识库 ─────────────
   "settings.knowledge.officialName": "Aiming Cookie 官方",
   "settings.knowledge.officialSub": "内置 · 随产品更新 · 官方训练知识与判定规则",
   "settings.knowledge.switchFailed": "知识库切换未完成，未伪造成功状态，请重试。",
@@ -589,7 +564,6 @@ export const task6Zh = {
   "settings.knowledge.importFailed": "导入未完成：本地服务不可用或路径无法读取，请重试。",
   "settings.knowledge.activateFailed": "激活未完成，未伪造成功状态，请重试。",
 
-  // ── KnowledgeSettingsSection.tsx —— 三步导入向导 ───────────────────────
   "settings.knowledge.wizardTitle": "导入知识包 · 第 {step}/{total} 步",
   "settings.knowledge.wizardStepsAria": "导入向导步骤",
   "settings.knowledge.wizardStepPick": "选路径",
@@ -629,18 +603,12 @@ export const task6Zh = {
   "settings.knowledge.finishAndActivate": "完成并激活",
   "settings.knowledge.activating": "正在激活…",
 
-  // ── SettingsWorkspace.tsx —— 通用屏语言选择（i18n 收尾批） ──────────────
-  // 语言名固定用各自语言书写（简体中文 / English），不随当前界面语言翻译。
   "settings.language.title": "语言",
   "settings.language.desc": "选择界面显示语言，切换立即生效。",
   "settings.language.choiceAria": "界面语言",
   "settings.language.zh": "简体中文",
   "settings.language.en": "English",
 
-  // ── lib/desktop.ts —— Rust invoke 错误码 / KovaaK 场景启动状态（批 6 外围）──
-  // src-tauri 命令 Err(String) 只回稳定码（src-tauri/src/lib.rs 的 diag.* /
-  // frontend_log.*）；scenario_open 只回 status 枚举。文案单一事实源在这里，
-  // 码表见 lib/desktop.ts。zh 值为 Rust 原中文逐字（不含原拼在后面的 OS 错误详情）。
   "desktop.diag.pathNotAbsolute": "诊断包保存路径必须是绝对路径",
   "desktop.diag.serializeFailed": "诊断包序列化失败",
   "desktop.diag.writeFailed": "诊断包写入失败",
@@ -651,9 +619,6 @@ export const task6Zh = {
   "desktop.kovaak.scenarioDispatched": "已请求打开 KovaaK，请确认目标场景已加载。",
   "desktop.kovaak.scenarioDispatchFailed": "未能请求打开 KovaaK，请确认 Steam 已安装后重试。",
 
-  // ── components/task3/RuntimeGate.tsx —— 启动闸门（runtime 稳定码呈现）──
-  // starting/failed 码来自 runtime.rs 的 connection()；failed 时应用仍活着，
-  // 出口=重启应用 + 导出诊断包（导出不依赖 backend，正是案发现场取证）。
   "desktop.runtime.starting": "正在启动本地服务…",
   "desktop.runtime.slowHint":
     "启动比平时慢——可能正被杀毒软件扫描。一般在十几秒到一分钟内完成，请再等等。",
@@ -664,14 +629,7 @@ export const task6Zh = {
   "desktop.runtime.exportDone": "诊断包已保存，请把它发给我们。",
   "desktop.runtime.exportFailed": "诊断包导出失败，请截图此界面报障。",
 
-  // ── lib/api.ts —— 后端错误码（B1 错误码化）─────────────────────────────
-  // 键 = "api.error." + 后端 detail.code 的 snake_case 段转驼峰（如
-  // upload.video_too_large → api.error.upload.videoTooLarge，api.ts 内做同一转换）。
-  // zh = 后端现行中文逐字（动态部分为 {占位符}，名字对应 detail.args 键）；
-  // 缺码时 api.ts 回落后端 zh 原文 message，未映射错误永远有兜底。
   "api.error.session.notFound": "session 不存在",
-  // 2026-10-11 竞态修复：网关 403 在途（sidecar 稳定码 trial_provisioning 的
-  // 兜底文案；正常路径由 CoachPanel 初始化卡分流，不进错误卡）。
   "api.error.trialProvisioning": "免费试用额度正在准备中，请稍候片刻",
   "api.error.session.forbidden": "无权访问此 session",
   "api.error.session.contractVersionUnsupported": "分析结果版本不受支持",
@@ -703,8 +661,6 @@ export const task6Zh = {
   "api.error.auth.proxyUserMissing": "未认证：预览/生产环境需由 VPN/SSO 反代注入用户头（X-Forwarded-User 或 Remote-User）",
   "api.error.auth.userIdInvalid": "用户标识含非法字符(只允许字母数字_-)",
   "api.error.auth.desktopTokenInvalid": "桌面运行时令牌无效或缺失",
-  // 产品命令/队列既有稳定码（ProductCommandError / RetryNotAllowed 经 routes 透传）。
-  // 同码跨端点语义略有差异（如 not_found 兼指 session/Run），en 取通用表述，zh 保主场景原文。
   "api.error.notFound": "session 不存在",
   "api.error.forbidden": "无权访问此 Run",
   "api.error.activeAnalysis": "已有 Analysis 正在进行",
@@ -714,13 +670,10 @@ export const task6Zh = {
   "api.error.missingSnapshot": "分析输入快照不存在，请重新提交分析",
   "api.error.uploadStateLost": "分析输入状态已失效，请重新提交",
   "api.error.inputSetupFailed": "无法建立分析输入快照",
-  // error.v1 存储型既有码（session.error.message 消费点本波不改；键先就位供下一波按码映射）。
   "api.error.sourceUnavailable": "分析输入源已不可用或已变更，请重新提交分析。",
   "api.error.analysisFailed": "分析失败，请重试；若持续失败请联系维护者。",
   "api.error.staleLeaseExhausted": "分析中断且重试次数已用尽，请重新提交或点击重试。",
   "api.error.legacyError": "分析失败，请重试；若持续失败请联系维护者。",
-  // Coach 错误分层（点点 2026-10-06 拍板矩阵）：sidecar classifyCoachFailureCode
-  // 的稳定 code → 用户文案；行为引导按钮随 code 绑在错误卡上（CoachPanel）。
   "api.error.networkTransient": "网络波动（可能与本机 VPN/代理切换有关），已自动重试仍未成功，可点「重试」再试一次。",
   "api.error.serviceOverloaded": "服务繁忙（当前使用人数较多），已自动重试仍未成功，请稍后再试。",
   "api.error.quotaExhausted": "本期额度已用完。可在账号中心购买加油包（永不过期）或续期订阅。",
@@ -728,12 +681,9 @@ export const task6Zh = {
   "api.error.providerInsufficientBalance": "模型服务商返回余额不足：请前往该服务商的开放平台为你的 API key 充值后重试（设置 → 模型服务 可查看当前使用的是哪个服务商）。",
   "api.error.localStorageBusy": "会话记录文件正被其他程序占用（常见于同步盘或杀毒软件扫描），已自动重试仍未成功。可点「重试」再试一次，或将数据目录加入占用程序的白名单。",
   "api.error.modelProtocolUnsupported": "所选模型不支持当前请求格式（模型协议已更新）。请更换模型，或更新应用后重试。",
-  // 流损坏分层：corruptedStream=sidecar 管流内熔断/自动恢复仍失败的错误卡；
-  // invalidEncoding=sendText 出站 FFFD 拦截（输入法故障）的 notify 提示。
   "api.error.corruptedStream": "回复输出异常，已尝试自动恢复；请重新提问",
   "api.error.invalidEncoding": "输入内容包含异常字符（疑似输入法故障），请重新输入",
 
-  // ── SettingsWorkspace.tsx —— 性能屏（录像编码路径只读展示）─────────────
   "settings.nav.performance": "性能",
   "settings.performance.note": "自动录像当前使用的编码路径。",
   "settings.performance.encoderPathLabel": "录像编码路径",

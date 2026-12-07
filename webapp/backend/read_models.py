@@ -22,8 +22,6 @@ ANALYSIS_DATA_SCHEMA_VERSION = "frontend_analysis_data.v1"
 ANALYSIS_FAMILY_DATA_SCHEMA_VERSION = "frontend_analysis_family_data.v1"
 CURRENT_TRAINING_SCHEMA_VERSION = "current_training.v1"
 
-# Registry entries and stored plan revisions are immutable. Localize only the
-# reviewed public projection, keyed by the stable knowledge and scenario refs.
 _CURRENT_TRAINING_ZH_CN = {
     "knowledge:static.flicking-terminal-control@3": {
         "scenario_profile_ref": "scenario:static.1wall_6targets_small@1",
@@ -88,8 +86,6 @@ _CURRENT_TRAINING_ZH_CN = {
     },
 }
 
-# B3 i18n：训练卡 en-US 平行目录。同一 knowledge_ref 键集（测试锁定），
-# 只翻译已审核公开投影的展示文案；scenario_profile_ref 稳定 ref 不动。
 _CURRENT_TRAINING_EN_US = {
     "knowledge:static.flicking-terminal-control@3": {
         "scenario_profile_ref": "scenario:static.1wall_6targets_small@1",
@@ -280,8 +276,6 @@ def _safe_presentation_timestamp(value: object) -> str | None:
     return value
 
 
-# B3 i18n：Run/Analysis 记录 presentation_label 兜底文案双目录（模板与占位
-# 顺序两侧一致；scenario/时间戳本身是数据不翻）。
 _PRESENTATION_LABEL_TEXTS = {
     "zh-CN": {
         "unnamed_scenario": "未命名场景",
@@ -289,7 +283,6 @@ _PRESENTATION_LABEL_TEXTS = {
         "analysis_pending": "分析尚未完成",
         "template": "{scenario} | 训练：{training} | 分析：{analysis}",
     },
-    # en 侧与前端字典逐字对齐（analysis.record.* / analysis.scenario.unnamed）。
     "en-US": {
         "unnamed_scenario": "Unnamed scenario",
         "training_unknown": "training time unknown",
@@ -871,6 +864,22 @@ def _source_state(native_status: Mapping[str, object] | None, source: str) -> st
     return value.get("state") if isinstance(value, Mapping) else None
 
 
+def video_decode_preroll_ms(job: dict) -> float | None:
+    """Extract the capture receipt decode preroll in ms, if the job carries it."""
+    receipt = job.get("video_receipt")
+    replay = receipt.get("replay") if isinstance(receipt, Mapping) else None
+    preroll_100ns = (
+        replay.get("decodePreroll100ns") if isinstance(replay, Mapping) else None
+    )
+    if (
+        isinstance(preroll_100ns, bool)
+        or not isinstance(preroll_100ns, int)
+        or preroll_100ns < 0
+    ):
+        return None
+    return preroll_100ns / 10_000.0
+
+
 def build_capture_status_v1(
     *,
     native_status: Mapping[str, object] | None = None,
@@ -1315,7 +1324,6 @@ def _coach_payload_items(plan_payload: Mapping[str, object] | None) -> list[dict
             "practice_condition": _entry_text(raw_entry, "what", "when"),
             "cue": _entry_text(raw_entry, "cue", "acceptance", "forbidden"),
             "dose_guardrail": _entry_text(raw_entry, "dose"),
-            # 投影层复测字段名是 review_date；Coach 契约里叫 retest。
             "review_date": _entry_text(raw_entry, "retest"),
         })
     return result
@@ -1355,16 +1363,11 @@ def build_current_training_v1(
     projected = []
     for item in ordered_items[:3]:
         reviewed_name, launch_ref = _reviewed_scenario(item.get("scenario_profile_ref"))
-        # Coach 生成计划的 item 没有 scenario_profile_ref，只有口语化的
-        # name（plan-builder 自然语言契约）；此时仍要给出可读的
-        # display_name，但可启动性只认 reviewed 场景 ref（不可据此开 KovaaK）。
         display_name = reviewed_name or _safe_current_training_text(item.get("name"))
         projected.append({
             "display_name": display_name,
             "scenario_profile_ref": launch_ref,
             "scenario_availability": "available" if reviewed_name is not None else "unavailable",
-            # Tri-state local install match: True/False when the local scenario
-            # list is readable, None when it cannot be detected (no install).
             "local_match": _local_scenario_match(reviewed_name),
             "status": item["status"],
             "practice_condition": _current_training_text(item, "practice_condition", locale),

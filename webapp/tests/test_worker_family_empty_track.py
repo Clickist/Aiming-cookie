@@ -67,7 +67,6 @@ def _snapshot(aim_family: str) -> dict:
         "canonical_time_window": _window(),
         "scenario_resolution": _resolution(aim_family),
         "sources": {},
-        # raw input trace 源（字节读取在用例里 patch）。
         "trace": {
             "artifact_ref": "run:42:trace",
             "path": "/db-private/runs/42/trace.bin",
@@ -85,7 +84,6 @@ def _crosshair(step_ms: int = 50) -> list[dict]:
 
 
 def _sample(time_ms: int, x: float = 960.0, y: float = 540.0) -> dict:
-    # 默认与固定准星 (960, 540) 重合：几何关联要求准星在目标圆内。
     return {
         "canonical_time_ms": time_ms,
         "x": x,
@@ -113,7 +111,6 @@ def _spy_real_analyzer(module, name, captured: list):
     return patch.object(module, name, wrapper)
 
 
-# ---- dynamic_clicking（适配层）----
 
 
 def _dynamic_visual(local_targets: dict[str, list[dict]]) -> dict:
@@ -177,7 +174,7 @@ def test_dynamic_skips_empty_track_and_produces_metric_records():
     from kovaak_tracker import dynamic_clicking_analysis
 
     visual = _dynamic_visual({
-        "1": [],  # 窗外生命期：producer 声明 tid 但局内窗 0 样本
+        "1": [],
         "2": [_sample(time_ms) for time_ms in range(0, 1001, 50)],
     })
     captured: list = []
@@ -197,15 +194,12 @@ def test_dynamic_skips_empty_track_and_produces_metric_records():
         ))
         result = worker_family_analysis.run_dynamic_clicking_analysis(job, visual)
 
-    # 空轨道被跳过，只有正常轨道进入 payload。
     assert [track["track_ref"] for track in captured[0]["target_tracks"]] == [
         f"{ANALYSIS_REF}:target-track:2",
     ]
-    # 分析器跑完（未因空轨道 raise）并产出 4 条 metric record。
     assert result["analysis_version"] == "dynamic_clicking.v1"
     assert set(result["metrics"]) == _DYNAMIC_METRIC_KEYS
     assert len(result["evidence_extension"]["metric_records"]) == 4
-    # 窗内点击 + 唯一正常轨道 → 归一化点击误差按语义可出。
     error_metric = result["metrics"]["dynamic_clicking.normalized_click_error"]
     assert error_metric["availability"] == "available"
 
@@ -224,7 +218,6 @@ def test_dynamic_all_tracks_empty_still_produces_outcome_class_result():
     )
 
 
-# ---- continuous_tracking（适配层）----
 
 
 def _tracking_visual(local_targets: dict[str, list[dict]]) -> dict:
@@ -272,7 +265,7 @@ def test_tracking_skips_empty_track_and_analyzes_surviving_track():
 
     job = {"id": ANALYSIS_ID, "input_snapshot": _snapshot("continuous_tracking")}
     visual = _tracking_visual({
-        "1": [],  # 窗外生命期空轨道
+        "1": [],
         "2": [_sample(time_ms) for time_ms in range(0, 1001, 4)],
     })
     captured: list = []
@@ -288,7 +281,6 @@ def test_tracking_skips_empty_track_and_analyzes_surviving_track():
     assert result["schema_version"] == "continuous_tracking_analysis.v1"
 
 
-# ---- worker 分支（端到端受控降级）----
 
 
 def _telemetry_visual_with_empty_track(job: dict) -> dict:
@@ -324,7 +316,6 @@ def _telemetry_visual_with_empty_track(job: dict) -> dict:
                 {"canonical_time_ms": time_ms, "x": 960.0, "y": 540.0, "confidence": 1.0}
                 for time_ms in range(1000, 2001, 50)
             ],
-            # 窗外生命期：producer 声明 tid，但局内 canonical 窗 0 样本。
             "target.0.position": [],
         },
         "track_summaries": [
@@ -345,7 +336,7 @@ async def test_tracking_empty_producer_tracks_degrade_to_outcome_only():
         telemetry_builder=_telemetry_visual_with_empty_track,
     )
 
-    mocks["cv_pipeline"].assert_not_called()
+    mocks["spawn"].assert_not_called()
     result = mocks["result"]
     assert result["analysis_version"] == "scenario_outcome_only.v1"
     assert result["deterministic"]["support_status"] == "outcome_only"
