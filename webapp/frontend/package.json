@@ -1,6 +1,6 @@
 {
   "name": "aiming-cookie-frontend",
-  "version": "1.4.21",
+  "version": "1.4.22",
   "private": true,
   "scripts": {
     "predev": "node scripts/sync-changelog.mjs",

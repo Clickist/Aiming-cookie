@@ -1,6 +1,42 @@
 {
   "versions": [
     {
+      "version": "1.4.22",
+      "date": "2026-12-07",
+      "items": [
+        {
+          "type": "new",
+          "zh": "轻量分析运行时体积缩小近 60%，对局分析和遥测轮询更快。",
+          "en": "The analysis runtime is nearly 60% smaller. Run analysis and telemetry polling are faster."
+        },
+        {
+          "type": "fix",
+          "zh": "修复 KovaaK's 3.9.15 遥测采集，游戏重启后可自动恢复采集。",
+          "en": "Fixed telemetry capture for KovaaK's 3.9.15. Capture now reconnects after the game restarts."
+        },
+        {
+          "type": "fix",
+          "zh": "修复窗口模式录屏的画面尺寸，录制中切换全屏也能保持正确比例。",
+          "en": "Fixed recording dimensions in windowed mode and preserved the aspect ratio when switching to fullscreen mid-recording."
+        },
+        {
+          "type": "new",
+          "zh": "Coach 在需要代理连接时可使用 Windows 系统代理，回环请求仍走本机。",
+          "en": "Coach can use the Windows system proxy when needed. Loopback requests stay local."
+        },
+        {
+          "type": "fix",
+          "zh": "修正高仰角目标的 3D 投影，并提高对局切窗和边界采样的精度。",
+          "en": "Corrected 3D projection for targets at steep angles and improved sampling accuracy at round boundaries."
+        },
+        {
+          "type": "imp",
+          "zh": "优化历史记录浏览和 Coach 会话切换，连接状态与回复进度更清楚。",
+          "en": "Improved history navigation and Coach session switching, with clearer connection status and reply progress."
+        }
+      ]
+    },
+    {
       "version": "1.4.21",
       "date": "2026-11-02",
       "items": [
