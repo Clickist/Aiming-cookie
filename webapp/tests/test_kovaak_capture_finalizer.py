@@ -638,6 +638,97 @@ async def test_stats_first_fixed_timer_exports_the_full_window_before_performanc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [
+    "success", "retained_after_exit", "expired", "export_failed", "bad_mp4", "raw_gap", "performance_first",
+])
+async def test_refresh_only_publishes_a_verified_pair(tmp_path, monkeypatch, outcome):
+    from webapp.backend import config, kovaak_capture_finalizer
+
+    monkeypatch.setattr(config, "DATA_ROOT", tmp_path / "data")
+    start = int(time.time() * 1000) - 60_000
+    _configure_parsers(monkeypatch, start_epoch_ms=start, stats_event_times=(59.406,))
+    monkeypatch.setattr(kovaak_run_store, "_csv_only_scenario_timer", lambda _: None)
+    stats = tmp_path / "Scenario Stats.csv"
+    perf = tmp_path / "Scenario Performance.perf"
+    stats.write_bytes(b"stats")
+    perf.write_bytes(b"performance")
+    parsed = kovaak_run_store.parse_stats_csv(stats)
+    parsed.summary["Challenge Start"] = datetime.fromtimestamp(start / 1000).strftime("%H:%M:%S.%f")
+    stem = f"Scenario - Challenge - {datetime.fromtimestamp((start + 60_000) / 1000):%Y.%m.%d-%H.%M.%S}"
+    stats_only = KovaaKFileDiscovery(stem=stem, stats_path=stats)
+    perf_only = KovaaKFileDiscovery(stem=stem, performance_path=perf)
+    raw = tmp_path / "raw.bin"
+    points = [
+        {"timestamp_ms": start + delta, "dx": 1, "dy": 1, "buttons": 0}
+        for delta in (100, 59_800)
+    ]
+    kovaak_run_store.write_mouse_snapshot(raw, points)
+    client = FakeNativeCaptureClient(config.DATA_ROOT)
+    finalizer = _finalizer(tmp_path, client, raw_snapshot=raw)
+    if outcome == "performance_first":
+        with pytest.raises(NonRetryableIngestionError, match="waiting_for_sources"):
+            await finalizer.finalize(perf_only)
+        assert not client.export_calls
+        run = await finalizer.finalize(stats_only)
+    else:
+        old = await finalizer.finalize(stats_only)
+        assert old["video_receipt"]["endEpochMs"] == start + 59_406
+        old_video, old_trace = Path(old["video_path"]), Path(old["mouse_trace_path"])
+        old_files = [old_video, old_video.with_suffix(".receipt.json"), old_trace]
+        old_bytes = [path.read_bytes() for path in old_files]
+        if outcome in {"expired", "retained_after_exit"}:
+            if outcome == "expired":
+                client.phase = "waiting_for_kovaak"
+                client.capture_session_id = None
+            else:
+                client.phase = "finalizing"
+            monkeypatch.setattr(kovaak_capture_finalizer, "time", SimpleNamespace(
+                time=lambda: start / 1000 + 86_400, monotonic=time.monotonic,
+            ))
+        elif outcome == "export_failed":
+            client.terminal_code = "capture_coverage_gap"
+        elif outcome == "raw_gap":
+            client.raw_snapshot_covered_through_epoch_ms = start + 59_406
+        elif outcome == "bad_mp4":
+            export = client.export_replay
+
+            def corrupt_export(**request):
+                response = export(**request)
+                (old_video.parent / f"video-{request['request_id']}.mp4").write_bytes(b"truncated")
+                return response
+
+            monkeypatch.setattr(client, "export_replay", corrupt_export)
+        run = await finalizer.finalize(perf_only)
+        assert [path.read_bytes() for path in old_files] == old_bytes
+        assert len(client.export_calls) == (1 if outcome == "expired" else 2)
+        if outcome in {"success", "retained_after_exit"}:
+            assert Path(run["video_path"]) != old_video
+            assert Path(run["mouse_trace_path"]) != old_trace
+        else:
+            for key in ("video_path", "video_summary", "video_receipt", "mouse_trace_path"):
+                assert run[key] == old[key]
+
+    assert (run["window_start_epoch_ms"], run["window_end_epoch_ms"]) == (start, start + 60_000)
+    public = kovaak_run_store.public_kovaak_run(run)
+    assert public["video_artifact_ref"] and public["trace_artifact_ref"]
+    assert public["video_error"] is None
+    assert public["trace_quality"]["availability"] == "available"
+    if outcome in {"performance_first", "success", "retained_after_exit"}:
+        assert run["video_receipt"]["endEpochMs"] == start + 60_000
+        assert "video_window_partial" not in public["limitations"]
+        assert kovaak_run_store.read_mouse_snapshot(run["mouse_trace_path"]) == points
+        await finalizer.finalize(perf_only)
+        assert len(client.export_calls) == (1 if outcome == "performance_first" else 2)
+    else:
+        assert "video_window_partial" in public["limitations"]
+        snapshot = await kovaak_run_store.build_analysis_input_snapshot(run["id"], "u1")
+        assert snapshot["sources"]["video"]["path"] == run["video_path"]
+        assert snapshot["trace"]["availability"] == "available"
+        Path(run["video_path"]).rename(tmp_path / "missing.mp4")
+        assert not kovaak_run_store.public_kovaak_run(run)["video_artifact_ref"]
+
+
+@pytest.mark.asyncio
 async def test_pause_fails_closed_before_native_export(tmp_path: Path, monkeypatch) -> None:
     _configure_parsers(monkeypatch, pause_count="1")
     stats = tmp_path / "Scenario Stats.csv"

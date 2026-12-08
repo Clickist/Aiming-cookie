@@ -58,13 +58,14 @@ export const TRACE_ERROR_KEYS: Record<string, MessageKey> = {
 export interface CaptureRunEventInput {
   scenario?: string | null;
   video_attached?: boolean | null;
+  video_window_partial?: boolean;
   raw_attached?: boolean | null;
   video_error?: string | null;
   trace_error?: string | null;
   finalization_state?: string | null;
 }
 
-export type CaptureEvidenceStatus = "attached" | "pending" | "not_recorded" | "missing";
+export type CaptureEvidenceStatus = "attached" | "partial" | "pending" | "not_recorded" | "missing";
 
 export interface CaptureRunEventDescription {
   scenario: string;
@@ -95,6 +96,9 @@ export function summarizeCaptureRunStatus(
   videoStatus: CaptureEvidenceStatus,
   traceStatus: CaptureEvidenceStatus,
 ): { word: string; tone: CaptureRunStatusTone } {
+  if (videoStatus === "partial") {
+    return { word: t("capture.evidence.videoRecorded"), tone: "ready" };
+  }
   if (videoStatus === "pending" || traceStatus === "pending") {
     return { word: t("capture.status.organizing"), tone: "working" };
   }
@@ -113,8 +117,8 @@ export function describeCaptureRunEvent(run: CaptureRunEventInput): CaptureRunEv
   let videoStatus: CaptureEvidenceStatus;
   let videoLabel: string;
   if (run.video_attached) {
-    videoStatus = "attached";
-    videoLabel = t("capture.evidence.videoRecorded");
+    videoStatus = run.video_window_partial ? "partial" : "attached";
+    videoLabel = t(run.video_window_partial ? "capture.evidence.videoPartial" : "capture.evidence.videoRecorded");
   } else if (run.video_error && !CAPTURE_PENDING_VIDEO_ERRORS.has(run.video_error)) {
     videoStatus = "not_recorded";
     videoLabel = t("capture.evidence.videoMissingDetail", { detail: videoErrorCodeLabel(run.video_error) });

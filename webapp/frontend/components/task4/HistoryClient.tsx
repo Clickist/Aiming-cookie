@@ -106,6 +106,7 @@ const LIMITATION_AVAILABILITY_KEYS: Record<string, MessageKey> = {
 };
 
 function limitationLabel(limitation: string): string {
+  if (limitation === "video_window_partial") return t("capture.evidence.videoPartial");
   if (limitation === "canonical_window_missing") return t("history.limitation.canonicalWindowMissing");
   const separator = limitation.lastIndexOf("_");
   if (separator <= 0) return limitation;

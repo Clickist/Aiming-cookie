@@ -178,6 +178,24 @@ def test_frozen_canonical_window_overrides_drifting_performance_anchor():
     assert [item["timestamp_ms"] for item in aligned["points"]] == [1_000, 1_100]
 
 
+@pytest.mark.parametrize(("points", "status", "coverage"), [
+    (None, "unavailable", None),
+    ([point(2_000, 1, 1)], "failed", 0.0),
+    ([{"timestamp_ms": "invalid"}], "failed", 0.0),
+])
+def test_missing_or_unusable_raw_keeps_target_bounds_without_claiming_coverage(points, status, coverage):
+    window = {
+        "schema_version": "canonical_time_window.v1", "duration_ms": 200,
+        "start_ms": 1_000, "end_ms": 1_200, "start_source": "stats", "end_source": "timer_profile",
+    }
+    result = analyze_native_flicking(points, None, canonical_window=window)
+    alignment = result["evidence"]["alignment"]
+    assert (alignment["challenge_start_epoch_ms"], alignment["challenge_end_epoch_ms"]) == (1_000, 1_200)
+    assert alignment["status"] == status and alignment["coverage_ratio"] == coverage
+    assert result["status"] == "unavailable" and not result["deterministic"]["metrics"]
+    assert not result["deterministic"]["trajectory"]["points"]
+
+
 def test_stats_only_run_aligns_via_frozen_window_without_performance():
     frozen_window = {
         "schema_version": "canonical_time_window.v1",

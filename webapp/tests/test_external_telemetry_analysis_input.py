@@ -412,6 +412,26 @@ async def test_create_analysis_stays_fail_closed_without_telemetry(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+async def test_attached_receipt_requires_same_owner_and_overlap_on_either_edge(tmp_path):
+    run, *_ = await _complete_multimodal_run(tmp_path, user_id="u1", source_key="edges")
+    await _attach_run_video(run)
+    run = await kovaak_run_store.get_kovaak_run(run["id"], "u1")
+    # The validated MP4 spans [1000, 2000).
+    for left, right, expected in (
+        (800, 2_000, "partial"), (1_000, 2_200, "partial"), (1_100, 1_900, "covering"),
+        (2_000, 3_000, "disjoint"), (0, 1_000, "disjoint"),
+    ):
+        shifted = {**run, "window_start_epoch_ms": left, "window_end_epoch_ms": right}
+        assert kovaak_run_store.capture_window_relation(shifted) == expected
+        dto = kovaak_run_store.public_kovaak_run(shifted)
+        assert bool(dto["video_artifact_ref"]) == (expected != "disjoint")
+        assert ("video_window_partial" in dto["limitations"]) == (expected == "partial")
+    for change in ({"runId": run["id"] + 1}, {"captureSessionId": "other-session"}, {"endEpochMs": None}):
+        invalid = {**run, "video_receipt": {**run["video_receipt"], **change}}
+        assert not kovaak_run_store.public_kovaak_run(invalid)["video_artifact_ref"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("explicit_managed_source", [False, True])
 async def test_new_analysis_excludes_run_sources_with_mismatched_capture_window(
     tmp_path: Path, monkeypatch, explicit_managed_source: bool,
@@ -435,16 +455,16 @@ async def test_new_analysis_excludes_run_sources_with_mismatched_capture_window(
         "u1",
         state="resolved",
         summary={
-            "start_ms": 1_000,
-            "end_ms": 61_000,
+            "start_ms": 2_000,
+            "end_ms": 62_000,
             "duration_ms": 60_000,
             "start_source": "test_start",
             "end_source": "timer_profile",
             "timebase_version": "time_alignment.v2",
             "warnings": [],
         },
-        start_epoch_ms=1_000,
-        end_epoch_ms=61_000,
+        start_epoch_ms=2_000,
+        end_epoch_ms=62_000,
     )
     def pair(external_run_id: str, t_end: float):
         _write_paired_external_run(
@@ -454,7 +474,7 @@ async def test_new_analysis_excludes_run_sources_with_mismatched_capture_window(
             imported_at="2026-09-01T00:00:00Z",
             t_start=0.0,
             t_end=t_end,
-            epoch_start_est=1.0,
+            epoch_start_est=2.0,
         )
 
     pair("ext-short-window", 13.0663)
@@ -500,7 +520,7 @@ async def test_new_analysis_excludes_run_sources_with_mismatched_capture_window(
 
     persisted = await kovaak_run_store.get_kovaak_run(run["id"], "u1")
     assert persisted is not None
-    assert persisted["window_end_epoch_ms"] == 61_000
+    assert persisted["window_end_epoch_ms"] == 62_000
     assert persisted["video_state"] == "attached"
     assert persisted["video_receipt"] == stale_receipt
     assert Path(persisted["video_path"]).read_bytes() == video_bytes
@@ -536,11 +556,13 @@ async def test_create_analysis_input_native_links_run_video_for_replay(tmp_path:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("mode", "fault"), [
     ("input_native", "healthy-retry"),
+    ("input_native", "partial-window"),
     ("input_native", "create-link"),
     ("input_native", "route-invalid"),
     ("input_native", "retry-copy"),
     ("input_native", "worker-unmanaged"),
     ("telemetry_multimodal", "healthy"),
+    ("telemetry_multimodal", "rejected-alignment"),
     ("telemetry_multimodal", "worker-missing"),
     ("telemetry_multimodal", "worker-replaced"),
     ("telemetry_multimodal", "worker-late"),
@@ -574,7 +596,9 @@ async def test_replay_faults_preserve_analysis_and_coach_evidence(
         from webapp.tests.test_worker_telemetry import _write_frozen_external_run
 
         trace.unlink()
-        external_id = _write_frozen_external_run(file_store._data_root()).name
+        external_id = _write_frozen_external_run(
+            file_store._data_root(), alignment_accepted=fault != "rejected-alignment",
+        ).name
         meta = store.load_meta(external_id)
         meta["user_id"] = owner
         meta["pairing"]["matched_run_ids"] = [run["id"]]
@@ -588,6 +612,11 @@ async def test_replay_faults_preserve_analysis_and_coach_evidence(
     clip = (fixtures / "high-level-1w6ts.mp4").read_bytes()
     if fault != "route-invalid":
         await _attach_run_video(run, contents=clip)
+    if fault == "partial-window":
+        await kovaak_run_store.set_run_alignment(
+            run["id"], owner, state="resolved", start_epoch_ms=1_000, end_epoch_ms=2_594,
+            summary={**run["alignment_summary"], "end_ms": 2_594, "duration_ms": 1_594},
+        )
 
     def file_fault(*_args):
         raise PermissionError("injected replay filesystem failure")
@@ -662,12 +691,17 @@ async def test_replay_faults_preserve_analysis_and_coach_evidence(
         assert completed["error"]["code"] == "source_unavailable"
         return
     assert completed["status"] == "done", caplog.text
-    playable = fault in {"healthy", "healthy-retry"}
+    playable = fault in {"healthy", "healthy-retry", "partial-window", "rejected-alignment"}
     replay_status = "available" if playable else "unavailable"
     result = completed["result"]
     assert result["evidence"]["availability"]["mp4"] == replay_status
     assert result["evidence"]["sources"]["mp4"]["role"] == "visual_replay_only"
-    if mode == "telemetry_multimodal":
+    if fault == "rejected-alignment":
+        assert {"code": "external_telemetry_unavailable:telemetry_alignment_not_accepted"} in result["warnings"]
+        alignment = result["evidence"]["alignment"]
+        assert alignment["status"] == "unavailable" and alignment["coverage_ratio"] is None
+        assert (alignment["challenge_start_epoch_ms"], alignment["challenge_end_epoch_ms"]) == (1_000, 2_000)
+    elif mode == "telemetry_multimodal":
         visual = result["deterministic"]["visual_validation"]
         assert visual["producer_version"] == "telemetry_signals.v1"
         assert "mouse_trajectory_from_external_telemetry" in result["deterministic"]["limitations"]
@@ -677,7 +711,7 @@ async def test_replay_faults_preserve_analysis_and_coach_evidence(
     assert overview["status"] == "done"
     assert overview["evidence_availability"]["sources"]["mp4"] == replay_status
     assert overview["evidence_availability"]["sources"]["stats"] == "available"
-    assert overview["metrics_summary"]
+    assert bool(overview["metrics_summary"]) == (fault != "rejected-alignment")
     if not playable:
         reason = "upload.video.path_invalid" if fault == "route-invalid" else "video_unavailable"
         assert overview["video_evidence"]["reason"] == reason

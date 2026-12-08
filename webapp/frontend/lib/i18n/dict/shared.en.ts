@@ -40,6 +40,7 @@ export const sharedEn = {
   "capture.traceError.waitingSnapshot": "Waiting for the input trace to be organized",
   "capture.attachError.openProcessDenied": "Couldn't read game data: don't run KovaaK as administrator; if it still fails, add Aiming Cookie to your antivirus allowlist and restart capture",
   "capture.evidence.videoRecorded": "Recorded",
+  "capture.evidence.videoPartial": "Playable recording covering part of this run",
   "capture.evidence.traceRecorded": "Captured",
   "capture.evidence.organizing": "Organizing",
   "capture.evidence.videoMissing": "Not recorded",

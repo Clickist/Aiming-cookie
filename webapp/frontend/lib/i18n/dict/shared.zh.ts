@@ -39,6 +39,7 @@ export const sharedZh = {
   "capture.traceError.waitingSnapshot": "正在等待输入轨迹整理",
   "capture.attachError.openProcessDenied": "无法读取游戏数据：请勿以管理员身份运行 KovaaK；若仍失败，请将 Aiming Cookie 加入杀毒软件白名单后重启采集",
   "capture.evidence.videoRecorded": "已录制",
+  "capture.evidence.videoPartial": "录像可播放，覆盖本局的部分时段",
   "capture.evidence.traceRecorded": "已记录",
   "capture.evidence.organizing": "整理中",
   "capture.evidence.videoMissing": "未录制",

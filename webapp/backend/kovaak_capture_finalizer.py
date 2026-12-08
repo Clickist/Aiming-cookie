@@ -299,6 +299,8 @@ class KovaaKCaptureFinalizer:
                 raise NonRetryableIngestionError("waiting_for_sources", code="waiting_for_sources")
             if state == "finalized" and existing.get("video_state") in {"attached", "unavailable"}:
                 if existing.get("trace_state") == "attached":
+                    if self._needs_capture_refresh(existing):
+                        return await self._refresh_capture(existing)
                     return existing
                 if (existing.get("finalization_error") == "video_replay_expired"
                         and not _raw_snapshot_within_retention(existing, int(time.time() * 1000))):
@@ -395,6 +397,8 @@ class KovaaKCaptureFinalizer:
                     "telemetry run cut dispatch failed run=%s", run["id"],
                 )
 
+        if self._needs_capture_refresh(run):
+            return await self._refresh_capture(run)
         if (
             run.get("video_state") == "attached"
             and run.get("trace_state") == "attached"
@@ -526,18 +530,7 @@ class KovaaKCaptureFinalizer:
 
         export_started = time.monotonic()
         try:
-            response = await asyncio.to_thread(
-                self._native_client.export_replay,
-                request_id=request_id,
-                run_id=run["id"],
-                capture_session_id=capture_session_id,
-                start_epoch_ms=start_epoch_ms,
-                end_epoch_ms=end_epoch_ms,
-            )
-            if response.get("requestDigest") != request_digest:
-                raise NativeCaptureProtocolError(
-                    "capture_control_response_schema_invalid"
-                )
+            await self._export_replay(run, request_id, request_digest)
         except NativeCaptureRetryableError as error:
             await kovaak_run_store.set_run_finalization_state(
                 run["id"], self._user_id, "retryable", error.code,
@@ -580,6 +573,51 @@ class KovaaKCaptureFinalizer:
         ) or run
         timings["attach"] = (time.monotonic() - attach_started) * 1000.0
         return await self._finish_or_retry_trace(run, trace_pending, None)
+
+    async def _export_replay(self, run: dict, request_id: str, digest: str) -> None:
+        response = await asyncio.to_thread(
+            self._native_client.export_replay,
+            request_id=request_id,
+            run_id=run["id"],
+            capture_session_id=run["capture_session_id"],
+            start_epoch_ms=run["window_start_epoch_ms"],
+            end_epoch_ms=run["window_end_epoch_ms"],
+        )
+        if response.get("requestDigest") != digest:
+            raise NativeCaptureProtocolError("capture_control_response_schema_invalid")
+
+    @staticmethod
+    def _needs_capture_refresh(run: dict) -> bool:
+        return (
+            run.get("video_state") == "attached"
+            and run.get("trace_error") != "removed_by_user"
+            and kovaak_run_store.capture_window_relation(run) in {"partial", "covering", "disjoint"}
+        )
+
+    async def _refresh_capture(self, run: dict) -> dict:
+        # Keep the published pair readable throughout the export. Native replay
+        # checks actual packet coverage (including gaps) for the requested window.
+        if self._native_client is None:
+            return run
+        session = run["capture_session_id"]
+        try:
+            status = await asyncio.to_thread(self._native_client.status)
+            active = {"capturing", "finalizing"}
+            if (
+                status.get("captureSessionId") != session or status.get("phase") not in active
+                or status["video"]["state"] not in active or status["raw"]["state"] not in active
+            ):
+                return run
+            request_id, digest = _request_identity(run)
+            await self._export_replay(run, request_id, digest)
+            raw_receipt = await asyncio.to_thread(self._native_client.flush_raw_snapshot, session)
+            return await kovaak_run_store.replace_run_capture(
+                run, self._data_root, request_id, digest,
+                self._raw_input_snapshot_path, raw_receipt,
+            )
+        except (NativeCaptureRetryableError, NativeCaptureTerminalError, OSError, ValueError) as error:
+            log.warning("capture refresh retained previous export run=%s reason=%s", run["id"], error)
+            return run
 
     @staticmethod
     def _merge_discovery(discovery: KovaaKFileDiscovery, existing: dict | None) -> KovaaKFileDiscovery:
@@ -625,6 +663,10 @@ class KovaaKCaptureFinalizer:
 
         解析前后两个调用点共用：解析前调用可以整轮跳过 CSV 解析/哈希。
         """
+        if self._needs_capture_refresh(run):
+            run = await self._refresh_capture(run)
+            if run.get("trace_state") == "attached":
+                return run
         trace_pending: RetryableIngestionError | None = None
         if run.get("trace_state") != "attached":
             healed = await kovaak_run_store.reattach_mouse_trace_from_disk(

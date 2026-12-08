@@ -157,6 +157,12 @@ test("blank scenario falls back to the dictionary unknown-scenario word", () => 
   assert.equal(described.scenario, translate("zh-CN", "capture.evidence.unknownScenario"));
 });
 
+test("a partial recording stays playable in the recent runs list", () => {
+  const event = describeCaptureRunEvent({ video_attached: true, video_window_partial: true, raw_attached: true });
+  assert.equal(event.videoLabel, "录像可播放，覆盖本局的部分时段");
+  assert.deepEqual(summarizeCaptureRunStatus(event.videoStatus, event.traceStatus), { word: "已录制", tone: "ready" });
+});
+
 test("row status merges on the structured status enum, not display words (i18n 批 1 解耦)", () => {
   assert.deepEqual(summarizeCaptureRunStatus("pending", "attached"), { word: translate("zh-CN", "capture.status.organizing"), tone: "working" });
   assert.deepEqual(summarizeCaptureRunStatus("attached", "pending"), { word: translate("zh-CN", "capture.status.organizing"), tone: "working" });

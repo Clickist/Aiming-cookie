@@ -79,7 +79,7 @@ def align_points_to_challenge(
     The result has one of ``aligned``, ``partial``, ``failed``, or ``unavailable``.
     """
     if points is None:
-        return _alignment_result("unavailable", None, (), "raw_input_missing")
+        return _alignment_result("unavailable", None, (), "raw_input_missing", canonical_window)
 
     trajectory = points if _trajectory_is_derived else derive_trajectory(points)
     context = (
@@ -94,7 +94,7 @@ def align_points_to_challenge(
     duration_ms = end_ms - start_ms
     inside = tuple(item for item in trajectory if start_ms <= item["timestamp_ms"] < end_ms)
     if not inside:
-        return _alignment_result("failed", 0.0, (), "trace_outside_challenge_window")
+        return _alignment_result("failed", 0.0, (), "trace_outside_challenge_window", canonical_window)
 
     first_raw = trajectory[0]["timestamp_ms"]
     last_raw = trajectory[-1]["timestamp_ms"]
@@ -153,7 +153,7 @@ def analyze_native_flicking(
         }
 
     if points is None:
-        alignment = _alignment_result("unavailable", None, (), "raw_input_missing")
+        alignment = _alignment_result("unavailable", None, (), "raw_input_missing", canonical_window)
         sources["raw_input"]["alignment"] = "unavailable"
         sources["performance"]["alignment"] = "unavailable"
         return _unavailable_result(sources, alignment, "raw_input_missing")
@@ -162,7 +162,7 @@ def analyze_native_flicking(
         trajectory = derive_trajectory(points)
     except NativeFlickingAnalysisError as exc:
         sources["raw_input"] = _source("raw_input", "kinematics", "invalid")
-        alignment = _alignment_result("failed", 0.0, (), "raw_input_invalid")
+        alignment = _alignment_result("failed", 0.0, (), "raw_input_invalid", canonical_window)
         sources["raw_input"]["warnings"] = [str(exc)]
         sources["raw_input"]["alignment"] = "failed"
         sources["performance"]["alignment"] = "unavailable"
@@ -179,7 +179,7 @@ def analyze_native_flicking(
     if alignment["status"] == "unavailable":
         return _unavailable_result(sources, alignment, "performance_anchor_missing", trajectory)
     if alignment["status"] == "failed":
-        return _unavailable_result(sources, alignment, "trace_outside_challenge_window", trajectory)
+        return _unavailable_result(sources, alignment, "trace_outside_challenge_window")
 
     aligned_points = alignment["points"]
     metrics = _kinematic_metrics(aligned_points, alignment["coverage_ratio"])
@@ -1245,11 +1245,20 @@ def _alignment_result(
     coverage_ratio: float | None,
     points: tuple[dict[str, int], ...],
     warning: str,
+    canonical_window: Mapping[str, Any] | Any | None = None,
 ) -> dict[str, Any]:
+    # These are the requested challenge bounds. Observed coverage and status
+    # remain failed/unavailable even when the target window is known.
+    target = _canonical_window_context(canonical_window)
     return {
+        **({
+            "challenge_start_epoch_ms": target[0],
+            "challenge_end_epoch_ms": target[1],
+            "window_semantics": "half_open",
+        } if target else {}),
         "timebase_version": ALIGNMENT_VERSION,
         "raw_clock_source": "system_wall_clock_epoch_ms",
-        "anchor_source": "performance.challenge_start_utc",
+        "anchor_source": target[2] if target else "performance.challenge_start_utc",
         "offset_ms": None,
         "challenge_time_range_ms": None,
         "status": status,

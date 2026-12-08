@@ -86,6 +86,7 @@ from .kovaak_run_projection import (
     _canonical_time_window_from_run,
     _current_video_evidence,
     capture_window_mismatch,
+    capture_window_relation,
     capture_trace_state,
     _is_absolute_path_or_file_uri,
     _path_like_key,
@@ -898,7 +899,7 @@ def _external_telemetry_for_run(run: dict) -> dict[str, object]:
     return _external_telemetry_source(
         run["id"], run.get("user_id"),
         (run.get("window_start_epoch_ms"), run.get("window_end_epoch_ms")),
-        require_full_window=capture_window_mismatch(run),
+        require_full_window=capture_window_relation(run) not in {"unknown", "exact"},
     )
 
 
@@ -2355,6 +2356,48 @@ async def attach_run_video(
     run["updated_at"] = _utc_now()
     _save_run(run)
     return run
+
+
+async def replace_run_capture(
+    previous: dict, data_root: Path, request_id: str, digest: str,
+    snapshot: Path, raw_receipt: dict,
+) -> dict:
+    """Publish both validated artifacts with one meta write, retaining prior files."""
+    run_id = previous["id"]
+    start = previous["window_start_epoch_ms"]
+    end = previous["window_end_epoch_ms"]
+    error, covered_through = _raw_snapshot_receipt_quality(raw_receipt, start_ms=start, end_ms=end)
+    if error or covered_through is None or covered_through < end:
+        raise ValueError(error or "trace_waiting_snapshot")
+    directory = data_root / "runs" / str(run_id)
+    video, _ = _managed_run_video_path(data_root, run_id, directory / f"video-{request_id}.mp4")
+    receipt, summary = await asyncio.to_thread(
+        _validate_video_receipt, video, run_id=run_id, request_id=request_id,
+        request_digest=digest, capture_session_id=previous["capture_session_id"],
+        start_epoch_ms=start, end_epoch_ms=end,
+    )
+    trace = directory / f"trace-{uuid4().hex}.bin"
+    count = await asyncio.to_thread(extract_mouse_snapshot_window, snapshot, start, end, trace)
+    if not count:
+        raise ValueError("trace_no_points_in_window")
+    await asyncio.to_thread(read_mouse_snapshot, trace)
+    current = _load_run(run_id)
+    if current is None or current.get("user_id") != previous["user_id"]:
+        raise NonRetryableIngestionError("source deleted by user", code="source_deleted_by_user")
+    # A later import or user removal wins over this in-flight refresh.
+    if any(current.get(key) != previous.get(key) for key in (
+        "video_state", "video_request_digest", "capture_session_id", "trace_state",
+        "trace_error", "mouse_trace_path", "alignment_state", "window_start_epoch_ms", "window_end_epoch_ms",
+    )):
+        return current
+    current.update(
+        video_path=str(video), video_receipt=receipt, video_summary=summary,
+        video_request_digest=digest, video_error=None, mouse_trace_path=str(trace),
+        trace_state="attached", trace_error=None, pending_trace_path=None,
+        finalization_state="finalized", finalization_error=None, updated_at=_utc_now(),
+    )
+    _save_run(current)
+    return current
 
 
 async def _mark_run_video_waiting(

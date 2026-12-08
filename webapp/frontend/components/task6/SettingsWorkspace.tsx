@@ -1122,6 +1122,7 @@ export function SettingsWorkspace() {
                     const described = describeCaptureRunEvent({
                       scenario: run.scenario,
                       video_attached: Boolean(run.video_artifact_ref),
+                      video_window_partial: run.limitations.includes("video_window_partial"),
                       raw_attached: run.trace_quality.state === "attached",
                       video_error: run.video_error,
                       trace_error: run.trace_error,

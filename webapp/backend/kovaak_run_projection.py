@@ -66,13 +66,38 @@ def _run_score(run: dict) -> float | None:
 _DROP_PUBLIC_VALUE = object()
 
 
-def capture_window_mismatch(run: dict) -> bool:
+def capture_window_relation(run: dict) -> str:
+    """Compare the validated export receipt with the current half-open run window."""
     receipt = run.get("video_receipt")
-    if run.get("alignment_state") != "resolved" or not isinstance(receipt, dict):
-        return False
-    actual = (receipt.get("startEpochMs"), receipt.get("endEpochMs"))
-    expected = (run.get("window_start_epoch_ms"), run.get("window_end_epoch_ms"))
-    return all(type(value) is int for value in (*actual, *expected)) and actual != expected
+    if receipt is None:
+        if run.get("video_state") == "attached" and run.get("video_request_digest"):
+            return "invalid"
+        return "unknown"
+    if (
+        not isinstance(receipt, dict)
+        or receipt.get("version") != "capture_receipt.v1"
+        or receipt.get("runId") != run.get("id")
+        or receipt.get("captureSessionId") != run.get("capture_session_id")
+        or receipt.get("requestDigest") != run.get("video_request_digest")
+    ):
+        return "invalid"
+    start, end = receipt.get("startEpochMs"), receipt.get("endEpochMs")
+    if type(start) is not int or type(end) is not int or start >= end:
+        return "invalid"
+    if run.get("alignment_state") != "resolved":
+        return "unknown"
+    left, right = run.get("window_start_epoch_ms"), run.get("window_end_epoch_ms")
+    if type(left) is not int or type(right) is not int or left >= right:
+        return "invalid"
+    if end <= left or start >= right:
+        return "disjoint"
+    if (start, end) == (left, right):
+        return "exact"
+    return "covering" if start <= left and right <= end else "partial"
+
+
+def capture_window_mismatch(run: dict) -> bool:
+    return capture_window_relation(run) in {"disjoint", "invalid"}
 
 
 def _current_video_evidence(
@@ -474,6 +499,8 @@ def _run_evidence_view(run: dict, *, shallow: bool = False) -> dict[str, object]
         limitations.append(f"raw_{trace_quality['availability']}")
     if video_availability != "available":
         limitations.append(f"video_{video_availability}")
+    elif capture_window_relation(run) == "partial":
+        limitations.append("video_window_partial")
     if not canonical_window_available:
         limitations.append("canonical_window_missing")
     return {
