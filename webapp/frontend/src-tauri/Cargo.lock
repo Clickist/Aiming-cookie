@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "aiming-cookie-desktop"
-version = "1.4.22"
+version = "1.4.23"
 dependencies = [
  "libc",
  "rand",

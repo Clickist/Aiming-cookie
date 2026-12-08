@@ -1,6 +1,27 @@
 {
   "versions": [
     {
+      "version": "1.4.23",
+      "date": "2026-12-08",
+      "items": [
+        {
+          "type": "new",
+          "zh": "录像只覆盖部分对局时，也可以回放已录制的片段。",
+          "en": "When a recording covers only part of a run, you can now play the recorded segment."
+        },
+        {
+          "type": "fix",
+          "zh": "修复再次导入同一局时，重新计算对局起止时间会让已有 MP4 显示为「未录制」的问题。",
+          "en": "Fixed existing MP4 recordings showing as missing when importing the same run again recalculated its start and end times."
+        },
+        {
+          "type": "fix",
+          "zh": "修复对齐对局数据时，时间窗口校验报错导致分析中断的问题。",
+          "en": "Fixed a time-window validation error that could interrupt analysis while aligning run data."
+        }
+      ]
+    },
+    {
       "version": "1.4.22",
       "date": "2026-12-07",
       "items": [
