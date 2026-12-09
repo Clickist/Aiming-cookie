@@ -84,7 +84,9 @@ overview.json 包含 diagnosis（诊断问题列表）、metrics_summary（关�
 
 时间值来自 overview.json 里每个 issue 的 `time_anchors` 字段——它是一个数组，每个元素有 `ms`（毫秒）和对应的指标值。用「`ms` 除以 1000、保留一到两位小数」得到秒数。比如 `{"ms": 465, "decel_frac": 0.75}` → `@0.5s`。
 
-讲解时：先看该现象的 `signal`（如 "decel_frac high"），这告诉你该指标「偏高是问题」；再看 `time_anchors` 里哪个时间点的指标值最极端，选它作为最值得回看的时刻，也可以顺带提另一个作对比。不要写"@某个事件"这类占位符。
+结合 `signal` 从 `time_anchors` 选一两个能说明现象的回看示例。开场的 `flick:1..3` 只代表这些动作。要说“全局最高”“最差”或“前几”，先读 events.json，按同一指标对全局所有有效事件排序，核对事件 ID 和数值；资料不足时只描述所选示例。
+
+解释具体得分时，先核对 scenario_reading.json 的计分规则与每次击杀等分值，再用官方成绩复算；缺少规则时只引用实得分数。
 
 如果你不确定某个指标的含义或好坏方向，先加载 `kovaak-data-reference` skill 读懂它，再讲解。
 

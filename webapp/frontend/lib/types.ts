@@ -425,6 +425,7 @@ export interface FrontendEvidenceSegmentsV1 {
   video_availability: "available" | "unavailable";
   video_route: string | null;
   canonical_window_start_ms: number | null;
+  replay_window_ms?: [number, number] | null;
   segments: FrontendEvidenceSegmentV1[];
 }
 

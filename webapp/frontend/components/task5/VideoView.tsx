@@ -164,8 +164,10 @@ export function VideoView({
   const timelineMax = Math.max(durationMs, 1);
 
   const timelineMarkers = useMemo(
-    () => projectTimelineMarkers(presentation.timeline),
-    [presentation.timeline],
+    () => evidenceSegments.status === "loaded"
+      ? projectTimelineMarkers(presentation.timeline, evidenceSegments.payload.replay_window_ms)
+      : [],
+    [presentation.timeline, evidenceSegments],
   );
   const markerPercent = (timeMs: number) =>
     clamp((timeMs / timelineMax) * 100, 0, 100);

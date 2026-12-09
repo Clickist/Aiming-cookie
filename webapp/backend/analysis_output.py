@@ -29,6 +29,7 @@ def write_progressive_disclosure(
     result: dict,
     stats_path: str | None = None,
     locale: str = "zh-CN",
+    replay_window: tuple[int, int] | None = None,
 ) -> None:
     """输出渐进式披露 JSON 文档到 analyses/{session_id}/ 目录。
 
@@ -42,7 +43,7 @@ def write_progressive_disclosure(
         analyses_dir = Path(data_root) / "analyses" / str(session_id)
         analyses_dir.mkdir(parents=True, exist_ok=True)
 
-        _write_json(analyses_dir / "overview.json", _build_overview(session_id, result, locale=locale))
+        _write_json(analyses_dir / "overview.json", _build_overview(session_id, result, locale=locale, replay_window=replay_window))
         _write_json(analyses_dir / "metrics.json", _build_metrics(result))
         _write_json(analyses_dir / "events.json", _build_events(result))
         _write_scenario_reading(analyses_dir, result)
@@ -130,7 +131,10 @@ def _scenario_reading_descriptor(result: dict) -> dict | None:
     return descriptor if isinstance(descriptor, dict) else None
 
 
-def _build_overview(session_id: int, result: dict, locale: str = "zh-CN") -> dict:
+def _build_overview(
+    session_id: int, result: dict, locale: str = "zh-CN",
+    *, replay_window: tuple[int, int] | None = None,
+) -> dict:
     deterministic = result.get("deterministic") or {}
     diagnosis = deterministic.get("diagnosis") or {}
     metrics = deterministic.get("metrics") or {}
@@ -153,7 +157,7 @@ def _build_overview(session_id: int, result: dict, locale: str = "zh-CN") -> dic
         if isinstance(issue, dict):
             enriched = dict(issue)
             anchors = _time_anchors_for_issue(
-                issue, timeline, preroll_ms=preroll_ms,
+                issue, timeline, replay_window=replay_window,
             )
             if anchors:
                 enriched["time_anchors"] = anchors
@@ -254,16 +258,15 @@ def _write_scenario_reading(analyses_dir: Path, result: dict) -> None:
 
 
 def _time_anchors_for_issue(
-    issue: dict, timeline: list, *, preroll_ms: float | None = None,
+    issue: dict, timeline: list, *, replay_window: tuple[int, int] | None = None,
 ) -> list[dict]:
     """从 issue 的 event_refs 解析出对应事件的视频时间锚点列表。
 
     每个锚点带 ``ms``（peak_ms 优先，退化 relative_ms）以及该 issue 关注的
     metric（metric_refs）在对应事件上的值，Coach 据此比较哪个时间点最典型。
     event_ref 形如 ``analysis:{session_id}:event:{event_kind}:{number}``；
-    timeline 事件的 ``id`` 形如 ``flick:1``（后缀 ``:{number}`` 对应）。
-    ``ms`` 是视频播放时间：challenge-relative 值再减去 capture receipt 的
-    decode preroll（MP4 PTS 0 早于 canonical 窗口起点的那段）。
+    timeline 事件的 ``id`` 形如 ``flick:1``（类型和序号共同标识事件）。
+    ``ms`` 相对于录像可见起点。原生 MP4 的 edit list 已裁掉解码预滚。
     """
     event_refs = issue.get("event_refs") or []
     metric_refs = issue.get("metric_refs") or []
@@ -274,12 +277,13 @@ def _time_anchors_for_issue(
         parts = ref.split(":")
         if len(parts) < 4:
             continue
-        number = parts[-1]
+        kind, number = parts[-2:]
+        # Native evidence names the legacy flick timeline rows static-flick.
+        event_id = f"{'flick' if kind == 'static-flick' else kind}:{number}"
         for event in timeline:
             if not isinstance(event, dict):
                 continue
-            eid = event.get("id")
-            if not isinstance(eid, str) or not eid.endswith(f":{number}"):
+            if event.get("id") != event_id:
                 continue
             ms = None
             for key in ("peak_ms", "relative_ms"):
@@ -289,8 +293,11 @@ def _time_anchors_for_issue(
                     break
             if ms is None:
                 continue
-            if preroll_ms is not None:
-                ms = max(0.0, ms - preroll_ms)
+            if replay_window is not None:
+                start, end = replay_window
+                if not start <= ms < end:
+                    continue
+                ms -= start
             anchor: dict = {"ms": ms}
             metrics = event.get("metrics") or {}
             if isinstance(metrics, dict):

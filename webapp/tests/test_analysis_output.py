@@ -1,5 +1,9 @@
-"""Progressive-disclosure output tests: decode preroll reaches Coach anchors."""
+"""Progressive-disclosure output tests for visible replay and Coach anchors."""
 from __future__ import annotations
+
+import json
+import shutil
+import subprocess
 
 import pytest
 
@@ -23,13 +27,14 @@ def _result_with_timeline(timeline: list[dict], issues: list[dict], **extra) -> 
     }
 
 
-def test_overview_anchor_times_subtract_the_decode_preroll():
+def test_overview_anchor_uses_visible_mp4_time_after_edit_list():
     issue = {
         "signal": "overshoot",
-        "event_refs": ["analysis:9:event:flick:1"],
+        "event_refs": ["analysis:9:event:static-flick:1"],
         "metric_refs": ["path_length"],
     }
     timeline = [
+        {"id": "shot:1", "peak_ms": 10},
         {
             "id": "flick:1",
             "peak_ms": 500.0,
@@ -49,27 +54,57 @@ def test_overview_anchor_times_subtract_the_decode_preroll():
     assert "video_decode_preroll_ms" not in unstamped
     stamped_anchor = stamped["diagnosis"]["issues"][0]["time_anchors"][0]
     unstamped_anchor = unstamped["diagnosis"]["issues"][0]["time_anchors"][0]
-    # peak_ms wins over relative_ms; the preroll shifts the video anchor left.
+    # Edit list: media time 621.97 ms is visible at movie time 500 ms.
     assert unstamped_anchor["ms"] == pytest.approx(500.0)
-    assert stamped_anchor["ms"] == pytest.approx(378.03)
+    assert stamped_anchor["ms"] == pytest.approx(500.0)
     assert stamped_anchor["path_length"] == pytest.approx(120.0)
 
 
-def test_overview_anchor_clamps_at_zero_when_preroll_exceeds_the_event_time():
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="requires FFmpeg tools")
+def test_coach_anchor_matches_presentation_time_of_edited_mp4_packet(tmp_path):
+    source, clip = tmp_path / "source.mp4", tmp_path / "clip.mp4"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=32x32:rate=25:duration=2",
+        "-c:v", "libx264", "-bf", "0", "-g", "50", "-sc_threshold", "0", str(source),
+    ], check=True)
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-ss", "0.32", "-i", str(source), "-c", "copy",
+        "-use_editlist", "1", str(clip),
+    ], check=True)
+
+    def packets(ignore_edits):
+        output = subprocess.check_output([
+            "ffprobe", "-v", "error", "-ignore_editlist", str(int(ignore_edits)),
+            "-show_packets", "-show_entries", "packet=pts_time,pos", "-of", "json", str(clip),
+        ])
+        return {p["pos"]: round(float(p["pts_time"]) * 1000) for p in json.loads(output)["packets"]}
+
+    media, movie = packets(True), packets(False)
+    pos = next(pos for pos, pts in media.items() if pts == 800)
+    assert movie[pos] == 480
+    timeline = [{"id": "flick:1", "peak_ms": 480}]
+    issue = {"event_refs": ["analysis:9:event:flick:1"]}
+    result = _result_with_timeline(timeline, [issue], video_decode_preroll_ms=320)
+    anchors = _build_overview(9, result, replay_window=(0, 1680))["diagnosis"]["issues"][0]["time_anchors"]
+    assert anchors == [{"ms": movie[pos]}]
+
+
+@pytest.mark.parametrize(("event_ms", "expected"), [(79, []), (80, [{"ms": 0}]), (105, [{"ms": 25}]), (160, [])])
+def test_overview_anchor_respects_visible_half_open_window(event_ms, expected):
     issue = {
         "signal": "overshoot",
         "event_refs": ["analysis:9:event:flick:1"],
         "metric_refs": [],
     }
-    timeline = [{"id": "flick:1", "relative_ms": 80.0}]
+    timeline = [{"id": "flick:1", "relative_ms": event_ms}]
     overview = _build_overview(
         9,
         _result_with_timeline(
             timeline, [issue], video_decode_preroll_ms=121.97,
         ),
+        replay_window=(80, 160),
     )
-    anchor = overview["diagnosis"]["issues"][0]["time_anchors"][0]
-    assert anchor["ms"] == 0.0
+    assert overview["diagnosis"]["issues"][0].get("time_anchors", []) == expected
 
 
 def test_overview_exposes_video_evidence_unavailability_reason():

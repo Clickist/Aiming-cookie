@@ -31,7 +31,14 @@ async def test_process_one_empty_returns_false():
     (1_219_700, 121.97), (0, 0.0), (-1, None), (True, None), (None, None),
 ])
 def test_replay_decode_preroll_from_capture_receipt(value, expected):
-    job = {"video_receipt": {"replay": {"decodePreroll100ns": value}}}
+    fingerprint = {"sha256": "a" * 64, "size": 100}
+    job = {
+        "input_snapshot": {"sources": {"video": {"availability": "available", "fingerprint": fingerprint}}},
+        "video_receipt": {
+            "version": "capture_receipt.v1", "file": {"size": 100, "digest": fingerprint["sha256"]},
+            "replay": {"decodePreroll100ns": value},
+        },
+    }
     assert worker.video_decode_preroll_ms(job) == expected
     assert worker.video_decode_preroll_ms({}) is None
 

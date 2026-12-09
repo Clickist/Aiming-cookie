@@ -28,6 +28,7 @@ log = logging.getLogger(__name__)
 
 from . import history_trends, kovaak_run_store, queue
 from .contracts import STALE_ANALYSIS_VERSIONS
+from .read_models import bound_video_receipt
 from .kovaak_run_projection import public_kovaak_run
 from .source_requirements import MISSING_VIDEO, REPLAY_ONLY_MODES, validate_source_requirements
 from .workspace import copy_path_to_path, remove_session_workspace, session_dir
@@ -1122,7 +1123,9 @@ async def create_analysis_from_run(
             input_snapshot=snapshot,
             status="uploading",
             require_no_active=not allow_parallel,
-            video_receipt=(None if run_window_mismatch else run.get("video_receipt")),
+            video_receipt=(
+                None if run_window_mismatch else bound_video_receipt(snapshot, run.get("video_receipt"))
+            ),
             locale=locale,
         )
     except queue.ActiveSessionExists as exc:

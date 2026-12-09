@@ -705,6 +705,7 @@ class FrontendEvidenceSegmentsResponse(BaseModel):
     video_availability: Literal["available", "unavailable"]
     video_route: Optional[str] = None
     canonical_window_start_ms: Optional[int] = None
+    replay_window_ms: Optional[tuple[int, int]] = None
     segments: list[FrontendEvidenceSegment]
 
 

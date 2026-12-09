@@ -6329,7 +6329,7 @@
     "source_refs": [
      "community.x76-wiki"
     ],
-    "text": "Under accuracy-multiplied scoring the reported score is the hit or damage total multiplied by accuracy, so every accuracy point scales the whole volume; a high-volume sloppy run scores below a slower cleaner one."
+    "text": "Under accuracy-multiplied scoring, accuracy multiplies the base score calculated by the scenario rules. For example, a kill-based base score depends on both the kill count and the points awarded per kill."
    },
    "scope": {
     "section_ref": "community.accuracy-multiplied-scoring.scope",
@@ -6337,7 +6337,7 @@
     "source_refs": [
      "product.complete-coach-spec"
     ],
-    "text": "Use to interpret joint score-and-accuracy movement in scenario stats only after confirming the scenario actually uses this scoring rule."
+    "text": "Confirm the scoring rule in scenario_reading.json. Before stating a numerical formula, use the configured coefficients (such as ScorePerKill), multipliers and penalties and reconcile the result with the official Stats score."
    },
    "expected_direction": {
     "section_ref": "community.accuracy-multiplied-scoring.direction",

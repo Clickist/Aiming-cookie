@@ -133,7 +133,9 @@ export interface TimelineMarker {
  * 的粗估质心（worker extras 显式标注 corrective_frame_estimated），锚帧精度
  * 不足以支撑「seek 并暂停在锚点帧」的语义。无有效时间的事件丢弃不编造。
  */
-export function projectTimelineMarkers(events: ReadonlyArray<TimelineEvent>): TimelineMarker[] {
+export function projectTimelineMarkers(
+  events: ReadonlyArray<TimelineEvent>, replayWindow?: [number, number] | null,
+): TimelineMarker[] {
   const markers: Array<TimelineMarker & { sortMs: number }> = [];
   for (const event of events) {
     const type = MARKER_TYPE_BUCKETS[event.type];
@@ -145,8 +147,9 @@ export function projectTimelineMarkers(events: ReadonlyArray<TimelineEvent>): Ti
         ? Math.round(event.time_s * 1000)
         : null;
     if (sortMs === null || sortMs < 0) continue;
+    if (replayWindow && (sortMs < replayWindow[0] || sortMs >= replayWindow[1])) continue;
     markers.push({
-      timeMs: sortMs,
+      timeMs: sortMs - (replayWindow?.[0] ?? 0),
       type,
       label: event.label || eventKindLabel(event.type),
       sortMs,
@@ -160,7 +163,7 @@ export function projectTimelineMarkers(events: ReadonlyArray<TimelineEvent>): Ti
    数据核查结论（brief §四核查项 2）：精确信号窗口的权威源是
    GET /api/sessions/{id}/evidence-segments（frontend_evidence_segments.v1，
    前端已有 getAnalysisEvidenceSegments 接线）——playback.relative_start_ms /
-   relative_end_ms 由 canonical_time_window 与 MP4 preroll 校正为「视频相对
+   relative_end_ms 由 canonical_time_window 与录像可见窗口 校正为「视频相对
    毫秒」，availability 门控，segment_id 可关联 analysis:。segment_kind 词表
    是 worst / typical / improved（worker rank_reason），映射短类型词。
    接口失败 / 响应为空 / 全部 playback unavailable 时降级：用 P1 的

@@ -19,6 +19,11 @@ function event(overrides: Partial<TimelineEvent>): TimelineEvent {
   return { frame: null, time_s: null, relative_ms: null, type: "kill", label: "", source: null, ...overrides };
 }
 
+test("partial replay markers use the visible media origin and exclude the end", () => {
+  const events = [25, 100, 150, 200].map(relative_ms => event({ type: "kill", relative_ms }));
+  assert.deepEqual(projectTimelineMarkers(events, [100, 200]).map(marker => marker.timeMs), [0, 50]);
+});
+
 test("timeline markers keep kill / miss / peak buckets and drop corrective", () => {
   const markers = projectTimelineMarkers([
     event({ type: "peak", time_s: 2, label: "速度峰值" }),

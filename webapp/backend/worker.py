@@ -32,7 +32,7 @@ from .contracts import (
     build_error_v1,
     validate_scenario_resolution_v1,
 )
-from .read_models import resolve_calibration_v1, video_decode_preroll_ms
+from .read_models import replay_window_ms, resolve_calibration_v1, video_decode_preroll_ms
 from .source_requirements import REPLAY_ONLY_MODES
 
 log = logging.getLogger(__name__)
@@ -2865,6 +2865,7 @@ async def _execute_claimed_job(job: dict, sid: int) -> None:
                     result,
                     stats_source_path,
                     _job_locale(job),
+                    replay_window_ms(snapshot_for_output, job.get("video_receipt")),
                 )
             except Exception:
                 log.warning(

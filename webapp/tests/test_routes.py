@@ -640,7 +640,11 @@ async def _seed_route_video_run(tmp_path: Path, source_key: str) -> tuple[dict, 
     ) or run
     video = tmp_path / "data" / "runs" / str(run["id"]) / "video-auto.mp4"
     video.parent.mkdir(parents=True, exist_ok=True)
-    video.write_bytes(f"video-{source_key}".encode())
+    from webapp.tests.test_kovaak_runs import _write_capture_video_bundle
+
+    _, receipt = _write_capture_video_bundle(
+        video, run_id=run["id"], end_epoch_ms=7_000, contents=f"video-{source_key}".encode(),
+    )
     fingerprint = {
         "sha256": hashlib.sha256(video.read_bytes()).hexdigest(),
         "size": video.stat().st_size,
@@ -650,7 +654,9 @@ async def _seed_route_video_run(tmp_path: Path, source_key: str) -> tuple[dict, 
     run_meta.update({
         "video_path": str(video.resolve()),
         "video_state": "attached",
-        "video_receipt": {"version": "capture_receipt.v1"},
+        "video_receipt": receipt,
+        "video_request_digest": receipt["requestDigest"],
+        "capture_session_id": receipt["captureSessionId"],
         "video_summary": {
             "availability": "available",
             "fingerprint": fingerprint,
@@ -944,7 +950,13 @@ async def test_run_owned_analysis_video_and_segments_are_owner_scoped_and_degrad
 
 
 @pytest.mark.asyncio
-async def test_evidence_segment_playback_subtracts_decode_preroll(
+@pytest.mark.parametrize(("coverage", "expected"), [
+    (None, (800, 1200)),          # Unbound legacy stamp cannot change playback.
+    ((1900, 2100), (0, 200)),    # Segment clipped on both sides.
+    ((2200, 3000), (None, None)),  # Half-open windows touch but do not overlap.
+])
+async def test_evidence_segment_playback_ignores_legacy_decode_preroll_stamp(
+    coverage, expected,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -987,6 +999,8 @@ async def test_evidence_segment_playback_subtracts_decode_preroll(
     }
     await _rewrite_session(
         session_id, status="done", input_snapshot=private_snapshot, result=stamped,
+        video_receipt=({**session["video_receipt"], "startEpochMs": coverage[0], "endEpochMs": coverage[1]}
+                       if coverage else {"version": "capture_receipt.v1"}),
     )
 
     async def read_artifact(**_kwargs):
@@ -1023,10 +1037,8 @@ async def test_evidence_segment_playback_subtracts_decode_preroll(
 
     assert segments.status_code == 200, segments.text
     playback = segments.json()["segments"][0]["playback"]
-    # MP4 PTS 0 sits 121.97 ms inside the canonical window start, so seeks
-    # shift left by the preroll instead of landing ~0.12 s late.
-    assert playback["relative_start_ms"] == 678
-    assert playback["relative_end_ms"] == 1078
+    assert (playback["relative_start_ms"], playback["relative_end_ms"]) == expected
+    assert playback["availability"] == ("available" if expected[0] is not None else "unavailable")
 
 
 @pytest.mark.asyncio
@@ -1416,7 +1428,7 @@ async def test_storage_and_run_evidence_removal_are_desktop_only_and_path_free(
     monkeypatch.setattr(config, "DATA_ROOT", data_root)
     monkeypatch.setattr(config, "DESKTOP_LAUNCH_TOKEN", "storage-token")
     run, video = await _seed_route_video_run(tmp_path, "storage-removal")
-    video_bytes = video.stat().st_size
+    video_bytes = video.stat().st_size + video.with_suffix(".receipt.json").stat().st_size
     sid = await queue.enqueue(
         config.DESKTOP_LOCAL_PROFILE, "", "", status="failed",
     )

@@ -1498,7 +1498,16 @@ def test_v15_adds_reading_scope_subaxis_and_carries_v14_over():
     v14_by_id = {entry["entry_id"]: entry for entry in v14["entries"]}
     by_id = {entry["entry_id"]: entry for entry in loaded["entries"]}
     for entry_id, old in v14_by_id.items():
-        if entry_id not in amended:
+        if entry_id == "community.accuracy-multiplied-scoring":
+            entry = by_id[entry_id]
+            assert "base score calculated by the scenario rules" in entry["definition"]["text"]
+            assert "ScorePerKill" in entry["scope"]["text"]
+            assert entry == {
+                **old,
+                "definition": {**old["definition"], "text": entry["definition"]["text"]},
+                "scope": {**old["scope"], "text": entry["scope"]["text"]},
+            }
+        elif entry_id not in amended:
             assert by_id[entry_id] == old, entry_id
 
     # Amended entries: 只新增 reading_scope + scope 文本声明，其余字段与

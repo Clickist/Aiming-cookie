@@ -1466,6 +1466,11 @@ export interface components {
             analysis_ref: string;
             /** Canonical Window Start Ms */
             canonical_window_start_ms?: number | null;
+            /** Replay Window Ms */
+            replay_window_ms?: [
+                number,
+                number
+            ] | null;
             /**
              * Schema Version
              * @constant

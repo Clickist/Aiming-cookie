@@ -701,7 +701,17 @@ test("v15 adds the reading_scope sub-axis; everything else carries over from v14
   for (const old of v14.entries) {
     const fresh = registry.entries.find((entry) => entry.entry_id === old.entry_id);
     assert.ok(fresh, old.entry_id);
-    if (!amended.has(old.entry_id)) assert.deepEqual(fresh, old, old.entry_id);
+    if (old.entry_id === "community.accuracy-multiplied-scoring") {
+      assert.match(fresh.definition.text, /base score calculated by the scenario rules/);
+      assert.match(fresh.scope.text, /scenario_reading\.json.*ScorePerKill.*official Stats score/);
+      assert.deepEqual(fresh, {
+        ...old,
+        definition: { ...old.definition, text: fresh.definition.text },
+        scope: { ...old.scope, text: fresh.scope.text },
+      });
+    } else if (!amended.has(old.entry_id)) {
+      assert.deepEqual(fresh, old, old.entry_id);
+    }
   }
 
   // Amended entries: only reading_scope (+ its scope-text declaration) moves;

@@ -46,7 +46,7 @@ from .read_models import (
     build_product_state_v1,
     build_task_detail_v1,
     build_task_list_v1,
-    video_decode_preroll_ms,
+    replay_window_ms,
 )
 from .contracts import (
     UnsupportedContractVersion,
@@ -1392,27 +1392,13 @@ async def get_session_video(
     return FileResponse(video_path, media_type="video/mp4")
 
 
-async def _session_video_decode_preroll_ms(session: dict, user_id: str) -> int:
-    """Capture receipt decode preroll for playback seeks, in whole ms.
-
-    Reads the analysis-result stamp first, then falls back to the Run's
-    video receipt so sessions completed before the stamp still seek right.
-    """
-    stamped = (session.get("result") or {}).get("video_decode_preroll_ms")
-    if (
-        isinstance(stamped, (int, float))
-        and not isinstance(stamped, bool)
-        and stamped >= 0
-    ):
-        return int(round(stamped))
-
-    run_id = session.get("kovaak_run_id")
-    if isinstance(run_id, int) and not isinstance(run_id, bool):
-        run = await kovaak_run_store.get_kovaak_run(run_id, user_id)
-        preroll = video_decode_preroll_ms(run) if run is not None else None
-        if preroll is not None:
-            return int(round(preroll))
-    return 0
+async def _session_replay_window(session: dict, user_id: str) -> tuple[int, int] | None:
+    snapshot = session.get("input_snapshot") or {}
+    receipt = session.get("video_receipt")
+    if receipt is None and isinstance(session.get("kovaak_run_id"), int):
+        run = await kovaak_run_store.get_kovaak_run(session["kovaak_run_id"], user_id)
+        receipt = run.get("video_receipt") if run else None
+    return replay_window_ms(snapshot, receipt)
 
 
 @router.get(
@@ -1442,6 +1428,7 @@ async def list_session_evidence_segments(
     replay = history_trends.visual_replay_capability(s)
     video_available = replay.get("kind") == "seekable_mp4"
     video_route = f"/api/sessions/{session_id}/video" if video_available else None
+    replay_window = await _session_replay_window(s, x_user_id) if video_available else None
     if not isinstance(safe_ref, dict):
         return FrontendEvidenceSegmentsResponse(
             schema_version="frontend_evidence_segments.v1",
@@ -1449,6 +1436,7 @@ async def list_session_evidence_segments(
             video_availability="available" if video_available else "unavailable",
             video_route=video_route,
             canonical_window_start_ms=window_start if valid_window else None,
+            replay_window_ms=replay_window,
             segments=[],
         )
     try:
@@ -1462,7 +1450,6 @@ async def list_session_evidence_segments(
         raise HTTPException(404, _error_detail("evidence.unavailable")) from None
 
     projected: list[FrontendEvidenceSegment] = []
-    preroll_ms = await _session_video_decode_preroll_ms(s, x_user_id)
     for raw in list(artifact.get("evidence_segments") or [])[:64]:
         if not isinstance(raw, dict):
             continue
@@ -1478,12 +1465,13 @@ async def list_session_evidence_segments(
             and isinstance(focus_start, int)
             and isinstance(focus_end, int)
         ):
-            relative_start = max(0, focus_start - window_start - preroll_ms)
-            relative_end = min(
-                window_end - window_start - preroll_ms,
-                max(relative_start, focus_end - window_start - preroll_ms),
-            )
-        else:
+            origin, limit = replay_window or (0, window_end - window_start)
+            start = max(0, origin, focus_start - window_start)
+            end = min(window_end - window_start, limit, focus_end - window_start)
+            if start < end:
+                relative_start = start - origin
+                relative_end = end - origin
+        if relative_start is None:
             playback_limitations.append("local_video_seek_unavailable")
         projected.append(FrontendEvidenceSegment(
             **safe,
@@ -1502,6 +1490,7 @@ async def list_session_evidence_segments(
         video_availability="available" if video_available else "unavailable",
         video_route=video_route,
         canonical_window_start_ms=window_start if valid_window else None,
+        replay_window_ms=replay_window,
         segments=projected,
     )
 

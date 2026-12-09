@@ -50,6 +50,49 @@ async def _attach_run_video(run: dict, *, contents: bytes = b"run-owned-mp4") ->
     assert attached is not None and attached["video_state"] == "attached"
 
 
+@pytest.mark.asyncio
+async def test_replacing_video_drops_native_receipt_and_legacy_read_fallback(tmp_path, monkeypatch):
+    from httpx import ASGITransport, AsyncClient
+
+    from webapp.backend import config, queue, routes
+    from webapp.backend.app import app
+    from webapp.backend.read_models import video_decode_preroll_ms
+
+    monkeypatch.setattr(config, "DESKTOP_LAUNCH_TOKEN", "test-replay")
+    owner = config.DESKTOP_LOCAL_PROFILE
+    run, *_ = await _complete_multimodal_run(tmp_path, user_id=owner, source_key="replace")
+    await _attach_run_video(run)
+    other = tmp_path / "external.mp4"
+    other.write_bytes(b"external-video")
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test",
+        headers={"X-Aiming-Cookie-Desktop-Token": "test-replay"},
+    ) as client:
+        response = await client.post(
+            f"/api/kovaak-runs/{run['id']}/analyze", json={"video_path": str(other)},
+        )
+    assert response.status_code == 200, response.text
+    session = await queue.get_session(response.json()["session_id"])
+    assert Path(session["video_path"]).read_bytes() == other.read_bytes()
+    assert session["video_receipt"] is None
+    assert await routes._session_replay_window(session, owner) is None
+
+    current_run = await kovaak_run_store.get_kovaak_run(run["id"], owner)
+    receipt = current_run["video_receipt"]
+    snapshot = session["input_snapshot"]
+    native_snapshot = {
+        **snapshot,
+        "canonical_time_window": {"start_ms": 900, "end_ms": 2100},
+        "sources": {**snapshot["sources"], "video": {
+            "availability": "available", "fingerprint": current_run["video_summary"]["fingerprint"],
+        }},
+    }
+    assert await routes._session_replay_window({**session, "input_snapshot": native_snapshot}, owner) == (100, 1100)
+    legacy = {**session, "video_receipt": receipt}
+    assert video_decode_preroll_ms(legacy) is None
+    assert await routes._session_replay_window(legacy, owner) is None
+
+
 def _fingerprint(payload: bytes) -> dict[str, object]:
     return {"present": True, "sha256": _sha256(payload), "size": len(payload)}
 

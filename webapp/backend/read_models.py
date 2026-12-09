@@ -864,9 +864,42 @@ def _source_state(native_status: Mapping[str, object] | None, source: str) -> st
     return value.get("state") if isinstance(value, Mapping) else None
 
 
+def bound_video_receipt(snapshot: dict, receipt: dict | None) -> dict | None:
+    """Only native receipt metadata for the frozen MP4 can describe its timeline."""
+    video = (snapshot.get("sources") or {}).get("video") or {}
+    fingerprint = video.get("fingerprint") or {}
+    if not isinstance(receipt, dict) or receipt.get("version") != "capture_receipt.v1":
+        return None
+    file = receipt.get("file")
+    if (
+        isinstance(file, dict)
+        and video.get("availability") == "available"
+        and isinstance(file.get("digest"), str)
+        and len(file["digest"]) == 64
+        and file["digest"] == fingerprint.get("sha256")
+        and type(file.get("size")) is int
+        and file["size"] > 0
+        and file["size"] == fingerprint.get("size")
+    ):
+        return receipt
+    return None
+
+
+def replay_window_ms(snapshot: dict, receipt: dict | None) -> tuple[int, int] | None:
+    """Half-open range of visible native media, relative to the frozen challenge."""
+    window = snapshot.get("canonical_time_window") or {}
+    receipt = bound_video_receipt(snapshot, receipt)
+    if not receipt or type(window.get("start_ms")) is not int:
+        return None
+    start, end = receipt.get("startEpochMs"), receipt.get("endEpochMs")
+    if type(start) is not int or type(end) is not int or end <= start:
+        return None
+    return start - window["start_ms"], end - window["start_ms"]
+
+
 def video_decode_preroll_ms(job: dict) -> float | None:
     """Extract the capture receipt decode preroll in ms, if the job carries it."""
-    receipt = job.get("video_receipt")
+    receipt = bound_video_receipt(job.get("input_snapshot") or {}, job.get("video_receipt"))
     replay = receipt.get("replay") if isinstance(receipt, Mapping) else None
     preroll_100ns = (
         replay.get("decodePreroll100ns") if isinstance(replay, Mapping) else None
