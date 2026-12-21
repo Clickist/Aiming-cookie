@@ -1,6 +1,37 @@
 {
   "versions": [
     {
+      "version": "1.5.0",
+      "date": "2026-12-21",
+      "items": [
+        {
+          "type": "new",
+          "zh": "桌面界面焕新，采用 Windows 原生风格 1 像素细线窗口按钮；当前训练计划可右上角悬浮查看，切换主题前可先看卡片预览。",
+          "en": "Redesigned desktop UI with crisp 1 px Windows-style caption buttons, a floating training plan popover, and visual theme preview cards."
+        },
+        {
+          "type": "new",
+          "zh": "教练知识库升级至 137 条实战瞄准知识，不再局限于固定场景清单；教练会结合对局证据区分相似问题，每次给出只改一个动作的小实验帮你验证。",
+          "en": "Coach knowledge base upgraded to 137 practical aiming entries with no fixed scenario allowlist, separating similar issues with run evidence and suggesting one-variable experiments."
+        },
+        {
+          "type": "new",
+          "zh": "首次引导精简为两步双栏，实时预览设置效果；采集体检会如实区分已测通项与仍需进游戏确认项。",
+          "en": "Streamlined two-step split onboarding with live setup preview, plus honest capture checks that clearly separate verified items from those needing an in-game run."
+        },
+        {
+          "type": "new",
+          "zh": "教练回复支持交互式数据图表，可悬停看明细并展开数据表；点击回复中的 @时间点 跳转回放时，时间轴落点会高亮提示。",
+          "en": "Coach replies now render interactive charts with hover details and expandable data tables; clicking an @timestamp highlights the target moment on the replay timeline."
+        },
+        {
+          "type": "fix",
+          "zh": "提升录像、鼠标轨迹与成绩数据的时间对齐精度，修复重复分析、超时状态不同步与切换回放时的显示问题。",
+          "en": "Improved time alignment across video, mouse trace, and score data, and fixed duplicate analyses, stale status after timeouts, and replay switching glitches."
+        }
+      ]
+    },
+    {
       "version": "1.4.23",
       "date": "2026-12-08",
       "items": [
