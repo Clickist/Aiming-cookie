@@ -1,182 +1,62 @@
 <div align="center">
 
-<img width="96" src="design/opendesign-landing/logo.png" alt="Aiming Cookie logo" />
+<img width="88" src="design/opendesign-landing/logo.png" alt="Aiming Cookie" />
 
 # Aiming Cookie
 
-**本地运行的 FPS 瞄准 AI 教练**
+**给 KovaaK's 玩家用的 AI 瞄准教练**
 
-[![License](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v1.3.2-green.svg)](https://aimingcookie.com)
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#快速开始)
-[![Website](https://img.shields.io/badge/website-aimingcookie.com-FF6B2C.svg)](https://aimingcookie.com)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](docs/DEVELOPMENT.md)
+[![最新发行版](https://img.shields.io/github/v/release/Clickist/Aiming-cookie)](https://github.com/Clickist/Aiming-cookie/releases/latest)
+[![Windows 10/11 x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6)](https://aimingcookie.com/)
+[![源码许可](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
 **简体中文** · [English](README.en.md)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="design/opendesign-landing/hero-shot-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="design/opendesign-landing/hero-shot-light.png">
-  <img width="820" alt="Aiming Cookie 主界面：Coach 对话、视频时间戳与数据引用" src="design/opendesign-landing/hero-shot-dark.png">
-</picture>
-
-| ⬇️ [下载最新版](https://aimingcookie.com) | 🚀 [快速开始](#快速开始) | 📚 [开发文档](docs/DEVELOPMENT.md) | 🧩 [知识库 SDK](sdk/knowledge-pack/SPEC.md) |
-| :---: | :---: | :---: | :---: |
+[下载 Windows 版](https://aimingcookie.com/) · [更新日志](https://github.com/Clickist/Aiming-cookie/releases) · [从源码运行](docs/DEVELOPMENT.md)
 
 </div>
 
----
+甩枪时，准星明明碰到了靶，为什么还是空了？可能是开枪早了一点，也可能是甩过头，拉回来时才经过靶心。只看命中率，很难分清这两种情况。
 
-面向 KovaaK's FPS Aim Trainer 的认真训练者：打完一局，它已经看完了你的鼠标轨迹、对局遥测、击杀记录和录像，能告诉你哪里出了问题、偏了多少度、下次练什么。
+Aiming Cookie 把鼠标动作、靶子位置和开枪时刻放在同一条时间线上。打完一局，AI 教练会结合这局的数据讲解。你可以跳到对应的录像片段，看看当时手上做了什么，再选一个动作，下一局专门练它。
 
-不打分、不玄学——所有证据来自你自己的机器，分析与数据都留在本地。
+## 第一次复盘
 
-## 🆕 知识库 SDK 已开放（2026-09-20）
+准备一台 **Windows 10 或 11 的 64 位电脑**，并在 Steam 上安装 [KovaaK's](https://store.steampowered.com/app/824270/KovaaKs/)。训练在 KovaaK's 里完成，Aiming Cookie 在后台记录，局后复盘。
 
-Coach 的瞄准知识不再只有官方一套。我们把整条知识体系做成了**可替换的开放格式**：懂瞄准的你——教练、UP 主、硬核玩家——可以把自己的知识做成一个「知识包」，导入 Aiming Cookie 后**整库替换**官方知识。Coach 讲什么、推荐什么训练，全按你的体系来；官方知识库永远是内置默认档，一键切回，坏包自动回退，分析不受影响。
+1. 从[官网](https://aimingcookie.com/)下载安装，按两步引导完成设置。注册可获得 AI 教练试用额度，也可以配置自己的模型 API Key。
+2. 保持 Aiming Cookie 运行，在 KovaaK's 里选一个熟悉的场景，完整打一局。结束后回到 Aiming Cookie，查看自动生成的复盘。
+3. 从教练回复里的时间点跳到回放。挑一个你想改的动作，再打一次同场景，结合趋势图和两局录像看变化。
 
-- 想做自己的知识库：从 [知识库 SDK 规范](sdk/knowledge-pack/SPEC.md) 开始（[English](sdk/knowledge-pack/SPEC.en.md)），[模板包](sdk/knowledge-pack/template/) 改一改就能导入
-- 数据说明文档：AC 采集哪些数据、从哪来、反映什么，逐类写清——做「数据→现象」映射规则的前提（[中文](sdk/knowledge-pack/docs/data-reference.md) / [English](sdk/knowledge-pack/docs/data-reference.en.md)）
-- 官方诊断规则以同样格式随产品发布（`knowledge/mapping/`），是最好的参照样本；校验器 CLI 随仓库提供
+## 怎么问教练
 
----
+| 训练场景 | 可以直接问 | 回看时留意 |
+| --- | --- | --- |
+| 静态点靶 | 哪几枪甩过头了？挑两枪给我看。 | 准星第一次停在哪，开枪前有没有往回拉 |
+| 动态点靶 | 靶子横移时，我经常打在它身后吗？ | 开枪瞬间，准星相对靶子移动方向的位置 |
+| 持续跟枪 | 这段跟丢了，是从哪次变向开始的？ | 靶子变向后，准星还沿原方向走了多久 |
+| 转火 | 从上一个靶切到下一个靶，时间主要花在哪？ | 击杀后多久开始移动，到下一个靶附近又修了几次 |
 
-## 为什么做这个
+教练的建议可以用下一局来检验。比如想减少甩过头，可以先固定场景和灵敏度，只调整甩枪末段的减速时机。复测时，除了分数，也看看开枪前往回拉的次数有没有减少。
 
-市面上的瞄准工具只有两种：**数据面板**（给你 KPS/命中率，但不说为什么）和**感觉派教学**（说得出为什么，但看不到你的数据）。
+## 数据从哪里来
 
-Aiming Cookie 的立场是：**教练必须先看证据，再开口。** 它把一局训练拆成四路证据，用确定性管线测量、用视觉管线"看"靶子，最后让大模型教练拿着这些事实讲课——每一句判断都能追溯到具体数据，讲不到的就是不知道。
+- **游戏数据**。KovaaK's 的成绩记录提供得分、命中和击杀信息。游戏遥测记录靶子和准星随时间的位置变化，用来分析开枪偏差和跟枪误差。
+- **鼠标和录像**。Windows Raw Input 记录鼠标的原始移动，训练窗口录像让你回看当时的画面。具体能复盘到哪一步，取决于这局采集到了哪些数据。
+- **存储与联网**。鼠标记录、录像和分析结果保存在本机。使用在线 AI 教练时，模型服务会收到生成回复所需的对话和相关训练信息。手动上传诊断日志也会发送数据。使用自己的 API Key 时，费用和数据处理方式以所选服务商为准。
 
-## 它怎么工作
+## 下载版与公开源码
 
-```
-你打一局 KovaaK
-      │  （全自动，无需任何操作）
-      ▼
-┌─────────────────────────────────────────┐
-│  多源证据采集                             │
-│  对局遥测 · Stats 击杀表 ·                │
-│  Performance 计数 · Raw Input 轨迹 · 录像 │
-└─────────────────────────────────────────┘
-      ▼
-┌─────────────────────────────────────────┐
-│  确定性分析 + 通用视觉 CV                  │
-│  运动学指标 · 靶子检测 · 击中判定 ·        │
-│  偏移向量 · 转火节奏 · 跟靶误差            │
-└─────────────────────────────────────────┘
-      ▼
-┌─────────────────────────────────────────┐
-│  AI Coach 讲解                           │
-│  读真实数据 → 指出问题 → @ 视频片段        │
-│  → 给训练建议 → 记录进步                  │
-└─────────────────────────────────────────┘
-```
+想体验新版工作台、首局自动复盘和回放跳转，请使用 [Windows 发行版](https://github.com/Clickist/Aiming-cookie/releases/latest)。这些变化见 [v1.5.0 发布说明](https://github.com/Clickist/Aiming-cookie/releases/tag/v1.5.0)。
 
-## 核心能力
+本仓库公开的桌面客户端源码对应 **v1.4.23**，版本号见 [Tauri 配置](webapp/frontend/src-tauri/tauri.conf.json)。从这里构建的客户端与新版安装包有差异。顶部版本徽章跟随 GitHub 最新发行版。
 
-### 🎯 毫秒级遥测——核心差异点
+- **运行和测试** · [开发指南](docs/DEVELOPMENT.md) 包含环境配置、启动命令和测试方法。
+- **读代码** · 从[遥测采集](telemetry_capture/)到[对局分析](kovaak_tracker/)，再看[教练运行时](webapp/coach-runtime/)如何使用分析结果。
+- **制作知识包** · 从[模板](sdk/knowledge-pack/template/)入手，对照[数据说明](sdk/knowledge-pack/docs/data-reference.md)和[知识包规范](sdk/knowledge-pack/SPEC.md)，把自己的训练经验写成教练可用的规则。
 
-分数面板只会告诉你"打得怎么样"，遥测能回答"场面和手到底发生了什么"：
+## 许可与致谢
 
-- **全自动采集**：KovaaK 击杀表、成绩计数、对局遥测、窗口录像随局自动入库，打完即得；源文件指纹校验，改过一个字节都会被发现
-- **靶子的完整真值**：每个靶子何时出现、在哪、怎么移动、多大、何时被消灭——全部来自游戏自身数据，不是从画面里估算；尺寸直接取自场景定义
-- **Windows Raw Input**（opt-in 授权）：1ms 采样率的操作系统级真实鼠标信号——不是游戏内插值的近似值
-- **真值直接算指标**：每发子弹的命中/脱靶、击杀瞬间的角度误差、跟靶误差曲线、转火耗时——由"靶子真值 + 原生输入"直接导出，命中口径以遥测为权威，角度测量精确到亚度级
-- **同一条毫秒时间轴**：所有证据互相对齐，Coach 指到的每一秒都对得上画面
+本仓库源码按 [GPL-3.0-or-later](LICENSE) 发布。感谢 [RefleK's](https://github.com/ARm8-2/refleks) 和 [pi](https://pi.dev)，第三方代码来源与许可详见 [NOTICE](NOTICE)。
 
-### 👁️ 通用视觉分析——看得见靶子的回退与补充
-
-遥测不可用的对局（旧存档、特殊场景），视觉管线能从录像里独立重建证据：
-
-- **全场景覆盖**：静态点击（甩枪/点靶）、动态点击（移动靶）、切换（转火）、追踪四大类，任何地图无需预先配置
-- **零训练、零模型文件**：基于封闭三形状先验（KovaaK 靶只有球/竖胶囊/人形）+ 颜色假设集自动发现靶色，纯传统 CV，确定性可复现
-- **行为细节**：准星修正动作的形态、转火轨迹等画面层证据，可与遥测交叉印证
-- **诚实降级**：每局带质量门（靶色置信度、击杀配对率、覆盖率），看不懂的局（如烟花粒子场景）绝不编造视觉结论
-
-### 🧠 证据驱动的 AI Coach
-
-接上你自己的 LLM Provider（OpenAI 兼容协议），或使用 Aiming Cookie 官方托管服务（内测期）后：
-
-- **讲解基于事实**：Coach 通过受控工具读取分析证据（指标、事件、分布），而不是靠模型瞎猜；术语遵循社群校订的对照表（甩枪/停稳/转火，不说 flick/settle）
-- **@ 视频回看**：讲解里说"这 3 秒注意看你的修正"，点 @ 标记直接跳到录像对应时刻
-- **训练闭环**：从诊断生成训练计划 → 跟踪完成情况 → 复测对比进步
-- **场景直达**：一键搜索 KovaaK 官方场景库（17 万+ 场景），推荐场景经你确认后直接拉起 KovaaK 开练
-- **本地知识库**：内置瞄准理论、KovaaK 数据解读、外设（鼠标/鼠标垫）选择等结构化知识，Coach 讲课前必须先查库、查不到就明说
-- **长期视角**：跨局趋势、历史对照是 Coach 的本职，不需要你翻旧记录
-
-### 🔒 本地优先的隐私模型
-
-- 单用户桌面应用：局、分析、对话、知识全部留在本机，以 JSON 文件存储（`%APPDATA%`），人可读、可备份
-- 自动的联网只有两类：版本更新检查、KovaaK 版本适配表获取——都不涉及你的训练数据
-- 其余联网由你决定：模型流量只发往你自己配置的 Provider（或内测期的官方托管服务）；诊断包只在你手动点「上传」时才会发送
-
-## 界面一览
-
-三个日常表面，没有仪表盘堆砌：
-
-- **Coach**：对话 + 当前训练计划 + 「本次讨论」挂载的局（点开即看该局录像）
-- **History**：每局的时间线、分析状态、录像回放
-- **分析工作台**：诊断结论 / 视频播放器 / 数据视图三栏，从任一指标下钻
-
-## 当前状态
-
-**v1.3.2 已发布**（安装包与自动更新经官网分发；安装包未签名，SmartScreen 需选择「仍要运行」）。
-
-- ✅ 四源采集链路、通用视觉分析、Coach 全能力、自动更新——均经真机验证
-- 🚧 已知限制：含视频的分析需等待 1-2 分钟（有进度显示）；击中判定存在 ±10px 视觉灰区；安装包未签名
-- 📋 详细状态与阻塞见 [`docs/PROGRESS.md`](docs/PROGRESS.md)
-
-## 快速开始
-
-**普通用户**：从官网 [aimingcookie.com](https://aimingcookie.com) 下载安装包 → 安装 → 设置页配置 LLM Provider → 授权 Raw Input 与窗口采集 → 打开 KovaaK 开打。
-
-**从源码运行与开发**：见 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)（三进程启动、测试命令、Tauri 打包）。
-
-## 技术架构
-
-| 层 | 技术 | 要点 |
-|---|---|---|
-| 桌面壳 | Tauri (Rust) | 窗口采集、Raw Input、本地令牌、子进程编排 |
-| 后端 | Python FastAPI | 分析任务队列、KovaaK 摄取、确定性分析管线 |
-| Coach 运行时 | Bun/Node sidecar | LLM 对话编排、受控工具、JSONL 会话持久化 |
-| 视觉 | OpenCV 传统 CV | 三形状分类 + 颜色假设集，无神经网络 |
-| 前端 | Next.js | Coach / History / 分析工作台 |
-| 数据 | 本地 JSON 文件 | 无数据库，人可读可备份 |
-
-数据合同采用"冻结合同"治理：关键 schema 显式版本化（`*.v1`），升级必须走版本演进而非静默改写。
-
-## 仓库结构
-
-| 路径 | 职责 |
-|---|---|
-| `kovaak_tracker/` | 确定性分析与视觉领域逻辑（运动学、CV、证据合同） |
-| `telemetry_capture/` | 对局遥测采集与 KovaaK 版本适配 |
-| `webapp/backend/` | FastAPI、任务队列、KovaaK 摄取、Coach 编排 |
-| `webapp/coach-runtime/` | Node Coach sidecar（对话、工具、知识库） |
-| `webapp/frontend/` | Next.js 前端与 Tauri 桌面壳 |
-| `third_party/pi/` | 项目接管的 Pi runtime 源码基线 |
-| `design/` | 官网落地页与历史设计稿 |
-| `scripts/` | 构建、打包、e2e 辅助脚本 |
-| `docs/` | 产品、架构、路线图、进度与历史资料 |
-| `tests/`, `webapp/tests/` | 核心与 Web/Desktop 回归测试 |
-
-## 文档导航
-
-- 产品目标与范围：[`docs/PRD.md`](docs/PRD.md)
-- 系统边界与数据合同：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
-- 安装、启动、测试：[`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)
-- 交付顺序：[`docs/ROADMAP.md`](docs/ROADMAP.md) · 当前快照：[`docs/PROGRESS.md`](docs/PROGRESS.md)
-- 文档体系总入口：[`docs/README.md`](docs/README.md)
-
-## 开源协议
-
-本项目以 [GPL-3.0-or-later](LICENSE) 开源发布。第三方归属见 [NOTICE](NOTICE)：
-
-- [RefleK's](https://github.com/ARm8-2/refleks)（GPL-3.0）：KovaaK `.perf` 成绩解析器的字段映射改编自其实现，见 [`kovaak_tracker/performance_parser.py`](kovaak_tracker/performance_parser.py)
-- [pi (Pi Agent Harness)](https://pi.dev)（MIT）：vendored 于 [`third_party/pi/`](third_party/pi/)
-
-本项目为独立个人项目，与 KovaaK's / FPS Aim Trainer、Steam、Valve 无任何从属关系。
-
----
-
-*本文描述的能力以当前代码、测试和真机运行结果为准。*
+Aiming Cookie 是独立项目，与 KovaaK's、Steam 或 Valve 无隶属关系。

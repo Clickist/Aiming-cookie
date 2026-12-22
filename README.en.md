@@ -1,187 +1,62 @@
 <div align="center">
 
-<img width="96" src="design/opendesign-landing/logo.png" alt="Aiming Cookie logo" />
+<img width="88" src="design/opendesign-landing/logo.png" alt="Aiming Cookie" />
 
 # Aiming Cookie
 
-**A locally-run AI aim coach for FPS players**
+**An AI aim coach for KovaaK's players**
 
-[![License](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v1.3.2-green.svg)](https://aimingcookie.com)
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#quick-start)
-[![Website](https://img.shields.io/badge/website-aimingcookie.com-FF6B2C.svg)](https://aimingcookie.com)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](docs/DEVELOPMENT.md)
+[![Latest release](https://img.shields.io/github/v/release/Clickist/Aiming-cookie)](https://github.com/Clickist/Aiming-cookie/releases/latest)
+[![Windows 10/11 x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6)](https://aimingcookie.com/en/)
+[![Source license](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
 [简体中文](README.md) · **English**
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="design/opendesign-landing/hero-shot-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="design/opendesign-landing/hero-shot-light.png">
-  <img width="820" alt="Aiming Cookie main UI: the Coach conversation with video timestamps and data references" src="design/opendesign-landing/hero-shot-dark.png">
-</picture>
-
-| ⬇️ [Download](https://aimingcookie.com) | 🚀 [Quick start](#quick-start) | 📚 [Developer docs](docs/DEVELOPMENT.md) | 🧩 [Knowledge Pack SDK](sdk/knowledge-pack/SPEC.en.md) |
-| :---: | :---: | :---: | :---: |
+[Download for Windows](https://aimingcookie.com/en/) · [Release notes](https://github.com/Clickist/Aiming-cookie/releases) · [Build from source](docs/DEVELOPMENT.md)
 
 </div>
 
----
+Your crosshair passed right over the target. How did you miss? Maybe you clicked a fraction too early. Maybe you overshot and only crossed the center on the way back. Your accuracy percentage alone can't tell you which happened.
 
-Built for serious KovaaK's FPS Aim Trainer players: by the time you finish a run, it has already reviewed your mouse trajectory, match telemetry, kill log, and screen recording — and can tell you what went wrong, by how many degrees, and what to practice next.
+Aiming Cookie lines up mouse movement, target positions and shots on one timeline. After each run, the AI coach walks you through the data. Jump to the moment in the recording, check what your hand did and pick one thing to practice on the next run.
 
-No scores, no vibes — every piece of evidence comes from your own machine, and analysis and data stay local.
+## Review your first run
 
-## 🆕 Knowledge Pack SDK is open (2026-09-20)
+You'll need **64-bit Windows 10 or 11** and [KovaaK's on Steam](https://store.steampowered.com/app/824270/KovaaKs/). You play in KovaaK's while Aiming Cookie records in the background.
 
-The Coach's aiming knowledge is no longer limited to the official set. We turned the whole knowledge system into a **replaceable, open format**: if aiming is your expertise — coach, content creator, hardcore player — you can package your knowledge as a **knowledge pack**, import it into Aiming Cookie, and **replace the official library wholesale**. What the Coach teaches and which drills it recommends then follow your system; the official library remains the built-in default — switch back with one click, broken packs roll back automatically, and analysis is never affected.
+1. [Download the Windows app](https://aimingcookie.com/en/) and follow the two-step setup. Sign up for trial credits or connect your own model provider with an API key.
+2. Leave Aiming Cookie running and finish a familiar scenario in KovaaK's. Switch back to Aiming Cookie for your automatic review.
+3. Select a timestamp in the coach's reply to jump to the replay. Pick one adjustment, repeat the scenario and compare the trend chart and both recordings.
 
-- Build your own knowledge base: start with the [Knowledge Pack SDK spec](sdk/knowledge-pack/SPEC.en.md) ([中文](sdk/knowledge-pack/SPEC.md)); adapt the [template pack](sdk/knowledge-pack/template/) and it is ready to import
-- Data reference — what AC captures, where it comes from, and what it reflects, documented category by category (the prerequisite for writing "data → symptom" mapping rules): [English](sdk/knowledge-pack/docs/data-reference.en.md) / [中文](sdk/knowledge-pack/docs/data-reference.md)
-- The official diagnostic rules ship in the same format (`knowledge/mapping/`) — the best reference sample; a validator CLI is included in the repository
+## What to ask the coach
 
----
+| Drill | Try asking | Watch for |
+| --- | --- | --- |
+| Static clicking | Can you show me two shots where I overshot? | Where the flick first stopped and whether you pulled back before clicking |
+| Dynamic clicking | Do I tend to shoot behind targets moving sideways? | Where the crosshair was at the click relative to the direction of travel |
+| Continuous tracking | Which direction change threw me off here? | How long you kept moving the old way after the target reversed |
+| Target switching | Where am I losing time between kills? | The pause before moving off one target and the corrections near the next |
 
-## Why this exists
+Use your next run to test the advice. For example, if you tend to overshoot, keep the scenario and sensitivity fixed and change only when you start slowing down near the end of a flick. Alongside your score, check whether you had to pull back less often before clicking.
 
-Aiming tools on the market come in two kinds: **stat dashboards** (they give you KPS and hit rate, but never the why) and **vibe coaching** (it can explain why, but it never sees your data).
+## Data and privacy
 
-Aiming Cookie's position: **a coach must look at the evidence before it speaks.** Each training run is decomposed into four evidence streams; a deterministic pipeline measures them, a vision pipeline "watches" the targets, and an LLM coach teaches from those facts — every judgment traces back to specific data, and what the data cannot support is simply not claimed.
+- **Game data.** KovaaK's stats provide scores, hits and kills. Telemetry tracks target and crosshair positions over time so the app can measure shot and tracking errors.
+- **Mouse input and video.** Windows Raw Input captures mouse movement. A recording of the training window lets you replay what you saw. The detail available for review depends on what was captured during that run.
+- **Storage and network use.** Mouse records, recordings and analysis results are stored on your computer. When you use an online AI coach, the model service receives the conversation and relevant training information needed to answer. Manually submitting diagnostic logs also sends data. If you bring your own API key, your provider's rates and data policies apply.
 
-## How it works
+## Windows releases and public source
 
-```
-You play a KovaaK's scenario
-      │  (fully automatic, zero interaction)
-      ▼
-┌─────────────────────────────────────────┐
-│  Multi-source evidence capture          │
-│  Match telemetry · Stats kill feed ·    │
-│  Performance counters · Raw Input trace │
-│  · screen recording                     │
-└─────────────────────────────────────────┘
-      ▼
-┌─────────────────────────────────────────┐
-│  Deterministic analysis + generic CV    │
-│  Kinematic metrics · target detection · │
-│  hit detection · offset vectors ·       │
-│  switching cadence · tracking error     │
-└─────────────────────────────────────────┘
-      ▼
-┌─────────────────────────────────────────┐
-│  AI Coach walkthrough                   │
-│  reads real data → points out issues →  │
-│  @ video moments → training advice →    │
-│  tracks your progress                   │
-└─────────────────────────────────────────┘
-```
+For the updated workspace, automatic first-run review and replay navigation, use the [Windows release](https://github.com/Clickist/Aiming-cookie/releases/latest). See the [v1.5.0 release notes](https://github.com/Clickist/Aiming-cookie/releases/tag/v1.5.0) for details.
 
-## Core capabilities
+The public desktop client source here corresponds to **v1.4.23**, as shown in the [Tauri configuration](webapp/frontend/src-tauri/tauri.conf.json). Building it produces a different client from the newer installer. The badge above tracks the latest GitHub release.
 
-### 🎯 Millisecond telemetry — the core differentiator
+- **Run and test** · The [development guide](docs/DEVELOPMENT.md) covers prerequisites, startup commands and tests (in Chinese).
+- **Explore the code** · Follow the data from [telemetry capture](telemetry_capture/) through [run analysis](kovaak_tracker/) to the [coach runtime](webapp/coach-runtime/).
+- **Author a knowledge pack** · Start with the [template](sdk/knowledge-pack/template/). Use the [data reference](sdk/knowledge-pack/docs/data-reference.en.md) and [pack specification](sdk/knowledge-pack/SPEC.en.md) to turn your coaching experience into rules the coach can use.
 
-Score panels tell you "how it went"; telemetry answers "what actually happened on screen and in your hand":
+## License and credits
 
-- **Fully automatic capture**: KovaaK's stats kill feed, score counters, match telemetry, and window recordings are ingested automatically as you play; source files are fingerprinted, so a single modified byte gets caught
-- **Complete ground truth for every target**: when each target appeared, where, how it moved, how big it was, when it was destroyed — all from the game's own data, never estimated from pixels; target sizes come straight from the scenario definition
-- **Windows Raw Input** (opt-in authorization): true OS-level mouse signal at 1 ms sampling — not an in-game interpolated approximation
-- **Metrics computed from ground truth**: per-shot hit/miss, angular error at the kill moment, tracking-error curves, target-switching time — all derived from target ground truth plus raw input; hit calling treats telemetry as authoritative, and angular measurements reach sub-degree precision
-- **One shared millisecond timeline**: all evidence is mutually aligned, so every second the Coach points at matches the video
+The source in this repository is licensed under [GPL-3.0-or-later](LICENSE). Thanks to [RefleK's](https://github.com/ARm8-2/refleks) and [pi](https://pi.dev). See [NOTICE](NOTICE) for third-party credits and licenses.
 
-### 👁️ Generic vision analysis — target-seeing fallback and supplement
-
-For runs where telemetry is unavailable (old saves, special scenarios), the vision pipeline rebuilds evidence independently from the recording:
-
-- **All-scenario coverage**: static clicking (flicking / target punching), dynamic clicking (moving targets), switching, and tracking — any map, no pre-configuration
-- **Zero training, zero model files**: built on a closed three-shape prior (KovaaK's targets are only spheres, vertical capsules, or humanoids) plus color hypothesis sets that discover target colors automatically; pure classic CV, deterministic and reproducible
-- **Behavioral detail**: crosshair-correction shapes, switching trajectories, and other pixel-level evidence, cross-checkable against telemetry
-- **Honest degradation**: every run carries quality gates (target-color confidence, kill-pairing rate, coverage); runs it cannot read (e.g. firework-particle scenarios) never produce made-up visual conclusions
-
-### 🧠 Evidence-driven AI Coach
-
-Connect your own LLM provider (OpenAI-compatible protocol), or use the Aiming Cookie hosted service (beta), and:
-
-- **Teaching grounded in facts**: the Coach reads analysis evidence through controlled tools (metrics, events, distributions) instead of guessing; coaching terminology follows a community-reviewed glossary (flick / settle / target switching), applied consistently
-- **@-tagged video replay**: when it says "watch your correction in these 3 seconds", click the @ marker to jump straight to that moment in the recording
-- **Training loop**: training plans generated from diagnoses → completion tracking → retest comparisons
-- **Scenario deep-links**: search KovaaK's official library (170,000+ scenarios) in one click; a recommended scenario launches straight into KovaaK's after your confirmation
-- **Local knowledge base**: built-in aiming theory, KovaaK's data interpretation, and gear (mouse / mousepad) selection knowledge in structured form; the Coach must consult the library before teaching, and says so when it cannot find an answer
-- **Long-term view**: cross-run trends and history comparisons are the Coach's job — you never have to dig through old records
-
-### 🔒 Local-first privacy
-
-- Single-user desktop app: runs, analyses, conversations, and knowledge all stay on your machine as human-readable, backable-up JSON files (`%APPDATA%`)
-- Only two kinds of automatic network activity exist: version-update checks and KovaaK's version-offset table fetches — neither touches your training data
-- Everything else is your call: model traffic goes only to the provider you configured (or the hosted service during the beta); diagnostic bundles are sent only when you manually click "Upload"
-
-## Interface tour
-
-Three everyday surfaces, no dashboard clutter:
-
-- **Coach**: the conversation, your current training plan, and the run mounted into "this discussion" (click to open its recording)
-- **History**: per-run timeline, analysis status, and video playback
-- **Analysis workspace**: diagnosis / video player / data view in three columns, drill down from any metric
-
-## Current status
-
-**v1.3.2 released** (the installer and auto-updates are distributed via the official website; the installer is unsigned — SmartScreen will ask you to choose "Run anyway").
-
-- ✅ Four-source capture, generic vision analysis, full Coach capabilities, auto-update — all verified on real machines
-- 🚧 Known limitations: analyses that include video take 1–2 minutes (with a progress display); hit detection has a ±10 px visual gray zone; the installer is unsigned
-- 📋 Detailed status and blockers: [`docs/PROGRESS.md`](docs/PROGRESS.md) (Chinese)
-
-## Quick start
-
-**Everyday users**: download the installer from [aimingcookie.com](https://aimingcookie.com) → install → configure an LLM provider in Settings → authorize Raw Input and window capture → open KovaaK's and play.
-
-**Running from source / development**: see [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) (Chinese) for the three-process startup, test commands, and Tauri packaging.
-
-## Tech stack
-
-| Layer | Tech | Notes |
-|---|---|---|
-| Desktop shell | Tauri (Rust) | Window capture, Raw Input, local tokens, subprocess orchestration |
-| Backend | Python FastAPI | Analysis task queue, KovaaK's ingestion, deterministic analysis pipeline |
-| Coach runtime | Bun/Node sidecar | LLM conversation orchestration, controlled tools, JSONL session persistence |
-| Vision | OpenCV classic CV | Three-shape classification + color hypothesis sets, no neural networks |
-| Frontend | Next.js | Coach / History / analysis workspace |
-| Data | Local JSON files | No database; human-readable and backable up |
-
-Data contracts are governed as "frozen contracts": key schemas are explicitly versioned (`*.v1`), and upgrades must go through version evolution rather than silent rewrites.
-
-## Repository layout
-
-| Path | Responsibility |
-|---|---|
-| `kovaak_tracker/` | Deterministic analysis and vision domain logic (kinematics, CV, evidence contracts) |
-| `telemetry_capture/` | Match telemetry capture and KovaaK's version adaptation |
-| `webapp/backend/` | FastAPI, task queue, KovaaK's ingestion, Coach orchestration |
-| `webapp/coach-runtime/` | Node Coach sidecar (conversation, tools, knowledge base) |
-| `webapp/frontend/` | Next.js frontend and the Tauri desktop shell |
-| `third_party/pi/` | The Pi runtime source baseline maintained by this project |
-| `design/` | Official landing page and historical design drafts |
-| `scripts/` | Build, packaging, and e2e helper scripts |
-| `docs/` | Product, architecture, roadmap, progress, and historical material |
-| `tests/`, `webapp/tests/` | Core and web/desktop regression tests |
-
-## Documentation
-
-Most project documents are written in Chinese:
-
-- Product goals & scope: [`docs/PRD.md`](docs/PRD.md)
-- System boundaries & data contracts: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
-- Install, startup, testing: [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)
-- Delivery order: [`docs/ROADMAP.md`](docs/ROADMAP.md) · Current snapshot: [`docs/PROGRESS.md`](docs/PROGRESS.md)
-- Documentation index: [`docs/README.md`](docs/README.md)
-
-## License
-
-This project is open-sourced under [GPL-3.0-or-later](LICENSE). Third-party attributions are listed in [NOTICE](NOTICE):
-
-- [RefleK's](https://github.com/ARm8-2/refleks) (GPL-3.0): the field mapping in the KovaaK's `.perf` score parser is adapted from its implementation — see [`kovaak_tracker/performance_parser.py`](kovaak_tracker/performance_parser.py)
-- [pi (Pi Agent Harness)](https://pi.dev) (MIT): vendored at [`third_party/pi/`](third_party/pi/)
-
-This is an independent personal project with no affiliation to KovaaK's / FPS Aim Trainer, Steam, or Valve.
-
----
-
-*The capabilities described in this README reflect the current code, tests, and real-machine results.*
+Aiming Cookie is an independent project with no affiliation with KovaaK's, Steam or Valve.
