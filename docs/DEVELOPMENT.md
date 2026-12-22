@@ -1,6 +1,6 @@
 # Aiming Cookie 开发指南
 
-本文件只维护本地开发、运行、测试和代码入口。产品范围看 [`PRD.md`](PRD.md)，架构边界看 [`ARCHITECTURE.md`](ARCHITECTURE.md)，当前状态看 [`PROGRESS.md`](PROGRESS.md)。打全量安装包并发布的流程（打包/安装/发布/更新通道）见 [`RELEASE.md`](RELEASE.md)。
+本文件只维护本地开发、运行、测试和代码入口。产品范围看 [`PRD.md`](PRD.md)，架构边界看 [`ARCHITECTURE.md`](ARCHITECTURE.md)，当前状态看 [`PROGRESS.md`](PROGRESS.md)。Windows 本地构建与验证见 [`RELEASE.md`](RELEASE.md)。
 
 ## 1. 环境与依赖
 
@@ -208,7 +208,7 @@ KovaaK 本地 ingestion 由 Desktop runtime 在启动时管理：
 
 ### 透明联盟转链 Worker（affiliate-worker）
 
-`affiliate-worker/` 是部署在 `affiliate.example.invalid` 的 Cloudflare Worker（淘宝联盟/拼多多转链），被 coach-runtime 的 `purchase_links.lookup` 经 `webapp/coach-runtime/src/affiliate-native.ts` 调用（服务地址与 token 读 `config/affiliate-service.json`）。它的部署、Secrets 与冒烟命令以 [`../affiliate-worker/README.md`](../affiliate-worker/README.md) 为准，此处不复制长期正文。
+[`services/affiliate-worker/`](../services/affiliate-worker/) 是可选的 Cloudflare Worker（淘宝联盟/拼多多转链），被 coach-runtime 的 `purchase_links.lookup` 经 `webapp/coach-runtime/src/affiliate-native.ts` 调用（服务地址与 token 读 `config/affiliate-service.json`）。
 
 ## 4. 常用验证
 

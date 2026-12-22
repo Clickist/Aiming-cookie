@@ -623,7 +623,7 @@ async def test_replay_faults_preserve_analysis_and_coach_evidence(
     run, stats, performance, trace = await _complete_multimodal_run(
         tmp_path, user_id=owner, source_key=fault,
     )
-    fixtures = Path(__file__).resolve().parents[2] / "data"
+    fixtures = Path(__file__).resolve().parents[2] / "examples"
     official_stats = fixtures / "1wall 6targets small - Challenge - 2026.06.23-23.44.51 Stats.csv"
     stats.write_bytes(official_stats.read_bytes())
     performance.unlink()

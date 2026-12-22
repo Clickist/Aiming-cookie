@@ -34,7 +34,7 @@
 
 ## 2. 为什么做（原始设想）
 
-**创始人的痛**：点点自己是 KovaaK's 玩家（DPI 1600 / 51cm per 360° / FOV 103），苦于瞄准训练缺乏**客观、可量化、个性化**的诊断。现有方案两层都是主观的：社区只有主观体感交流（"今天手感好""感觉甩过了"），没有数据化反馈；**个人教练的教学也凭经验感觉，无法量化**——两层都缺客观数据。学术运动科学有成熟指标（SPARC、Fitts throughput、submovement）但没人产品化给玩家。Aiming Cookie 凭运动学数据做诊断，比主观经验更客观、更科学。
+**训练反馈**：KovaaK's 玩家在瞄准训练中缺乏**客观、可量化、个性化**的诊断。现有方案两层都是主观的：社区只有主观体感交流（"今天手感好""感觉甩过了"），没有数据化反馈；**个人教练的教学也凭经验感觉，无法量化**——两层都缺客观数据。学术运动科学有成熟指标（SPARC、Fitts throughput、submovement）但没人产品化给玩家。Aiming Cookie 凭运动学数据做诊断，比主观经验更客观、更科学。
 
 **核心信念**：
 1. **公平指标**——跨距离/速度可比的运动学量（decel_frac / SPARC / linearity / throughput），比"命中率"更诚实地暴露问题
@@ -422,9 +422,9 @@ Provider OAuth/device-code 若被支持，必须通过经过审查的 Desktop/lo
 
 ## 14. 决策日志（关键选择 + 为什么）
 
-- **Coach 讲解富展示采用 OpenUI 而非 ZCode 式沙箱 HTML**（2026-10-28，点点拍板）：Coach 生成富 UI 的技术路线选 [OpenUI](https://github.com/thesysdev/openui)（MIT）——模型输出受控 OpenUI Lang DSL，前端渲染成自有白名单 React 组件，而不是 ZCode 的"模型写任意 HTML + 重沙箱隔离"。为什么：受限组件收窄执行面（只渲染宿主注册的组件，字符串仍需转义、动作仍需校验，既有"任意 HTML 渲染＝XSS 面"红线保持、零 iframe、CSP 不变）、React 生态现成（@openuidev/react-lang + react-ui，MIT）、内联聊天流呈现契合讲解场景；ZCode 式沙箱对单用户桌面产品是纯成本。模型侧（GLM）已掌握 OpenUI Lang，不做遵守度验证（点点拍板：只做客户端兼容）。渲染效果优先级低于诚实呈现：解析失败/组件无效/超预算必须显式降级并给 cause，不让旧快照冒充本轮结果。
+- **Coach 讲解富展示采用 OpenUI 而非 ZCode 式沙箱 HTML**（2026-10-28）：Coach 生成富 UI 的技术路线选 [OpenUI](https://github.com/thesysdev/openui)（MIT）——模型输出受控 OpenUI Lang DSL，前端渲染成自有白名单 React 组件，而不是 ZCode 的"模型写任意 HTML + 重沙箱隔离"。为什么：受限组件收窄执行面（只渲染宿主注册的组件，字符串仍需转义、动作仍需校验，既有"任意 HTML 渲染＝XSS 面"红线保持、零 iframe、CSP 不变）、React 生态现成（@openuidev/react-lang + react-ui，MIT）、内联聊天流呈现契合讲解场景；ZCode 式沙箱对单用户桌面产品是纯成本。模型侧（GLM）已掌握 OpenUI Lang，不做遵守度验证（只做客户端兼容）。渲染效果优先级低于诚实呈现：解析失败/组件无效/超预算必须显式降级并给 cause，不让旧快照冒充本轮结果。
 
-- **Windows 正式版默认以管理员权限启动**（2026-10-27，点点拍板）：程序启动时通过标准 Windows UAC 请求管理员权限，壳及其采集、分析与 Coach 子进程在同一权限下运行，避免游戏已提权而 AC 普通运行导致输入轨迹或遥测读取缺失；不绕过 UAC。拒绝授权则不启动，非管理员 Windows 账号需要管理员凭据；若使用另一个管理员账号运行，本地 profile 按该账号归属。采集仍须单独 opt-in，UAC 同意不替代采集授权。安装范围继续按当前用户保留，覆盖安装与卸载在关闭已提权进程时按需申请权限。
+- **Windows 正式版默认以管理员权限启动**（2026-10-27）：程序启动时通过标准 Windows UAC 请求管理员权限，壳及其采集、分析与 Coach 子进程在同一权限下运行，避免游戏已提权而 AC 普通运行导致输入轨迹或遥测读取缺失；不绕过 UAC。拒绝授权则不启动，非管理员 Windows 账号需要管理员凭据；若使用另一个管理员账号运行，本地 profile 按该账号归属。采集仍须单独 opt-in，UAC 同意不替代采集授权。安装范围继续按当前用户保留，覆盖安装与卸载在关闭已提权进程时按需申请权限。
 
 - **桌面 hybrid 而非纯 web**：省分析服务器成本 + 解并发；LLM 支持用户自带 Provider、本地模型与官方托管服务（2026-09 起上线，见 §9.1）；账号体系随官方托管服务上线并运营（2026-10-11 拍板承认既成事实），不做账号型云同步；资产演进不浪费
 - **开源免费 + 透明联盟佣金**（2026-07-13）：分析、Coach、History、训练计划和产品命令不设付费墙；用户自行承担其所选第三方 provider 的可能费用。只有当证据与上下文支持外设可能成为限制时才可推荐商品，官方联盟链接可产生佣金，但佣金不得影响诊断、推荐触发或排序
@@ -435,7 +435,7 @@ Provider OAuth/device-code 若被支持，必须通过经过审查的 Desktop/lo
 - **开场分析一次性、成绩层为界**（2026-09-13）：Onboarding 后首启自动创建「开场分析」会话（不设跳过键，切走即跳过）；分析只用成绩层数据（Stats/Perf、社区基准 S2 段位、时长、进步曲线）与用户自评，禁止动作层断言；具体处方保留给 Run 分析管线，开场只给类别级「下一步」；用户基本信息以白名单 JSON（`config/user-profile.json`）承载。数据边界依据：开场时点尚无 Raw Input/遥测证据，低层路径只能声明其实际支撑的结论。
 - **第三方知识包与知识库 SDK**（2026-09-20）：教练知识库支持第三方知识包：整库替换 + 档切换，官方知识库是默认常驻档，激活哪份用哪份，不做叠加合并，坏包 fail-closed 回退官方档。知识包内容分两层：数据→现象映射（哪些指标形态说明什么问题、怎么练）与类 Wiki 知识（讲解正文）。处方能力开放：第三方包可用 `scenario_prescription`，但只能引用官方场景 registry 已审核场景，不能自造场景档案。v1 只做本地导入（作者自行分发 zip/仓库），在线知识商店后置（候选 Cloudflare 静态分发方案，未定案）；配套 SDK（包格式规范 + 模板 + 校验器）置于主仓库 `sdk/knowledge-pack/`，面向第三方瞄准作者。为什么：让社区瞄准知识作者能替换"讲什么、怎么练"，而不动摇测量与诊断的确定性根基。
 - **外部遥测通道与 telemetry_multimodal 档回写上游文档**（2026-09-30，补录）：目标侧证据来源确立为外部遥测优先——2026-08-31 落地导入合同（cleaned 轮次配对为 ExternalTelemetryRun）、2026-09-01 `telemetry_multimodal` 档入源门（源门最高优先：配对遥测 + Stats + Performance + canonical window，视频与 Raw Input 非必需）、2026-09-06 采集工具随产品接线（RPM 目标/相机 + OS Raw Input 三通道伴生常驻）。档位序更正为 `telemetry_multimodal > multimodal > input_native > video_fallback`；目标/准星相对误差首选来自遥测真值投影，MP4/CV 预处理降为回退与行为细节来源。依据：09-06 采集接线与实机两局真打全链验收（分析均 telemetry_multimodal 档）的既成事实；本条为该能力回写 PRD 的决策补录，导入与数据合同见 `docs/EXTERNAL_TELEMETRY_IMPORT.md`。为什么：目标位置（含未命中目标的出生/轨迹/存活）是公平指标与目标侧诊断的基础事实；RPM 只读、零注入零写入，本地单用户尺度下风险可接受。
-- **本地 CV 视频分析退役，档位收敛为遥测/输入原生两档**（2026-10-24，点点拍板）：`multimodal` 与 `video_fallback` 两档不再产出，本地 CV 视觉预处理（视频 pan/tracking CV 子进程与 generic static clicking 视觉兜底）与手动 `MP4 + Stats` 上传 fallback 一并退役；自动降级序收敛为 `telemetry_multimodal > input_native`，两档均不可用时不创建分析，由 Coach 说明缺失来源与修复动作。MP4 保留的产品角色只有给人看的直观回放与问题定位，不再是任何分析路径的输入；目标侧数值证据的唯一许可是配对外部遥测真值投影。历史记录中的 `multimodal` / `video_fallback` 档位值永久可读。依据：目标侧真值自 2026-09-30 起已由遥测投影承担，CV 仅为无遥测局的回退，而现场视频分析实际已不可用，继续捆绑 CV 只使安装包多出约 53MB 并扩大维护面。待定项已于同日续拍板：遥测与 Raw Input 均不可用的局（含仅 Stats / Stats+MP4）**不设 outcome-only 兜底档，直接由源门拦下、不创建分析**，由 Coach 说明缺失来源与修复动作——证据全坏时分析没有价值，空的完成记录不优于诚实的拦截。经核档位代码：不存在 stats-only 分析档（video_fallback 同样要求受管 MP4），安装前导入的纯 Stats 文件在今天实际就不可分析，本文此前声称的 stats-only 路径系文档超前于代码，本条确认其为展示记录。
+- **本地 CV 视频分析退役，档位收敛为遥测/输入原生两档**（2026-10-24）：`multimodal` 与 `video_fallback` 两档不再产出，本地 CV 视觉预处理（视频 pan/tracking CV 子进程与 generic static clicking 视觉兜底）与手动 `MP4 + Stats` 上传 fallback 一并退役；自动降级序收敛为 `telemetry_multimodal > input_native`，两档均不可用时不创建分析，由 Coach 说明缺失来源与修复动作。MP4 保留的产品角色只有给人看的直观回放与问题定位，不再是任何分析路径的输入；目标侧数值证据的唯一许可是配对外部遥测真值投影。历史记录中的 `multimodal` / `video_fallback` 档位值永久可读。依据：目标侧真值自 2026-09-30 起已由遥测投影承担，CV 仅为无遥测局的回退，而现场视频分析实际已不可用，继续捆绑 CV 只使安装包多出约 53MB 并扩大维护面。待定项已于同日续拍板：遥测与 Raw Input 均不可用的局（含仅 Stats / Stats+MP4）**不设 outcome-only 兜底档，直接由源门拦下、不创建分析**，由 Coach 说明缺失来源与修复动作——证据全坏时分析没有价值，空的完成记录不优于诚实的拦截。经核档位代码：不存在 stats-only 分析档（video_fallback 同样要求受管 MP4），安装前导入的纯 Stats 文件在今天实际就不可分析，本文此前声称的 stats-only 路径系文档超前于代码，本条确认其为展示记录。
 - **Provider-first onboarding 是硬门槛**（2026-08-09）：首次启动先说明 Coach 价值、Provider 成本和数据边界；连接 Provider 后才进入 Coach-backed 分析。Provider 不可用时采集可继续，但不生成 Provider-less Analysis 或报告；后续回访从既有入口恢复连接
 - **Pi catalog 与本地 credential**（2026-07-13）：pinned Pi built-in provider/model catalog 就是产品 catalog，不维护 Aiming Cookie allow-list；支持自定义 OpenAI-compatible profile。API key 可作为 local-first 权衡明文保存在本地 config/provider.json，secure store 不是前置 Gate，但 secret 绝不进入 AnalysisResult、Coach 上下文/消息、普通日志、诊断或导出
 - **v1 → B → C 分阶段**：v1 建立开源免费的完整 Coach 闭环；B 深化长期档案、训练计划和复测体验；C 在保持信任边界的前提下接通经验证的外设目录与透明联盟链接

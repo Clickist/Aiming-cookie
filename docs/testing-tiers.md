@@ -17,7 +17,7 @@ L4 六段清单中，🔁 = 可自动化（脚本/CDP 断言），✋ = 必须�
 
 ## 2. L1–L3 维护规则
 
-- **L1**：按改动范围跑最小相关集；发版前跑全量。入口见 `DEVELOPMENT.md` §4。规则：改 `coach-runtime` 源码必须重编 sidecar 才算验证过；改 `webapp/backend/**` 必须重建 runtime 镜像。验收一律真机 **CUA 操作 + CDP 观察**（L2/L3/L4；2026-10-27 点点定稿）。
+- **L1**：按改动范围跑最小相关集；发版前跑全量。入口见 `DEVELOPMENT.md` §4。规则：改 `coach-runtime` 源码必须重编 sidecar 才算验证过；改 `webapp/backend/**` 必须重建 runtime 镜像。验收一律真机 **CUA 操作 + CDP 观察**（L2/L3/L4；2026-10-27）。
 - **L2**：每新增一个用户可见能力，配套加一个 fixture 驱动的 `real Tauri` 用例，保持"新功能不裸奔进 L3"。现有用例：desktop-matrix（能力矩阵）、desktop-managed-media（媒体播放降级）、interaction-polish×2（布局/表面）、desktop-coach-provider（真 Provider 回合，field test）、diagnostics-export-live（诊断包）、packaged-release（打包版渲染冒烟）。
 - **L3**：补建打包版功能套件——静默装出包→起 CDP→复跑 L2 的 fixture 驱动用例（desktop-matrix、managed-media、interaction-polish、诊断包导出）。打包版 WebView 与 dev 版同源，用例理论可复用；跑不通处即"打包环境分歧"暴露点。现有入口：`test-windows-installer.ps1 -InstallSmoke -WebViewSmoke` 已能静默装+起 CDP+跑 packaged-release.spec.ts，扩展其 spec 集即可。
   ⚠️ **已知缺陷（2026-09-15 实锤）**：该脚本的 APPDATA 环境变量隔离对 Tauri 数据无效——Windows 上 `app_data_dir` 走 Known Folder（`DEVELOPMENT.md` 打包铁律同源问题），打包冒烟实际跑在真实 profile 上，断言仅"产品表面渲染"所以未露馅。真隔离需 identifier 覆盖构建（L4-D3 同款 `com.aimingcookie.l4smoke` 做法）；改造前不要把该冒烟当"全新环境"证据。
@@ -252,7 +252,7 @@ Coach 的 9 个 skill（`coach-runtime/prompts/skills/`）分三类：引导类�
 
 R2 三件套与落地页切换确认（发版 runbook 步骤清单化）、git tag、内测公告（含应用内更新公告待办）。
 
-## 4. 执行模式（2026-09-15 点点委托按推荐默认执行，可随时翻）
+## 4. 执行模式（2026-09-15）
 
 - **全量触发**：大版本（能力新增/合同变更）跑 D1–D6 全量。
 - **抽测触发**：小修补版只跑 D1 + D2-1 + D5 + D4 按本次改动范围选 2-3 条；D2-3 覆盖升级、D3 首启链每 2-3 个版本回归一轮。

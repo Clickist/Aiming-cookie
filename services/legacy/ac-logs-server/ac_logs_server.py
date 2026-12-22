@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Aiming Cookie 诊断日志接收服务（部署在洛杉矶机 /opt/ac-logs）。
+"""Aiming Cookie 诊断日志接收服务（已由 Worker 替代）。
 
 只监听 127.0.0.1:8787，公网入口是 Cloudflare Tunnel（logs.aimingcookie.com）。
 零第三方依赖（Python 3.12 stdlib），由 systemd 单元 ac-logs.service 常驻。
 
-防滥用四层（2026-09-13 点点拍板补齐；数字对真实用量留 >=100x 余量）：
+防滥用四层：
   1. 幂等去重：同字节内容 sha256 命中近 1000 条 → 返回原编号，不重复落盘；
   2. 单 IP 限频：滑动窗口 10 次/小时（CF-Connecting-IP），超出 429 + Retry-After；
   3. 全局日额度：北京时间单日 200MB，超出 503 次日自恢复；incoming 总量 1GB 熔断；

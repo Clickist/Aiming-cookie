@@ -1,6 +1,6 @@
 # Aiming Cookie Desktop Design System
 
-> **定位：前端视觉实现合同。** 页面骨架和交互关系看 [`frontend-uiux-design.md`](frontend-uiux-design.md)，视觉意图和语义色板看 [`../DESIGN-cursor.md`](../DESIGN-cursor.md)。本文规定前端如何把这些决策实现成 token、主题和组件。
+> **定位：前端视觉实现合同。** 页面骨架和交互关系看 [`frontend-uiux-design.md`](frontend-uiux-design.md)，视觉意图和语义色板看 [`DESIGN-cursor.md`](DESIGN-cursor.md)。本文规定前端如何把这些决策实现成 token、主题和组件。
 
 ## 1. Authority and current state
 

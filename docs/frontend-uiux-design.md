@@ -2,7 +2,7 @@
 
 > **状态：active 产品设计合同。** 本文冻结已经确认的桌面应用骨架、页面关系和 Coach-first 主工作区；第 8 节列出的未冻结内容不构成实施授权。
 >
-> **边界：** 本文展开 [`PRD.md`](PRD.md)，不得改写产品范围。视觉方向看 [`../DESIGN-cursor.md`](../DESIGN-cursor.md)，token/组件实现看 [`design-system.md`](design-system.md)，当前完成度看 [`PROGRESS.md`](PROGRESS.md)。旧 IA 与 persistent-Coach specs 已退役；若历史材料与本文冲突，以 PRD 和本文为准。
+> **边界：** 本文展开 [`PRD.md`](PRD.md)，不得改写产品范围。视觉方向看 [`DESIGN-cursor.md`](DESIGN-cursor.md)，token/组件实现看 [`design-system.md`](design-system.md)，当前完成度看 [`PROGRESS.md`](PROGRESS.md)。旧 IA 与 persistent-Coach specs 已退役；若历史材料与本文冲突，以 PRD 和本文为准。
 >
 > **不包含：** 具体视觉值、组件库、代码结构、收费额度、后端 schema 和施工步骤。本文本身不授权编码；实施按当前任务、上游合同、代码和测试推进。
 >
@@ -366,7 +366,7 @@ Analysis、Run、Raw Input trace、自动 Run-owned MP4、用户 Stats / Perform
 
 第一版不提供模糊的“一键清空所有数据”，也不自动删除最旧 Run。Storage 显示总占用以及 Run 录像、Raw trace、Analysis artifacts、未完成采集数据的分类占用；用户可按 Run 分别移除自动 MP4、Raw trace 或未完成采集数据，手动 UI 确认或 Coach 主动提议前必须说明对未来 Analysis mode、回放和既有引用的影响；当前 Coach 消息已明确指定的已注册删除操作不再重复确认。Run metadata、Analysis 记录和用户 Stats / Performance 原文件保留。精确事务与恢复由后续 implementation plan 冻结。
 
-Analysis artifacts 的合法清理路径（2026-10-11 点点拍板，补本节原空白）有二：**随 Run 删除级联**（见上表 Run metadata 行）与**总量上限自动清理**——分析产物目录总占用默认上限 10GB，超限从最旧的分析产物开始删除；上限可在设置调整或整体关闭，每次自动清理写日志（删了哪些、释放多少）并在设置留痕展示。上限自动清理只删 Analysis artifacts（含无记录的孤立分析产物，进行中的分析永不触碰），绝不静默清 Run 录像与 Raw trace——那些是用户证据，只有用户手动删除动作才能移除。
+Analysis artifacts 的合法清理路径（2026-10-11）有二：**随 Run 删除级联**（见上表 Run metadata 行）与**总量上限自动清理**——分析产物目录总占用默认上限 10GB，超限从最旧的分析产物开始删除；上限可在设置调整或整体关闭，每次自动清理写日志（删了哪些、释放多少）并在设置留痕展示。上限自动清理只删 Analysis artifacts（含无记录的孤立分析产物，进行中的分析永不触碰），绝不静默清 Run 录像与 Raw trace——那些是用户证据，只有用户手动删除动作才能移除。
 
 ## 4. Coach 主工作区与会话 rail
 
@@ -415,7 +415,7 @@ Coach 对话顶部必须显示：
 - 当前正在查看的分析；
 - “开始新话题”等低频操作入口。
 
-顶栏不显示 Coach 名称（2026-09-13 点点拍板：会话标题与状态点已承担该职责，不加名称元素）。
+顶栏不显示 Coach 名称（2026-09-13：会话标题与状态点已承担该职责，不加名称元素）。
 
 Coach 必须让用户看懂“它现在在看什么”。当前可见上下文分为两层：
 
@@ -723,4 +723,4 @@ Desktop 与 Web 使用同一套产品结构、术语、视觉语言和页面职�
 - 自动采集、Run 选择与存储合同：[`archive/superpowers/specs/2026-07-17-automatic-run-capture-design.md`](archive/superpowers/specs/2026-07-17-automatic-run-capture-design.md)；
 - 已完成的 tests-first 施工合同：[`archive/completed/plans/2026-07-13-frontend-product-reconstruction.md`](archive/completed/plans/2026-07-13-frontend-product-reconstruction.md)。
 
-原 prototype 只提供过能力接线证据，不作为正式设计起点；它已在 frontend reconstruction Task 1 经点点确认范围后删除。Task 2–7 已按本设计合同逐项授权、实现并完成当前 Browser/Desktop 自动化验收；正式产品路由、capability adapters 与 Tauri/runtime 均已存在。后续不得恢复 prototype，也不得把已完成 plan 当作新增 UI 或发布工程的授权入口。
+原 prototype 只提供过能力接线证据，不作为正式设计起点；它已在 frontend reconstruction Task 1 确认范围后删除。Task 2–7 已按本设计合同逐项授权、实现并完成当前 Browser/Desktop 自动化验收；正式产品路由、capability adapters 与 Tauri/runtime 均已存在。后续不得恢复 prototype，也不得把已完成 plan 当作新增 UI 或发布工程的授权入口。

@@ -34,7 +34,7 @@ def _make_stats(config: dict[str, str]) -> KovaaKStats:
 ])
 def test_parse_stats_bytes_matches_file_parser(encoding, bom):
     source = Path(
-        "data/1wall 6targets small - Challenge - 2026.06.23-23.44.51 Stats.csv"
+        "examples/1wall 6targets small - Challenge - 2026.06.23-23.44.51 Stats.csv"
     )
     from_file = parse_stats_csv(source)
     text = source.read_text(encoding="utf-8-sig")
@@ -48,7 +48,7 @@ def test_parse_stats_bytes_matches_file_parser(encoding, bom):
 
 
 def test_truncated_utf16_stats_rejects_partial_code_unit():
-    source = Path("data/1wall 6targets small - Challenge - 2026.06.23-23.44.51 Stats.csv")
+    source = Path("examples/1wall 6targets small - Challenge - 2026.06.23-23.44.51 Stats.csv")
     data = codecs.BOM_UTF16_LE + source.read_text(encoding="utf-8-sig").encode("utf-16-le")
     with pytest.raises(ValueError, match="UTF-16"):
         parse_stats_bytes(data[:-1])
@@ -209,7 +209,7 @@ def test_challenge_start_property_raises_value_error_for_missing_key():
 
 
 def test_kill_table_matches_official_rows_and_supports_positional_access():
-    csv = Path("data/1wall 6targets small - Challenge - 2026.06.23-23.44.51 Stats.csv")
+    csv = Path("examples/1wall 6targets small - Challenge - 2026.06.23-23.44.51 Stats.csv")
     stats = parse_stats_csv(csv)
     kills = stats.kills
     assert len(kills.index) == int(stats.summary["Kills"]) == 114

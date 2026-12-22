@@ -1,8 +1,6 @@
-# affiliate-links —— 型号→购买链接微服务
+# 外设购买链接查询
 
-Cloudflare Worker：输入鼠标品牌/型号，返回淘宝联盟（物料搜索，结果自带推广短链）
-和拼多多多多客（搜索+转链）的购买链接。联盟密钥全部存 Worker Secrets，客户端只拿短链，
-佣金归属与账号信息见内部运营文档。供 AC coach 与 mousedle（将来）共用。
+根据鼠标品牌和型号查询电商平台的推广链接。联盟凭据保存在服务端，客户端只接收查询结果。
 
 ## API
 
@@ -26,7 +24,7 @@ Cloudflare Worker：输入鼠标品牌/型号，返回淘宝联盟（物料搜�
 ## 部署
 
 ```bash
-cd affiliate-worker
+cd services/affiliate-worker
 npx wrangler deploy        # 自定义域名 affiliate.example.invalid（workers.dev 已关，国内不可达）
 ```
 
@@ -41,8 +39,3 @@ curl -q -X POST https://affiliate.example.invalid/links \
   -H "Content-Type: application/json" -H "x-ac-token: <token>" \
   -d '{"items":[{"brand":"Logitech","model":"G304"}]}'
 ```
-
-## 已知边界（2026-09-11）
-
-- 京东：转链接口只支持网站/APP 推广位（要 ICP 备案），B站媒体位不可转——不进本服务；
-  AC 侧继续用 marketplace-mapping 的静态直链做末位兜底（准确性未核验，被反爬拦无法批量验）。

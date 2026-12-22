@@ -145,7 +145,7 @@ test("header training card folds into a single header chip; discussion bar stays
 
 test("user bubbles adopt the pill-tier radius and menu items follow the nested formula", async () => {
   const themeCss = await source("ui/theme.css");
-  const cursorDoc = await source("../../DESIGN-cursor.md");
+  const cursorDoc = await source("../../docs/DESIGN-cursor.md");
   const styles = await source("components/task6/task6.css");
   // 新几何 token 三处家园同值登记
   assert.match(themeCss, /--radius-xl:\s*16px/);

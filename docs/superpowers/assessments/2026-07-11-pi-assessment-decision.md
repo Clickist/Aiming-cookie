@@ -2,7 +2,7 @@
 
 > **裁决人**：点点（产品）+ 本会话架构对账  
 > **上游证据**：`docs/superpowers/assessments/2026-07-11-pi-agent-coach-runtime-assessment.md`  
-> **Spike 证据**：`spikes/pi-coach-runtime/`（21 tests passed）
+> **Spike 证据**：`docs/archive/spikes/pi-coach-runtime/`（21 tests passed）
 
 ## 1. 裁决
 

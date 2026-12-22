@@ -87,7 +87,7 @@ test("the six parity tokens live only in their token homes", () => {
   // 颜色角色：ui/tokens.ts 双主题表 + DESIGN-cursor.md 色板行（两处值一致）。
   assert.equal(LIGHT_TOKENS["ring-color"], "#c83d00");
   assert.equal(DARK_TOKENS["ring-color"], "#ff8a5c");
-  const cursor = readFileSync(resolve(frontendRoot, "..", "..", "DESIGN-cursor.md"), "utf8");
+  const cursor = readFileSync(resolve(frontendRoot, "..", "..", "docs", "DESIGN-cursor.md"), "utf8");
   assert.match(cursor, /\| `ring-color` \| `#c83d00` \| `#ff8a5c` \|/);
   // 派生/规格型五枚：只在 theme.css :root 定义一次。
   const root = rootBlock();

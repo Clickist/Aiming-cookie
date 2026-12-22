@@ -41,7 +41,7 @@ const MODEL_CN = {
 // （2026-09-11，186 品牌 / 85 个中文别名；ZywOo 特补 Pulsar 派世联名词）。
 const BRAND_ALIASES = brandAliasesData;
 
-// 无官方淘宝/京东渠道的品牌（点点拍板 2026-09-12）：不出链，免得把人引去
+// 无官方淘宝/京东渠道的品牌：不出链，免得把人引去
 // 第三方代购。命中即返回 miss，由 Coach 降级链接手（建议用户自行搜索）。
 const NO_LINK_BRANDS = new Set(["vaxee", "finalmouse"]);
 
@@ -51,7 +51,7 @@ const DIRECT_AFFILIATES = {
   gwolves: {
     label: "G-Wolves 官方店",
     ref: "bzkvvtdy",
-    coupon: "click", // 点点的 ¥30 优惠码（GoAffPro 门户），/discount 路由自动挂券
+    coupon: "click", // 优惠码，/discount 路由自动挂券
     searchBase: "https://www.g-wolves.cn/search?q=",
     searchSuffix: "&options%5Bprefix%5D=last",
   },

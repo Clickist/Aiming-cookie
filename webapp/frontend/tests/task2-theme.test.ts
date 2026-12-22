@@ -88,7 +88,7 @@ test("primitives consume the executable scale instead of one-off sizes", () => {
 });
 
 test("executable token names match the approved visual contract", () => {
-  const visualContract = readFileSync(resolve(frontendRoot, "..", "..", "DESIGN-cursor.md"), "utf8");
+  const visualContract = readFileSync(resolve(frontendRoot, "..", "..", "docs", "DESIGN-cursor.md"), "utf8");
   const documentedNames = Array.from(
     visualContract.matchAll(/^\| `([^`]+)` \| `#[0-9a-f]{6}` \| `#[0-9a-f]{6}`/gim),
   ).map((match) => match[1]);

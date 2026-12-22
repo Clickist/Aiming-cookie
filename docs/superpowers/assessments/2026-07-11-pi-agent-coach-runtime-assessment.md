@@ -2,7 +2,7 @@
 
 > **Assessment status:** evidence-backed architecture review only. It does not approve vendoring, a schema/API/UI migration, or execution of the retired Coach migration plan.
 >
-> **Evidence set:** `spikes/pi-coach-runtime/EVIDENCE.md`, the isolated Spike at `spikes/pi-coach-runtime/`, candidate source commit `3ea064ea2a0f01965923ce32e1bd17466c502b23`, and the source inventory/license notes adjacent to the Spike.
+> **Evidence set:** `docs/archive/spikes/pi-coach-runtime/EVIDENCE.md`, the isolated Spike at `docs/archive/spikes/pi-coach-runtime/`, candidate source commit `3ea064ea2a0f01965923ce32e1bd17466c502b23`, and the source inventory/license notes adjacent to the Spike.
 
 ## A. Executive decision
 
@@ -182,7 +182,7 @@ README claims or examples are not substitutes for source-backed and deployment-b
 
 ## K. License and dependency obligations
 
-The root candidate license is MIT with Mario Zechner copyright. No root `NOTICE` was found during the technical inventory. `spikes/pi-coach-runtime/assessment/license-notes.md` records direct dependencies for the five assessed packages.
+The root candidate license is MIT with Mario Zechner copyright. No root `NOTICE` was found during the technical inventory. `docs/archive/spikes/pi-coach-runtime/assessment/license-notes.md` records direct dependencies for the five assessed packages.
 
 This is a **technical inventory, pending legal review**, not a legal conclusion. Before source distribution or vendoring, the formal takeover work must generate a complete direct/transitive dependency inventory (including lockfile-resolved artifacts), identify licenses/notices/source-distribution obligations, define attribution placement, and obtain legal review.
 

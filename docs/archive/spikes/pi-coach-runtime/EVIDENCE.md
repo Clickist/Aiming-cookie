@@ -38,7 +38,7 @@ Result:
 PI_SOURCE_DIR=/tmp/aiming-cookie-pi-assessment \
 TSX_TSCONFIG_PATH=/tmp/aiming-cookie-pi-assessment/tsconfig.json \
 node --import /tmp/aiming-cookie-pi-assessment/node_modules/tsx/dist/loader.mjs \
-  --test spikes/pi-coach-runtime/test/*.test.ts
+  --test docs/archive/spikes/pi-coach-runtime/test/*.test.ts
 ```
 
 Final result: **21 passed, 0 failed, 0 cancelled, 0 skipped**.
@@ -49,7 +49,7 @@ Final result: **21 passed, 0 failed, 0 cancelled, 0 skipped**.
 git diff --check
 git status --short
 git diff --name-only -- webapp/backend webapp/frontend
-find spikes/pi-coach-runtime -type f \( -name '*.jsonl' -o -name '*.log' \) -print
+find docs/archive/spikes/pi-coach-runtime -type f \( -name '*.jsonl' -o -name '*.log' \) -print
 ```
 
 - `find` produced no runtime artifact output.
@@ -60,9 +60,9 @@ find spikes/pi-coach-runtime -type f \( -name '*.jsonl' -o -name '*.log' \) -pri
 
 The candidate source identity, package inventory, runtime/evidence-only/excluded boundaries, and technical license notes are recorded in:
 
-- `spikes/pi-coach-runtime/UPSTREAM.md`
-- `spikes/pi-coach-runtime/assessment/source-inventory.md`
-- `spikes/pi-coach-runtime/assessment/license-notes.md`
+- `docs/archive/spikes/pi-coach-runtime/UPSTREAM.md`
+- `docs/archive/spikes/pi-coach-runtime/assessment/source-inventory.md`
+- `docs/archive/spikes/pi-coach-runtime/assessment/license-notes.md`
 
 **Proven:** `packages/agent` exports the real `Agent`, tool lifecycle, JSONL session storage, `Session`, and `NodeExecutionEnv` used by the Spike. `packages/ai` supplies the real assistant message event stream used by the proxy bridge. See `packages/agent/src/index.ts`, `packages/agent/src/agent.ts`, `packages/agent/src/agent-loop.ts`, `packages/agent/src/harness/session/jsonl-storage.ts`, `packages/agent/src/harness/session/session.ts`, and `packages/ai/src/index.ts` in the pinned candidate.
 
@@ -146,7 +146,7 @@ No sample includes provider raw events, thinking, secrets, stack traces, absolut
 
 ## 5. Recovery evidence
 
-- `spikes/pi-coach-runtime/src/runtime-session.ts` calls the candidate `JsonlSessionStorage.create/open` and `Session` rather than implementing JSONL.
+- `docs/archive/spikes/pi-coach-runtime/src/runtime-session.ts` calls the candidate `JsonlSessionStorage.create/open` and `Session` rather than implementing JSONL.
 - The session header metadata is exactly `{ purpose: "pi-coach-runtime-spike" }`.
 - The transcript subscriber writes only Pi `message_end` messages whose roles are `user`, `assistant`, or `toolResult`.
 - Before a run, `run-spike.ts` appends `aiming_cookie_run.v0` with `{ run_id, status: "running" }`; after normal `agent_end` without assistant error it appends `completed`.
@@ -166,7 +166,7 @@ No sample includes provider raw events, thinking, secrets, stack traces, absolut
 
 ## 7. Changed files
 
-All implementation evidence is isolated under `spikes/pi-coach-runtime/`:
+All implementation evidence is isolated under `docs/archive/spikes/pi-coach-runtime/`:
 
 - Task 1: `UPSTREAM.md`; `assessment/source-inventory.md`; `assessment/license-notes.md`.
 - Task 2: `package.json`; `tsconfig.json`; `src/contracts.ts`; `src/pi-source.ts`; `src/fake-stream.ts`; `src/analysis-summary-tool.ts`; `src/event-mapper.ts`; `test/agent-loop.test.ts`; `test/event-mapper.test.ts`.

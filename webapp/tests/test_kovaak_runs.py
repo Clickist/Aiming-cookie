@@ -210,7 +210,7 @@ async def test_ingest_accepts_normalized_matching_scenario_identity(
 @pytest.mark.asyncio
 async def test_ingest_rejects_second_stats_source_for_same_run_identity(tmp_path: Path):
     fixture = Path(
-        "data/1wall 6targets small - Challenge - 2026.06.23-23.44.51 Stats.csv"
+        "examples/1wall 6targets small - Challenge - 2026.06.23-23.44.51 Stats.csv"
     ).resolve()
     first = tmp_path / "first Stats.csv"
     second = tmp_path / "second Stats.csv"
@@ -266,7 +266,7 @@ async def test_corrupt_session_file_is_skipped_by_run_lists():
 
 @pytest.mark.asyncio
 async def test_ingest_discovery_parses_existing_stats_fixture():
-    stats = Path("data/1wall 6targets small - Challenge - 2026.06.23-23.44.51 Stats.csv").resolve()
+    stats = Path("examples/1wall 6targets small - Challenge - 2026.06.23-23.44.51 Stats.csv").resolve()
     run = await kovaak_run_store.ingest_discovery(
         KovaaKFileDiscovery(stem="fixture", stats_path=stats),
     )
@@ -287,7 +287,7 @@ async def test_duplicate_stable_single_source_revision_is_a_database_noop(
     tmp_path: Path,
 ):
     fixture = Path(
-        "data/1wall 6targets small - Challenge - 2026.06.23-23.44.51 Stats.csv"
+        "examples/1wall 6targets small - Challenge - 2026.06.23-23.44.51 Stats.csv"
     ).resolve()
     stats = tmp_path / "stable Stats.csv"
     shutil.copyfile(fixture, stats)
@@ -4366,7 +4366,7 @@ async def test_stats_only_ingest_resolves_csv_only_alignment_window(
     if scene is not None:
         (tmp_path / "1wall 6targets small.sce").write_text(scene, encoding="utf-8")
     fixture = Path(
-        "data/1wall 6targets small - Challenge - 2026.06.23-23.44.51 Stats.csv"
+        "examples/1wall 6targets small - Challenge - 2026.06.23-23.44.51 Stats.csv"
     ).resolve()
     run = await kovaak_run_store.ingest_discovery(
         KovaaKFileDiscovery(
@@ -4410,7 +4410,7 @@ async def test_stats_only_reingest_reuses_persisted_mapping_from_existing_run():
     from datetime import datetime, timedelta, timezone
 
     fixture = Path(
-        "data/1wall 6targets small - Challenge - 2026.06.23-23.44.51 Stats.csv"
+        "examples/1wall 6targets small - Challenge - 2026.06.23-23.44.51 Stats.csv"
     ).resolve()
     stem = "1wall 6targets small - Challenge - 2026.06.23-23.44.51"
     seed = await kovaak_run_store.upsert_kovaak_run(
